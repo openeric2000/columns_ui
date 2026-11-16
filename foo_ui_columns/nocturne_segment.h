@@ -37,6 +37,10 @@ inline constexpr float cell_h_dip = 32.f;
 inline constexpr float row_h_dip = cell_h_dip + 2 * track_pad_dip;
 inline constexpr float track_radius_dip = 9.f;
 inline constexpr float pill_radius_dip = 7.f;
+// 選中那段亮底下緣的紅色細線（2026-11-17）：寬度＝亮底的幾成、粗細、離亮底下緣多遠
+inline constexpr float underline_width_ratio = 0.4f;
+inline constexpr float underline_dip = 2.f;
+inline constexpr float underline_inset_dip = 4.f;
 inline constexpr float label_font_dip = 14.5f;
 inline constexpr float caption_font_dip = 15.f;
 

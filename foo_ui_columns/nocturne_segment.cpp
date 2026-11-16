@@ -255,6 +255,16 @@ void draw(Gdiplus::Graphics& g, const Row& row, const Gdiplus::Font& font, float
         add_rounded(path, pill, pill_radius_dip * k);
         const Gdiplus::SolidBrush brush(Gdiplus::Color(row.dragging ? 51 : 36, 255, 255, 255));
         g.FillPath(&brush, &path);
+        // 亮底下緣一條紅色細線（2026-11-17 使用者選 A）：跟標頭「目前選取資料夾」那排分頁的紅底線同一套，
+        // 選中的是哪一段更清楚；字維持白色（紅字放在灰亮底上對比太低）。跟著亮底一起滑
+        const auto line_w = pill.Width * underline_width_ratio;
+        const auto line_h = underline_dip * k;
+        const Gdiplus::RectF line{pill.X + (pill.Width - line_w) / 2, pill.GetBottom() - underline_inset_dip * k - line_h,
+            line_w, line_h};
+        Gdiplus::GraphicsPath line_path;
+        add_rounded(line_path, line, line_h / 2);
+        const Gdiplus::SolidBrush line_brush(Gdiplus::Color(255, 229, 38, 43));
+        g.FillPath(&line_brush, &line_path);
     }
     for (int i = 0; i < static_cast<int>(row.cells.size()); ++i) {
         const auto alpha = i == row.shown ? 0.97 : (i == row.hover && !row.dragging ? 0.9 : 0.58);
