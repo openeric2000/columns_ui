@@ -965,25 +965,44 @@ void save_history()
 }
 
 // library.js：曲庫總首數（「聽過的歌佔曲庫幾成」）與媒體庫根目錄（資料夾名稱規則要用）
-// 根目錄＝完整路徑扣掉媒體庫相對路徑；壓縮檔裡的歌（路徑有「|」）推不出來，跳過，最多試 20 首
+// 根目錄＝完整路徑扣掉媒體庫相對路徑；壓縮檔裡的歌（路徑有「|」）推不出來，跳過。
+// 媒體庫有好幾個資料夾（主環境：E:\音樂、E:\ASMR）時，只看第一首會推到排在前面的那個（11/23 主環境寫成 E:\ASMR，
+// 統計頁河流圖全變「其他」）。所以在整個曲庫平均挑 64 首來推，用最多首落在的那個
 void save_library_info()
 {
     metadb_handle_list items;
     library_manager::get()->get_all_items(items);
-    std::string root;
-    for (size_t index = 0, tried = 0; index < items.get_count() && tried < 20 && root.empty(); ++index) {
+    const size_t count = items.get_count();
+    constexpr size_t samples = 64;
+    const size_t step = std::max<size_t>(1, count / samples);
+    std::vector<std::pair<std::string, size_t>> votes;   // 根目錄 -> 幾首（媒體庫資料夾通常只有幾個，線性找就好）
+    for (size_t index = step / 2; index < count; index += step) {
         const auto path = native_path(items[index]);
         pfc::string8 relative;
         if (path.find('|') != std::string::npos || !library_manager::get()->get_relative_path(items[index], relative))
             continue;
-        ++tried;
         const std::string_view rel(relative.c_str());
-        if (!rel.empty() && path.size() > rel.size() && pfc::stricmp_ascii(path.c_str() + path.size() - rel.size(), rel.data()) == 0)
-            root = path.substr(0, path.size() - rel.size());
-        while (!root.empty() && (root.back() == '\\' || root.back() == '/'))
-            root.pop_back();
+        if (rel.empty() || path.size() <= rel.size() || pfc::stricmp_ascii(path.c_str() + path.size() - rel.size(), rel.data()) != 0)
+            continue;
+        std::string candidate = path.substr(0, path.size() - rel.size());
+        while (!candidate.empty() && (candidate.back() == '\\' || candidate.back() == '/'))
+            candidate.pop_back();
+        if (candidate.empty())
+            continue;
+        auto it = std::ranges::find_if(votes, [&](const auto& v) { return pfc::stricmp_ascii(v.first.c_str(), candidate.c_str()) == 0; });
+        if (it == votes.end())
+            votes.emplace_back(std::move(candidate), 1);
+        else
+            ++it->second;
     }
-    std::string body = fmt::format("NS_LIBRARY({{\"total\":{},\"root\":", items.get_count());
+    std::string root;
+    size_t best = 0;
+    for (const auto& [candidate, n] : votes)
+        if (n > best) {
+            best = n;
+            root = candidate;
+        }
+    std::string body = fmt::format("NS_LIBRARY({{\"total\":{},\"root\":", count);
     append_json_string(body, root);
     body += fmt::format(",\"at\":{}}});\n", now_unix_ms());
     std::thread([body = std::move(body)] { write_file_atomic(stats_dir() + L"\\library.js", body); }).detach();
