@@ -1049,7 +1049,10 @@ void save_library_tracks()
                 text += ',';
                 append_json_string(text, entry.artist);
                 text += ',';
-                text += entry.length.empty() ? "0" : entry.length;
+                // 長度不明（例如 .ts 影片）是「?」：只收數字，其他寫 0
+                const bool numeric = !entry.length.empty()
+                    && std::all_of(entry.length.begin(), entry.length.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+                text += numeric ? entry.length : "0";
                 text += ']';
             }
             text += "]});\n";
