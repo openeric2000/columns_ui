@@ -989,6 +989,80 @@ void save_library_info()
     std::thread([body = std::move(body)] { write_file_atomic(stats_dir() + L"\\library.js", body); }).detach();
 }
 
+// library-tracks.js：整個曲庫每首歌的歌名、藝人、長度（統計頁的藝人頁要列出「還沒聽過」的歌，使用者 2026-11-23）
+// 一個資料夾一行，資料夾路徑只寫一次：NS_LIBTRACKS({"d":資料夾,"t":[[檔名,子音軌,歌名,藝人,秒數],…]});
+// 主環境 8.8 萬首約 9 MB；統計頁只在打開藝人頁時才讀。啟動時寫一次（媒體庫之後的增減等下次啟動）
+void save_library_tracks()
+{
+    auto items = std::make_shared<metadb_handle_list>();
+    library_manager::get()->get_all_items(*items);
+
+    std::thread([items] {
+        titleformat_object::ptr meta_script;
+        // 欄位之間用 $char(1) 分開：歌名、藝人裡不會有這個字元
+        titleformat_compiler::get()->compile_safe(meta_script, "[%title%]$char(1)[%artist%]$char(1)%length_seconds%");
+
+        struct Entry {
+            std::string file, title, artist, length;
+            uint32_t subsong{};
+        };
+        std::map<std::string, std::vector<Entry>> by_dir;
+        pfc::string8 meta;
+        for (size_t index = 0; index < items->get_count(); ++index) {
+            if (index % 1000 == 0 && core_api::is_shutting_down())
+                return;
+            const auto& track = items->get_item_ref(index);
+            const auto path = native_path(track);
+            const auto slash = path.find_last_of('\\');
+            if (slash == std::string::npos)
+                continue;
+            track->format_title(nullptr, meta, meta_script, nullptr);
+            Entry entry;
+            entry.file = path.substr(slash + 1);
+            entry.subsong = track->get_subsong_index();
+            std::string* fields[] = {&entry.title, &entry.artist, &entry.length};
+            size_t field = 0;
+            for (const char ch : std::string_view(meta.c_str())) {
+                if (ch == '\x01') {
+                    if (++field >= std::size(fields))
+                        break;
+                } else {
+                    *fields[field] += ch;
+                }
+            }
+            by_dir[path.substr(0, slash)].push_back(std::move(entry));
+        }
+
+        std::string text;
+        text.reserve(items->get_count() * 110);
+        for (const auto& [dir, entries] : by_dir) {
+            text += "NS_LIBTRACKS({\"d\":";
+            append_json_string(text, dir);
+            text += ",\"t\":[";
+            bool first = true;
+            for (const auto& entry : entries) {
+                text += first ? "[" : ",[";
+                first = false;
+                append_json_string(text, entry.file);
+                text += fmt::format(",{},", entry.subsong);
+                append_json_string(text, entry.title);
+                text += ',';
+                append_json_string(text, entry.artist);
+                text += ',';
+                text += entry.length.empty() ? "0" : entry.length;
+                text += ']';
+            }
+            text += "]});\n";
+        }
+        const auto tracks = items->get_count();
+        if (!write_file_atomic(stats_dir() + L"\\library-tracks.js", text))
+            return;
+        fb2k::inMainThread([tracks, bytes = text.size()] {
+            console::print(fmt::format("Nocturne: library track list saved ({} tracks, {} KB)", tracks, bytes / 1024).c_str());
+        });
+    }).detach();
+}
+
 // ---------- 新的播放次數：讀檔與快照 ----------
 
 void load_counts()
@@ -1117,6 +1191,7 @@ void on_library_ready()
 {
     save_history();
     save_library_info();
+    save_library_tracks();
     save_baseline_and_load();
     std::thread(rebuild_all_js_mirrors).detach();
 }
