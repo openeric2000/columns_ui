@@ -459,6 +459,19 @@ std::shared_mutex counts_mutex;
 std::unordered_map<std::string, Counts> counts;   // 鍵：路徑|子音軌
 bool counts_loaded{};                             // 以上兩個都受 counts_mutex 保護
 
+// 正在播的這一次已經聽的秒數（播完才加進 Counts::listened）。也受 counts_mutex 保護
+// 2026-11-23：次數在播放中過門檻就加一，秒數卻要等播完才加，資訊卡會出現「累計聽了 不到 1 分鐘」；
+// 累計聆聽時間查的是正在播的這首時，把這一次已經聽的秒數也算進去
+std::string live_key;
+double live_listened{};
+
+void clear_live()
+{
+    std::unique_lock lock(counts_mutex);
+    live_key.clear();
+    live_listened = 0;
+}
+
 std::string count_key(const std::string& path, int64_t subsong)
 {
     return path + "|" + std::to_string(subsong);
@@ -680,8 +693,10 @@ void finish(bool sync)
         std::scoped_lock lock(session_mutex);
         done.swap(current);
     }
-    if (!done || done->listened < min_listened_seconds || done->length <= 0 || !done->track.is_valid())
+    if (!done || done->listened < min_listened_seconds || done->length <= 0 || !done->track.is_valid()) {
+        clear_live();
         return;
+    }
 
     // 結束時間（2026-11-23 使用者：剛播完寫「5 分鐘前」不合理）：播完、切歌、停止的這一刻。
     // 「幾分鐘前」、最後播放都改從這裡算；算在哪一天、哪個小時的統計照舊用開始時間 t。
@@ -712,7 +727,10 @@ void finish(bool sync)
     // 這一次有算進次數的話，最後播放改成結束時間（過門檻時先記開始時間，播放中顯示「現在」）
     bool last_changed{};
     {
+        // 這一次的秒數搬進次數表，同一把鎖裡清掉「正在播的秒數」，才不會有一瞬間算兩次
         std::unique_lock lock(counts_mutex);
+        live_key.clear();
+        live_listened = 0;
         if (counts_loaded) {
             auto& entry = counts[count_key(done->track)];
             entry.listened += done->listened;
@@ -756,6 +774,12 @@ void start(const metadb_handle_ptr& track)
         current = Session{id, track, start_ms, track->get_length(), 0, {}, std::move(prefix)};
         write_now(now_body(*current), false);
     }
+    {
+        auto key = count_key(track);
+        std::unique_lock lock(counts_mutex);
+        live_key = std::move(key);
+        live_listened = 0;
+    }
 
     // 封面縮圖在背景做；做好時這首還在播，就記到這一次播放上（now.js 也補上封面）
     std::thread([track, id] {
@@ -788,6 +812,11 @@ public:
             if (!current)
                 return;
             ++current->listened;
+            {
+                // 鎖的順序跟 add_count 一樣：先 session_mutex 再 counts_mutex
+                std::unique_lock counts_lock(counts_mutex);
+                live_listened = current->listened;
+            }
             if (!current->counted && new_rule_counted(current->length, current->listened)) {
                 current->counted = true;
                 if (add_count(*current, true))
@@ -1098,6 +1127,7 @@ FB2K_ON_INIT_STAGE(on_library_ready, init_stages::after_library_init);
 struct Lookup {
     uint32_t base{};
     Counts entry;
+    double live{};   // 正在播的就是這首：這一次已經聽的秒數（不到 5 秒的播放不會記，這裡一樣不算）
 };
 
 bool lookup(metadb_handle* handle, Lookup& out)
@@ -1109,6 +1139,8 @@ bool lookup(metadb_handle* handle, Lookup& out)
             return false;
         if (const auto it = counts.find(key); it != counts.end())
             out.entry = it->second;
+        if (key == live_key && live_listened >= min_listened_seconds)
+            out.live = live_listened;
     }
     if (out.entry.in_baseline) {
         out.base = out.entry.base;
@@ -1153,7 +1185,7 @@ std::optional<double> listened_seconds(metadb_handle* handle)
     Lookup found;
     if (!handle || !lookup(handle, found))
         return {};
-    return found.base * std::max(0.0, handle->get_length()) + found.entry.listened;
+    return found.base * std::max(0.0, handle->get_length()) + found.entry.listened + found.live;
 }
 
 } // namespace cui::listening_log
