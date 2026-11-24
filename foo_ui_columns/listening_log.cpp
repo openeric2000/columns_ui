@@ -11,6 +11,7 @@
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "listening_log.h"
 #include "ng_playlist/ng_playlist.h"
@@ -625,6 +626,527 @@ std::optional<double> json_number(std::string_view line, std::string_view key)
     return value;
 }
 
+// ---------- 搬檔自動接回（2026-11-24） ----------
+// 統計頁和新的播放次數都用「路徑＋子音軌」認歌，檔案搬家、資料夾改名以後舊紀錄就接不上新檔（使用者：不要每次都手動接）。
+// 這裡在兩個時機自動把紀錄裡的舊路徑換成新路徑：
+// - fb2k 啟動時：紀錄裡的路徑不在媒體庫、磁碟上也找不到，就到整個媒體庫找新位置（處理 fb2k 關著時搬的檔）。
+// - 執行中：媒體庫移除了有紀錄的歌、又有新檔加進來（檔案總管搬檔，fb2k 看到的就是移除＋新增），停 3 秒沒有新變動再比對。
+//   移除和新增各留 5 分鐘等對方；啟動時對不到的也留 10 分鐘，等 fb2k 啟動後重新掃描到的新檔。
+// 怎麼判斷是同一首（照 2026-11-24 主環境 97 個斷掉的路徑實測訂的）：
+// 1. 檔名一樣（不分大小寫）、子音軌一樣、歌長差 1 秒內。候選不只一個（CD／HI-RES 兩份、同一首放兩處）時，
+//    比路徑最後幾層資料夾（去掉「01. 」這種編號）連續相同的層數，最像的只有一個才接。
+// 2. 檔名對不到：歌名＋藝人一樣、歌長差 1 秒內，候選自己沒有任何紀錄，而且只有一個才接（例如 04. Crow Song.wav 改成 01.）。
+// 都對不到或候選不只一個就不動。接回時把每個紀錄檔裡的舊路徑（JSON 字串）整串換成新路徑，其他內容一個字都不動，
+// 每一組記進 nocturne-stats\relink.jsonl（時間、舊路徑、新路徑、規則），要還原就照它反過來換。
+
+struct RecordInfo {
+    std::string title;
+    std::string artist;
+    double length{};
+};
+
+std::mutex relink_mutex;
+std::unordered_map<std::string, RecordInfo> recorded;   // 有任何紀錄的歌，鍵：路徑|子音軌（受 relink_mutex 保護）
+std::atomic<bool> relink_ready{};                       // 啟動時的比對做完才開始收媒體庫通知
+
+void remember_recorded(const std::string& key, const std::string& title, const std::string& artist, double length)
+{
+    std::scoped_lock lock(relink_mutex);
+    auto& info = recorded[key];
+    if (!title.empty())
+        info.title = title;
+    if (!artist.empty())
+        info.artist = artist;
+    if (length > 0)
+        info.length = length;
+}
+
+// 紀錄的來源檔（.jsonl）；接回時要改的還有給瀏覽器讀的 .js 和縮圖對照表
+bool is_record_source(const std::wstring& name)
+{
+    return (name.starts_with(L"plays-") && name.ends_with(L".jsonl")) || name == L"history.jsonl"
+        || name == L"history-lastfm.jsonl" || name == L"baseline.jsonl";
+}
+
+bool is_record_file(const std::wstring& name)
+{
+    return is_record_source(name) || (name.starts_with(L"plays-") && name.ends_with(L".js")) || name == L"history.js"
+        || name == L"history-lastfm.js" || name == L"history-thumbs.json" || name == L"history-thumbs.js";
+}
+
+// 字串欄位：DLL 寫的是 "p":"…"，Python 工具寫的 history-lastfm 是 "p": "…"
+std::optional<std::string> field_string(std::string_view line, std::string_view name)
+{
+    const auto key = fmt::format("\"{}\":", name);
+    if (auto value = json_string(line, key))
+        return value;
+    return json_string(line, key + " ");
+}
+
+std::string json_quoted(std::string_view text)
+{
+    std::string out;
+    append_json_string(out, text);
+    return out;
+}
+
+std::string ascii_lower(std::string_view text)
+{
+    std::string out(text);
+    for (auto& ch : out)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+    return out;
+}
+
+std::string_view file_name(std::string_view path)
+{
+    const auto slash = path.find_last_of('\\');
+    return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
+// 路徑裡的資料夾（不含檔名），去掉開頭的「01. 」編號、轉小寫
+std::vector<std::string> folder_names(std::string_view path)
+{
+    std::vector<std::string> out;
+    const auto slash = path.find_last_of('\\');
+    if (slash == std::string_view::npos)
+        return out;
+    size_t begin = 0;
+    const auto folders = path.substr(0, slash);
+    while (begin <= folders.size()) {
+        auto end = folders.find('\\', begin);
+        if (end == std::string_view::npos)
+            end = folders.size();
+        auto part = folders.substr(begin, end - begin);
+        size_t digits = 0;
+        while (digits < part.size() && part[digits] >= '0' && part[digits] <= '9')
+            ++digits;
+        if (digits > 0 && digits + 1 < part.size() && part[digits] == '.' && part[digits + 1] == ' ')
+            part.remove_prefix(digits + 2);
+        out.push_back(ascii_lower(part));
+        begin = end + 1;
+    }
+    return out;
+}
+
+// 兩個路徑從最後一層資料夾往上數，連續幾層名稱相同
+size_t tail_score(std::string_view a, std::string_view b)
+{
+    const auto left = folder_names(a);
+    const auto right = folder_names(b);
+    size_t score = 0;
+    while (score < left.size() && score < right.size()
+        && left[left.size() - 1 - score] == right[right.size() - 1 - score])
+        ++score;
+    return score;
+}
+
+bool length_close(double record, double candidate)
+{
+    return record <= 0 || std::abs(record - candidate) <= 1.0;
+}
+
+struct Orphan {
+    std::string path;
+    int64_t subsong{};
+    RecordInfo info;
+    int64_t expires_ms{};
+};
+
+struct Candidate {
+    std::string path;
+    int64_t subsong{};
+    double length{};
+    std::string title;
+    std::string artist;
+    bool has_records{};
+};
+
+struct Relink {
+    std::string from;
+    std::string to;
+    int64_t subsong{};
+    const char* rule{};
+};
+
+Candidate make_candidate(const metadb_handle_ptr& track, const titleformat_object::ptr& script)
+{
+    Candidate out{native_path(track), track->get_subsong_index(), track->get_length()};
+    pfc::string8 meta;
+    track->format_title(nullptr, meta, script, nullptr);
+    const std::string_view text(meta.c_str());
+    const auto split = text.find('\x01');
+    out.title = std::string(text.substr(0, split));
+    if (split != std::string_view::npos)
+        out.artist = std::string(text.substr(split + 1));
+    return out;
+}
+
+titleformat_object::ptr candidate_script()
+{
+    titleformat_object::ptr script;
+    // 欄位之間用 $char(1) 分開：歌名、藝人裡不會有這個字元
+    titleformat_compiler::get()->compile_safe(script, "[%title%]$char(1)[%artist%]");
+    return script;
+}
+
+std::vector<Relink> match_orphans(
+    const std::vector<Orphan>& orphans, const std::vector<Candidate>& candidates, std::vector<Orphan>* unresolved)
+{
+    std::unordered_map<std::string, std::vector<size_t>> by_name;
+    std::unordered_map<std::string, std::vector<size_t>> by_tags;
+    for (size_t index = 0; index < candidates.size(); ++index) {
+        const auto& candidate = candidates[index];
+        by_name[ascii_lower(file_name(candidate.path))].push_back(index);
+        if (!candidate.title.empty())
+            by_tags[ascii_lower(candidate.title) + '\x01' + ascii_lower(candidate.artist)].push_back(index);
+    }
+
+    // 媒體庫還沒重新掃描前，裡面可能留著已經搬走的舊路徑（219 很久沒開時實測到），候選一定要真的在磁碟上
+    std::unordered_map<size_t, bool> exists_cache;
+    const auto exists = [&](size_t index) {
+        const auto [it, inserted] = exists_cache.try_emplace(index, false);
+        if (inserted)
+            it->second = PathFileExistsW(widen(candidates[index].path.c_str()).c_str()) != FALSE;
+        return it->second;
+    };
+
+    std::vector<bool> used(candidates.size());
+    std::vector<Relink> out;
+    std::unordered_map<std::string, std::string> target_of;   // 同一個舊路徑的每個子音軌要接到同一個新路徑
+    for (const auto& orphan : orphans) {
+        std::vector<size_t> picks;
+        const char* rule = "name";
+        if (const auto it = by_name.find(ascii_lower(file_name(orphan.path))); it != by_name.end()) {
+            for (const auto index : it->second) {
+                const auto& candidate = candidates[index];
+                if (!used[index] && candidate.subsong == orphan.subsong && candidate.path != orphan.path
+                    && length_close(orphan.info.length, candidate.length) && exists(index))
+                    picks.push_back(index);
+            }
+        }
+        if (picks.size() > 1) {
+            size_t best_score = 0;
+            size_t best_count = 0;
+            size_t best = 0;
+            for (const auto index : picks) {
+                const auto score = tail_score(orphan.path, candidates[index].path);
+                if (score > best_score) {
+                    best_score = score;
+                    best_count = 1;
+                    best = index;
+                } else if (score == best_score) {
+                    ++best_count;
+                }
+            }
+            picks.clear();
+            if (best_count == 1 && best_score > 0)
+                picks.push_back(best);
+        } else if (picks.empty() && orphan.info.length > 0 && !orphan.info.title.empty()) {
+            rule = "tags";
+            const auto key = ascii_lower(orphan.info.title) + '\x01' + ascii_lower(orphan.info.artist);
+            if (const auto it = by_tags.find(key); it != by_tags.end()) {
+                for (const auto index : it->second) {
+                    const auto& candidate = candidates[index];
+                    if (!used[index] && !candidate.has_records && candidate.subsong == orphan.subsong
+                        && candidate.path != orphan.path && std::abs(orphan.info.length - candidate.length) <= 1.0
+                        && exists(index))
+                        picks.push_back(index);
+                }
+            }
+            if (picks.size() != 1)
+                picks.clear();
+        }
+
+        const auto target = picks.size() == 1 ? candidates[picks[0]].path : std::string{};
+        if (!target.empty()) {
+            const auto [it, inserted] = target_of.try_emplace(orphan.path, target);
+            if (inserted || it->second == target) {
+                used[picks[0]] = true;
+                out.push_back({orphan.path, target, orphan.subsong, rule});
+                continue;
+            }
+        }
+        if (unresolved)
+            unresolved->push_back(orphan);
+    }
+    return out;
+}
+
+size_t replace_all(std::string& text, std::string_view from, std::string_view to)
+{
+    size_t count = 0;
+    for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) {
+        text.replace(at, from.size(), to);
+        ++count;
+    }
+    return count;
+}
+
+// 搬過來的那首：舊路徑的次數併進新路徑
+void merge_counts(Counts& into, Counts&& from)
+{
+    if (from.in_baseline) {
+        if (!into.in_baseline || into.base_last < from.base_last)
+            into.base_last = std::move(from.base_last);
+        into.base = (into.in_baseline ? into.base : 0) + from.base;
+        into.in_baseline = true;
+    }
+    into.added += from.added;
+    into.old_rule += from.old_rule;
+    into.last_ms = std::max(into.last_ms, from.last_ms);
+    into.listened += from.listened;
+}
+
+// 在背景執行緒呼叫：改紀錄檔、記 relink.jsonl、換掉記憶體裡的次數表與「有紀錄的歌」
+void apply_relinks(const std::vector<Relink>& relinks, const char* when)
+{
+    if (relinks.empty())
+        return;
+    // 子音軌不同、同一個檔的只換一次
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (const auto& relink : relinks) {
+        auto from = json_quoted(relink.from);
+        if (std::ranges::none_of(pairs, [&](const auto& pair) { return pair.first == from; }))
+            pairs.emplace_back(std::move(from), json_quoted(relink.to));
+    }
+
+    size_t replaced = 0;
+    {
+        // 跟寫新紀錄同一把鎖：改到一半不會有新的一行插進來
+        std::scoped_lock lock(file_mutex);
+        std::error_code error;
+        for (const auto& entry : std::filesystem::directory_iterator(stats_dir(), error)) {
+            if (!entry.is_regular_file(error) || !is_record_file(entry.path().filename().wstring()))
+                continue;
+            auto text = read_file(entry.path().wstring());
+            size_t changed = 0;
+            for (const auto& [from, to] : pairs)
+                changed += replace_all(text, from, to);
+            if (changed && write_file_atomic(entry.path().wstring(), text))
+                replaced += changed;
+        }
+        std::string log;
+        const auto now = now_unix_ms();
+        for (const auto& relink : relinks) {
+            log += fmt::format("{{\"t\":{},\"from\":", now);
+            append_json_string(log, relink.from);
+            log += ",\"to\":";
+            append_json_string(log, relink.to);
+            log += fmt::format(",\"s\":{},\"rule\":\"{}\",\"when\":\"{}\"}}\n", relink.subsong, relink.rule, when);
+        }
+        append_raw(stats_dir() + L"\\relink.jsonl", log);
+    }
+    {
+        std::scoped_lock lock(relink_mutex);
+        for (const auto& relink : relinks) {
+            const auto from_key = count_key(relink.from, relink.subsong);
+            if (const auto it = recorded.find(from_key); it != recorded.end()) {
+                auto info = std::move(it->second);
+                recorded.erase(it);
+                auto& into = recorded[count_key(relink.to, relink.subsong)];
+                if (into.title.empty())
+                    into = std::move(info);
+            }
+        }
+    }
+    {
+        std::unique_lock lock(counts_mutex);
+        if (counts_loaded) {
+            for (const auto& relink : relinks) {
+                if (const auto it = counts.find(count_key(relink.from, relink.subsong)); it != counts.end()) {
+                    auto from = std::move(it->second);
+                    counts.erase(it);
+                    merge_counts(counts[count_key(relink.to, relink.subsong)], std::move(from));
+                }
+            }
+        }
+    }
+    fb2k::inMainThread([count = relinks.size(), replaced, label = std::string(when)] {
+        console::print(fmt::format("Nocturne: relinked {} moved track(s) in listening history ({} replacements, {})",
+            count, replaced, label).c_str());
+        panels::playlist_view::PlaylistView::s_update_all_items();
+    });
+}
+
+// 讀全部紀錄檔：有紀錄的歌與紀錄裡的歌名、藝人、歌長
+std::unordered_map<std::string, RecordInfo> read_recorded()
+{
+    std::unordered_map<std::string, RecordInfo> out;
+    std::error_code error;
+    for (const auto& file : std::filesystem::directory_iterator(stats_dir(), error)) {
+        if (!is_record_source(file.path().filename().wstring()))
+            continue;
+        for_each_line(read_file(file.path().wstring()), [&](std::string_view line) {
+            const auto path = field_string(line, "p");
+            if (!path || path->empty())
+                return;
+            auto& info = out[count_key(*path, static_cast<int64_t>(json_number(line, "\"s\":").value_or(0)))];
+            if (auto title = field_string(line, "ti"); title && !title->empty())
+                info.title = std::move(*title);
+            if (auto artist = field_string(line, "ar"); artist && !artist->empty())
+                info.artist = std::move(*artist);
+            if (const auto length = json_number(line, "\"len\":"); length && *length > 0)
+                info.length = *length;
+        });
+    }
+    return out;
+}
+
+// 執行中收到的移除／新增（只在主執行緒碰）
+std::vector<Orphan> pending_orphans;
+std::vector<std::pair<int64_t, Candidate>> recent_added;   // 到期時間、新加進來的歌
+uint64_t relink_generation{};
+
+void run_live_relink()
+{
+    const auto now = now_unix_ms();
+    std::erase_if(recent_added, [&](const auto& item) { return item.first < now; });
+    // 從媒體庫拿掉、檔案還在的（例如改了媒體庫資料夾）不是搬家
+    std::erase_if(pending_orphans, [&](const Orphan& orphan) {
+        return orphan.expires_ms < now || PathFileExistsW(widen(orphan.path.c_str()).c_str());
+    });
+    if (pending_orphans.empty() || recent_added.empty())
+        return;
+
+    std::vector<Candidate> candidates;
+    candidates.reserve(recent_added.size());
+    {
+        std::scoped_lock lock(relink_mutex);
+        for (const auto& [expires, candidate] : recent_added) {
+            candidates.push_back(candidate);
+            candidates.back().has_records = recorded.contains(count_key(candidate.path, candidate.subsong));
+        }
+    }
+    auto relinks = match_orphans(pending_orphans, candidates, nullptr);
+    if (relinks.empty())
+        return;
+    std::erase_if(pending_orphans, [&](const Orphan& orphan) {
+        return std::ranges::any_of(relinks, [&](const Relink& r) { return r.from == orphan.path && r.subsong == orphan.subsong; });
+    });
+    std::erase_if(recent_added, [&](const auto& item) {
+        return std::ranges::any_of(relinks, [&](const Relink& r) { return r.to == item.second.path && r.subsong == item.second.subsong; });
+    });
+    std::thread([relinks = std::move(relinks)] { apply_relinks(relinks, "live"); }).detach();
+}
+
+// 移除和新增常常分好幾批來：停 3 秒沒有新的通知再比對
+void schedule_live_relink()
+{
+    const auto generation = ++relink_generation;
+    std::thread([generation] {
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        fb2k::inMainThread([generation] {
+            if (generation == relink_generation && !core_api::is_shutting_down())
+                run_live_relink();
+        });
+    }).detach();
+}
+
+class ListeningRelinkCallback : public library_callback {
+public:
+    void on_items_added(metadb_handle_list_cref items) override
+    {
+        // 一次加幾萬首是重建媒體庫，不是搬家
+        if (!relink_ready || items.get_count() == 0 || items.get_count() > 20000)
+            return;
+        static const auto script = candidate_script();
+        const auto expires = now_unix_ms() + 5 * 60 * 1000;
+        for (size_t index = 0; index < items.get_count(); ++index)
+            recent_added.emplace_back(expires, make_candidate(items[index], script));
+        if (recent_added.size() > 20000)
+            recent_added.erase(recent_added.begin(), recent_added.begin() + (recent_added.size() - 20000));
+        if (!pending_orphans.empty())
+            schedule_live_relink();
+    }
+
+    void on_items_removed(metadb_handle_list_cref items) override
+    {
+        if (!relink_ready)
+            return;
+        const auto expires = now_unix_ms() + 5 * 60 * 1000;
+        bool added = false;
+        {
+            std::scoped_lock lock(relink_mutex);
+            for (size_t index = 0; index < items.get_count(); ++index) {
+                const auto path = native_path(items[index]);
+                const auto subsong = static_cast<int64_t>(items[index]->get_subsong_index());
+                if (const auto it = recorded.find(count_key(path, subsong)); it != recorded.end()) {
+                    pending_orphans.push_back({path, subsong, it->second, expires});
+                    added = true;
+                }
+            }
+        }
+        if (added)
+            schedule_live_relink();
+    }
+
+    void on_items_modified(metadb_handle_list_cref items) override {}
+};
+
+library_callback_factory_t<ListeningRelinkCallback> listening_relink_callback;
+
+// 啟動時（背景執行緒，在讀次數表之前）：紀錄裡的路徑不在媒體庫、磁碟上也找不到，就到整個媒體庫找新位置
+void relink_at_startup(const std::shared_ptr<metadb_handle_list>& items)
+{
+    auto known = read_recorded();
+    std::unordered_set<std::string> library_keys;
+    library_keys.reserve(items->get_count());
+    for (size_t index = 0; index < items->get_count(); ++index)
+        library_keys.insert(count_key(items->get_item_ref(index)));
+
+    std::vector<Orphan> orphans;
+    for (const auto& [key, info] : known) {
+        if (library_keys.contains(key))
+            continue;
+        const auto bar = key.rfind('|');
+        Orphan orphan{key.substr(0, bar), std::strtoll(key.c_str() + bar + 1, nullptr, 10), info, 0};
+        // 只處理本機或網路芳鄰的檔；檔案還在（媒體庫外的檔）就不是搬家
+        const bool local = orphan.path.size() > 2 && (orphan.path[1] == ':' || orphan.path.starts_with("\\\\"));
+        if (!local || PathFileExistsW(widen(orphan.path.c_str()).c_str()))
+            continue;
+        orphans.push_back(std::move(orphan));
+    }
+    std::ranges::sort(orphans, {}, &Orphan::path);
+
+    std::vector<Relink> relinks;
+    std::vector<Orphan> unresolved;
+    if (!orphans.empty() && !core_api::is_shutting_down()) {
+        const auto script = candidate_script();
+        std::vector<Candidate> candidates;
+        candidates.reserve(items->get_count());
+        for (size_t index = 0; index < items->get_count(); ++index) {
+            if (index % 1000 == 0 && core_api::is_shutting_down())
+                return;
+            candidates.push_back(make_candidate(items->get_item_ref(index), script));
+            candidates.back().has_records = known.contains(count_key(candidates.back().path, candidates.back().subsong));
+        }
+        relinks = match_orphans(orphans, candidates, &unresolved);
+    }
+    {
+        // 啟動後馬上播完的歌可能已經先記進來了，留著
+        std::scoped_lock lock(relink_mutex);
+        for (auto& [key, info] : recorded)
+            known.try_emplace(key, std::move(info));
+        recorded = std::move(known);
+    }
+    apply_relinks(relinks, "startup");
+
+    fb2k::inMainThread([unresolved = std::move(unresolved)]() mutable {
+        // 對不到的留 10 分鐘，等 fb2k 啟動後重新掃描到的新檔
+        const auto expires = now_unix_ms() + 10 * 60 * 1000;
+        for (auto& orphan : unresolved) {
+            orphan.expires_ms = expires;
+            pending_orphans.push_back(std::move(orphan));
+        }
+        if (!pending_orphans.empty())
+            console::print(fmt::format("Nocturne: {} track(s) in listening history are missing and could not be relinked",
+                pending_orphans.size()).c_str());
+        relink_ready = true;
+    });
+}
+
 // 背景執行緒：讀快照與切換之後的播放，整份做好再交給主執行緒換上
 void load_counts();
 
@@ -713,15 +1235,19 @@ void finish(bool sync)
     line += ",\"s\":";
     line += std::to_string(done->track->get_subsong_index());
     line += fmt::format(",\"len\":{:.1f},\"sec\":{}", done->length, done->listened);
+    const auto title = format(done->track, "[%title%]");
+    const auto artist = format(done->track, "[%artist%]");
     line += ",\"ti\":";
-    append_json_string(line, format(done->track, "[%title%]"));
+    append_json_string(line, title);
     line += ",\"ar\":";
-    append_json_string(line, format(done->track, "[%artist%]"));
+    append_json_string(line, artist);
     line += ",\"al\":";
     append_json_string(line, format(done->track, "[%album%]"));
     line += ",\"img\":";
     append_json_string(line, done->thumb);
     line += "}";
+    // 之後搬檔時要知道這首有紀錄
+    remember_recorded(count_key(done->track), title, artist, done->length);
 
     // 新的累計聆聽時間：寫進紀錄檔的這一次也加進次數表（次數在播放中過門檻時已經加過）
     // 這一次有算進次數的話，最後播放改成結束時間（過門檻時先記開始時間，播放中顯示「現在」）
@@ -1100,9 +1626,12 @@ void load_counts()
         if (!path)
             return;
         auto& entry = (*map)[count_key(*path, static_cast<int64_t>(json_number(line, "\"s\":").value_or(0)))];
+        // 用加的：搬檔接回後同一個路徑可能有兩行（原本兩處各有一份，刪掉一份後併過來）
         entry.in_baseline = true;
-        entry.base = static_cast<uint32_t>(json_number(line, "\"n\":").value_or(0));
-        entry.base_last = json_string(line, "\"lp\":").value_or("");
+        entry.base += static_cast<uint32_t>(json_number(line, "\"n\":").value_or(0));
+        auto last = json_string(line, "\"lp\":").value_or("");
+        if (last > entry.base_last)
+            entry.base_last = std::move(last);
     });
     // 沒有快照（寫失敗）就不啟用：欄位一直退回 foo_playcount 的舊值
     if (!switch_ms)
@@ -1162,14 +1691,18 @@ void load_counts()
 void save_baseline_and_load()
 {
     const auto final_path = stats_dir() + L"\\baseline.jsonl";
+    auto items = std::make_shared<metadb_handle_list>();
+    library_manager::get()->get_all_items(*items);
     std::error_code ignored;
     if (std::filesystem::exists(final_path, ignored)) {
-        std::thread(load_counts).detach();
+        // 先接回搬走的檔再讀次數表，讀到的就是新路徑
+        std::thread([items] {
+            relink_at_startup(items);
+            load_counts();
+        }).detach();
         return;
     }
 
-    auto items = std::make_shared<metadb_handle_list>();
-    library_manager::get()->get_all_items(*items);
     const auto switch_ms = now_unix_ms();
 
     std::thread([items, switch_ms, final_path] {
@@ -1205,6 +1738,7 @@ void save_baseline_and_load()
         fb2k::inMainThread([tracks] {
             console::print(fmt::format("Nocturne: play count baseline saved ({} tracks)", tracks).c_str());
         });
+        relink_at_startup(items);
         load_counts();
     }).detach();
 }
