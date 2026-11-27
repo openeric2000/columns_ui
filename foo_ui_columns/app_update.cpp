@@ -145,7 +145,7 @@ void ask(const Pending& pending)
         content += L"・" + mmh::to_utf16(note) + L"\n";
     if (!content.empty())
         content += L"\n";
-    content += L"按「現在更新」會先關掉 foobar2000，Windows 會跳一次權限確認，按「是」之後自動更新，更新好會自己重新打開。";
+    content += L"更新時 foobar2000 會先關掉，好了會自己重開。";
 
     const TASKDIALOG_BUTTON buttons[] = {{button_update, L"現在更新"}, {button_later, L"下次再說"}};
     TASKDIALOGCONFIG config{sizeof(config)};
