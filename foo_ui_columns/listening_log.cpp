@@ -226,7 +226,10 @@ std::optional<JsMirror> js_mirror(const std::wstring& jsonl_path)
     if (path.extension() != L".jsonl")
         return {};
     const auto stem = path.stem().wstring();
-    std::string callback = stem == L"history" ? "NS_HISTORY" : stem.starts_with(L"plays-") ? "NS_PLAY" : "";
+    // laptop-plays-年：筆電的播放（下面「筆電的聆聽紀錄」），格式跟 plays-年 一樣，網頁用同一個函式收
+    std::string callback = stem == L"history"                                                    ? "NS_HISTORY"
+        : stem.starts_with(L"plays-") || stem.starts_with(L"laptop-plays-") ? "NS_PLAY"
+                                                                                                 : "";
     if (callback.empty())
         return {};
     path.replace_extension(L".js");
@@ -661,17 +664,19 @@ void remember_recorded(const std::string& key, const std::string& title, const s
         info.length = length;
 }
 
-// 紀錄的來源檔（.jsonl）；接回時要改的還有給瀏覽器讀的 .js 和縮圖對照表
+// 紀錄的來源檔（.jsonl）；接回時要改的還有給瀏覽器讀的 .js 和縮圖對照表。laptop-plays-年 是筆電的播放
 bool is_record_source(const std::wstring& name)
 {
-    return (name.starts_with(L"plays-") && name.ends_with(L".jsonl")) || name == L"history.jsonl"
-        || name == L"history-lastfm.jsonl" || name == L"baseline.jsonl";
+    return ((name.starts_with(L"plays-") || name.starts_with(L"laptop-plays-")) && name.ends_with(L".jsonl"))
+        || name == L"history.jsonl" || name == L"history-lastfm.jsonl" || name == L"baseline.jsonl";
 }
 
 bool is_record_file(const std::wstring& name)
 {
-    return is_record_source(name) || (name.starts_with(L"plays-") && name.ends_with(L".js")) || name == L"history.js"
-        || name == L"history-lastfm.js" || name == L"history-thumbs.json" || name == L"history-thumbs.js";
+    return is_record_source(name)
+        || ((name.starts_with(L"plays-") || name.starts_with(L"laptop-plays-")) && name.ends_with(L".js"))
+        || name == L"history.js" || name == L"history-lastfm.js" || name == L"history-thumbs.json"
+        || name == L"history-thumbs.js";
 }
 
 // 字串欄位：DLL 寫的是 "p":"…"，Python 工具寫的 history-lastfm 是 "p": "…"
@@ -1611,6 +1616,221 @@ void save_library_tracks()
     }).detach();
 }
 
+// ---------- 筆電的聆聽紀錄（2026-11-27） ----------
+// 計畫書：工作區 docs\計畫書\筆電聆聽紀錄併入主環境計畫書.md（Step 3～5）。使用者在筆電上聽的也要算進主環境的紀錄頁與播放次數。
+// 筆電的啟動器把筆電自己的 plays-年.jsonl 整份送到主電腦（E:\fb2k-report\plays\筆電版-<電腦名稱>\）。
+// 這裡看到 nocturne-stats\laptop-merge.json 才併（listening_laptop_preview.py --enable 寫的，使用者看過第一次的檢查結果）：
+//   一行一個 JSON：{"source":"筆電送來的資料夾"}、{"from":"筆電的路徑前綴","to":"主環境的路徑前綴"}（可以多行）
+// 併法：換路徑前綴 → 照 relink.jsonl 跟上主環境搬過的檔 → 跟主環境自己的 plays 比「開始時間＋路徑＋子音軌」，一樣的不加 →
+// 照年份整份寫成 laptop-plays-年.jsonl（旁邊的 .js 給網頁讀）。筆電的原檔、主環境自己的 plays 都不動；
+// 要拿掉筆電的紀錄：刪掉 laptop-merge.json 和 laptop-plays-*。縮圖：主環境沒有的，用主環境的音樂檔做一張。
+// 時機：fb2k 啟動時（次數表載入前）一次，開著的期間每 5 分鐘看一次筆電的檔有沒有變。
+
+struct LaptopMerge {
+    std::wstring source;
+    std::vector<std::pair<std::string, std::string>> maps;   // 舊前綴、新前綴，長的在前
+};
+
+std::optional<LaptopMerge> read_laptop_merge()
+{
+    LaptopMerge out;
+    for_each_line(read_file(stats_dir() + L"\\laptop-merge.json"), [&](std::string_view line) {
+        if (auto source = json_string(line, "\"source\":"))
+            out.source = widen(source->c_str());
+        auto from = json_string(line, "\"from\":");
+        auto to = json_string(line, "\"to\":");
+        if (from && to && !from->empty())
+            out.maps.emplace_back(std::move(*from), std::move(*to));
+    });
+    if (out.source.empty() || out.maps.empty())
+        return {};
+    std::ranges::sort(out.maps, [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    return out;
+}
+
+std::optional<std::string> map_laptop_path(const std::string& path, const LaptopMerge& config)
+{
+    for (const auto& [from, to] : config.maps)
+        if (path.size() >= from.size() && ascii_lower(std::string_view(path).substr(0, from.size())) == ascii_lower(from))
+            return to + path.substr(from.size());
+    return {};
+}
+
+int local_year(int64_t unix_ms)
+{
+    const auto seconds = static_cast<time_t>(unix_ms / 1000);
+    tm local{};
+    localtime_s(&local, &seconds);
+    return local.tm_year + 1900;
+}
+
+std::mutex laptop_mutex;
+std::string laptop_signature;   // 上次併的時候筆電那幾個檔的大小與時間（受 laptop_mutex 保護）
+
+// 有新的就寫好 laptop-plays-年.jsonl 並傳回 true（呼叫端接著重讀次數表）。在背景執行緒呼叫
+bool merge_laptop()
+{
+    std::scoped_lock merge_lock(laptop_mutex);
+    const auto config = read_laptop_merge();
+    if (!config)
+        return false;
+
+    std::error_code error;
+    std::vector<std::filesystem::path> sources;
+    std::string signature = fmt::format("{}",
+        std::filesystem::last_write_time(stats_dir() + L"\\laptop-merge.json", error).time_since_epoch().count());
+    for (const auto& entry : std::filesystem::directory_iterator(config->source, error)) {
+        const auto name = entry.path().filename().wstring();
+        if (!name.starts_with(L"plays-") || entry.path().extension() != L".jsonl")
+            continue;
+        std::error_code ignored;
+        signature += fmt::format("|{}:{}:{}", narrow(name.c_str()), entry.file_size(ignored),
+            entry.last_write_time(ignored).time_since_epoch().count());
+        sources.push_back(entry.path());
+    }
+    // 共享資料夾讀不到、筆電還沒送：手上的 laptop-plays 照舊
+    if (sources.empty() || signature == laptop_signature)
+        return false;
+
+    // 主環境搬過的檔（舊路徑|子音軌 → 新路徑）：筆電的紀錄還是舊路徑
+    std::unordered_map<std::string, std::string> moved;
+    for_each_line(read_file(stats_dir() + L"\\relink.jsonl"), [&](std::string_view line) {
+        auto from = json_string(line, "\"from\":");
+        auto to = json_string(line, "\"to\":");
+        if (from && to)
+            moved[count_key(*from, static_cast<int64_t>(json_number(line, "\"s\":").value_or(0)))] = std::move(*to);
+    });
+    // 主環境自己記的：開始時間|路徑|子音軌
+    std::unordered_set<std::string> own;
+    for (const auto& entry : std::filesystem::directory_iterator(stats_dir(), error)) {
+        const auto name = entry.path().filename().wstring();
+        if (!name.starts_with(L"plays-") || entry.path().extension() != L".jsonl")
+            continue;
+        for_each_line(read_file(entry.path().wstring()), [&](std::string_view line) {
+            if (const auto path = json_string(line, "\"p\":"))
+                own.insert(fmt::format("{}|{}", static_cast<int64_t>(json_number(line, "\"t\":").value_or(0)),
+                    count_key(ascii_lower(*path), static_cast<int64_t>(json_number(line, "\"s\":").value_or(0)))));
+        });
+    }
+
+    struct Row {
+        int64_t start{};
+        std::string line;
+        std::string path;
+        int64_t subsong{};
+        std::string img;
+    };
+    std::vector<Row> rows;
+    std::unordered_set<std::string> seen;
+    size_t unmapped{}, duplicates{};
+    for (const auto& source : sources) {
+        for_each_line(read_file(source.wstring()), [&](std::string_view line) {
+            const auto start = static_cast<int64_t>(json_number(line, "\"t\":").value_or(0));
+            const auto path = json_string(line, "\"p\":");
+            if (!start || !path)
+                return;
+            const auto subsong = static_cast<int64_t>(json_number(line, "\"s\":").value_or(0));
+            auto mapped = map_laptop_path(*path, *config);
+            if (!mapped) {
+                ++unmapped;
+                return;
+            }
+            for (int hop = 0; hop < 8; ++hop) {
+                const auto it = moved.find(count_key(*mapped, subsong));
+                if (it == moved.end() || it->second == *mapped)
+                    break;
+                mapped = it->second;
+            }
+            const auto key = fmt::format("{}|{}", start, count_key(ascii_lower(*mapped), subsong));
+            if (own.contains(key) || !seen.insert(key).second) {
+                ++duplicates;
+                return;
+            }
+            // 只換路徑那一段（筆電的 DLL 用同一個函式寫字串，所以照原樣組得出來），其他欄位一個字都不動
+            std::string text(line);
+            const auto old_field = "\"p\":" + json_quoted(*path);
+            const auto at = text.find(old_field);
+            if (at == std::string::npos) {
+                ++unmapped;
+                return;
+            }
+            text.replace(at, old_field.size(), "\"p\":" + json_quoted(*mapped));
+            rows.push_back({start, std::move(text), std::move(*mapped), subsong, json_string(line, "\"img\":").value_or("")});
+        });
+    }
+
+    // 縮圖：主環境沒有那張就用主環境的音樂檔做（同一張封面檔名一樣）；做出來的檔名不同就換掉這一行的 img
+    std::unordered_map<std::string, std::string> thumb_of;   // 路徑|子音軌 → 縮圖檔名
+    for (auto& row : rows) {
+        if (core_api::is_shutting_down())
+            return false;
+        std::error_code ignored;
+        if (!row.img.empty() && std::filesystem::exists(thumbs_dir() + L"\\" + widen(row.img.c_str()) + L".jpg", ignored))
+            continue;
+        const auto key = count_key(row.path, row.subsong);
+        auto found = thumb_of.find(key);
+        if (found == thumb_of.end()) {
+            std::string made;
+            pfc::string8 canonical;
+            if (PathFileExistsW(widen(row.path.c_str()).c_str())) {
+                ::filesystem::g_get_canonical_path(row.path.c_str(), canonical);
+                made = make_thumb(metadb::get()->handle_create(canonical, static_cast<t_uint32>(row.subsong)));
+            }
+            found = thumb_of.emplace(key, std::move(made)).first;
+        }
+        if (found->second.empty() || found->second == row.img)
+            continue;
+        const auto old_field = "\"img\":" + json_quoted(row.img);
+        if (const auto at = row.line.rfind(old_field); at != std::string::npos)
+            row.line.replace(at, old_field.size(), "\"img\":" + json_quoted(found->second));
+        row.img = found->second;
+    }
+
+    std::ranges::stable_sort(rows, {}, &Row::start);
+    std::map<int, std::string> by_year;
+    for (const auto& row : rows)
+        by_year[local_year(row.start)] += row.line + "\n";
+    std::vector<std::wstring> written;
+    {
+        // 跟寫新紀錄、搬檔接回同一把鎖
+        std::scoped_lock lock(file_mutex);
+        for (const auto& [year, text] : by_year) {
+            const auto path = stats_dir() + L"\\laptop-plays-" + std::to_wstring(year) + L".jsonl";
+            if (read_file(path) != text && write_file_atomic(path, text))
+                written.push_back(path);
+        }
+    }
+    for (const auto& path : written)
+        rebuild_js_mirror(path);
+    laptop_signature = std::move(signature);
+
+    fb2k::inMainThread([count = rows.size(), duplicates, unmapped, files = written.size()] {
+        console::print(fmt::format("Nocturne: laptop listening history: {} play(s), {} duplicate(s) skipped, {} unmapped, "
+                                   "{} file(s) updated",
+            count, duplicates, unmapped, files)
+                .c_str());
+    });
+    return !written.empty();
+}
+
+// 開著的期間每 5 分鐘看一次筆電的檔；有新的就重讀次數表（播放清單上的次數跟著更新）
+void start_laptop_watch()
+{
+    std::thread([] {
+        for (;;) {
+            for (int tick = 0; tick < 60; ++tick) {
+                if (core_api::is_shutting_down())
+                    return;
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+            }
+            if (core_api::is_shutting_down())
+                return;
+            if (merge_laptop())
+                load_counts();
+        }
+    }).detach();
+}
+
 // ---------- 新的播放次數：讀檔與快照 ----------
 
 void load_counts()
@@ -1640,7 +1860,10 @@ void load_counts()
     std::error_code error;
     for (const auto& file : std::filesystem::directory_iterator(stats_dir(), error)) {
         const auto name = file.path().filename().wstring();
-        if (!name.starts_with(L"plays-") || file.path().extension() != L".jsonl")
+        // 筆電的播放（laptop-plays-年）也算進新次數與聆聽時間；60 秒規則的次數不算：那是拿來扣主環境 foo_playcount 的，
+        // 主環境的 foo_playcount 沒數到筆電聽的
+        const bool laptop = name.starts_with(L"laptop-plays-");
+        if ((!name.starts_with(L"plays-") && !laptop) || file.path().extension() != L".jsonl")
             continue;
         for_each_line(read_file(file.path().wstring()), [&](std::string_view line) {
             const auto start = static_cast<int64_t>(json_number(line, "\"t\":").value_or(0));
@@ -1657,7 +1880,7 @@ void load_counts()
                 ++entry.added;
                 entry.last_ms = std::max(entry.last_ms, end);
             }
-            if (length > 0 && old_rule_counted(length, listened))
+            if (!laptop && length > 0 && old_rule_counted(length, listened))
                 ++entry.old_rule;
         });
     }
@@ -1668,14 +1891,15 @@ void load_counts()
             counts = std::move(*map);
             counts_loaded = true;
         }
-        // 正在播的這首在載入前就過了門檻：現在補加
+        // 正在播的這首已經過了門檻：檔案裡還沒有這一次（播完才寫），現在補加。
+        // 第一次載入時是載入前過門檻、等著補的；筆電紀錄有新的而重讀時（start_laptop_watch），舊表上加過的也跟著舊表丟了
         metadb_handle_ptr playing;
         {
             std::scoped_lock lock(session_mutex);
             if (current) {
-                if (current->count_pending && add_count(*current, true))
+                if (current->counted && add_count(*current, true))
                     current->count_pending = false;
-                if (current->old_pending && add_count(*current, false))
+                if (current->old_counted && add_count(*current, false))
                     current->old_pending = false;
                 playing = current->track;
             }
@@ -1698,7 +1922,9 @@ void save_baseline_and_load()
         // 先接回搬走的檔再讀次數表，讀到的就是新路徑
         std::thread([items] {
             relink_at_startup(items);
+            merge_laptop();
             load_counts();
+            start_laptop_watch();
         }).detach();
         return;
     }
@@ -1739,7 +1965,9 @@ void save_baseline_and_load()
             console::print(fmt::format("Nocturne: play count baseline saved ({} tracks)", tracks).c_str());
         });
         relink_at_startup(items);
+        merge_laptop();
         load_counts();
+        start_laptop_watch();
     }).detach();
 }
 
