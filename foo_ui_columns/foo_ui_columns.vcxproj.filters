@@ -259,6 +259,9 @@
     <ClCompile Include="eslyric_context_menu.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
+    <ClCompile Include="app_update.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
     <ClCompile Include="cover_line.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
