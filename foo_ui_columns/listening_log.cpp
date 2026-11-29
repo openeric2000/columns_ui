@@ -73,6 +73,8 @@ std::optional<double> listened_seconds(metadb_handle*)
 //   另外兩個小檔：library.js（曲庫總首數、媒體庫根目錄，啟動時寫）、now.js（正在播放，換歌、暫停、停止時寫）。
 //   .js 都是從 .jsonl 或 fb2k 狀態算出來的，刪掉也沒關係，下次啟動會再產生。
 // - 新的播放次數（Step 8）：播放器上看得到的次數改照新門檻算，見下面「新的播放次數」一節與 listening_log.h。
+// - 即時送出（2026-11-29，docs\計畫書\筆電聆聽紀錄即時同步計畫書.md Step 2）只在開發分支（筆電用）：
+//   release 分支沒有 app_update.cpp（主環境沒有啟動器，不送紀錄），這裡只有 Step 3 的 10 秒檢查。
 
 namespace cui::listening_log {
 
@@ -1959,18 +1961,22 @@ std::shared_ptr<const MainCounts> read_main_counts()
     return out;
 }
 
-// 開著的期間每 5 分鐘一輪：
-// - 主環境：筆電的檔有新的就併、重讀次數表；次數有變就重寫給筆電的次數表
-// - 筆電：主環境的次數表換了（啟動器下載了新的）就重讀次數表
+// 開著的期間：
+// - 每 10 秒（2026-11-29 從 5 分鐘改，docs\計畫書\筆電聆聽紀錄即時同步計畫書.md Step 3）：
+//   主環境：筆電的檔有新的就併、重讀次數表；筆電：主環境的次數表換了（啟動器下載了新的）就重讀次數表。
+//   沒變時只比對幾個檔的大小與時間，成本可以忽略
+// - 每 5 分鐘：主環境次數有變就重寫給筆電的次數表（約 3 MB，不跟著改成 10 秒）
 // 播放清單上的次數跟著更新
 void start_laptop_watch()
 {
     std::thread([] {
-        for (;;) {
-            for (int tick = 0; tick < 60; ++tick) {
+        constexpr int check_seconds = 10;
+        constexpr int export_every = 5 * 60 / check_seconds;
+        for (int round = 1;; ++round) {
+            for (int tick = 0; tick < check_seconds; ++tick) {
                 if (core_api::is_shutting_down())
                     return;
-                std::this_thread::sleep_for(std::chrono::seconds(5));
+                std::this_thread::sleep_for(std::chrono::seconds(1));
             }
             if (core_api::is_shutting_down())
                 return;
@@ -1982,7 +1988,7 @@ void start_laptop_watch()
             }
             if (reload)
                 load_counts();   // 載入完會自己輸出次數表
-            else
+            else if (round % export_every == 0)
                 export_counts();
         }
     }).detach();
