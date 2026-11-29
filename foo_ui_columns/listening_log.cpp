@@ -63,6 +63,7 @@ std::optional<double> listened_seconds(metadb_handle*)
 // - 實際聽了幾秒：fb2k 播放中每秒呼叫一次 on_playback_time，數這個就好。暫停時不會呼叫；往後拖動不會讓它變多。
 // - 封面縮圖：網頁讀不到每首歌的封面，所以開始播一首時在背景取封面、裁成正方形縮成 200×200 JPEG，
 //   存到 profile\webview\default\thumbs\（網頁直接 <img> 引用）。檔名＝封面內容的雜湊，同一張封面只存一次。
+//   另存一張 600×600 到 thumbs-l\（同檔名）給總覽磚塊和詳細頁大圖；原圖比 600 小就照原尺寸。
 // - 舊紀錄（Step 3）：第一次啟動時把 foo_enhanced_playcount 已經記下的每次播放時間（%played_times_js%），
 //   連同路徑存成 profile\nocturne-stats\history.jsonl，第一行記切換時間。enhanced 照標籤對紀錄，之後改標籤就讀不到了，
 //   所以趁現在照路徑存一份固定的。已經有這個檔就不再做。
@@ -86,6 +87,7 @@ namespace {
 
 constexpr uint32_t min_listened_seconds = 5;
 constexpr int thumb_size = 200;
+constexpr int thumb_large_size = 600;     // 總覽磚塊、詳細頁大圖用：200 放大會糊（2026-11-29）
 constexpr ULONG thumb_jpeg_quality = 85;
 
 std::wstring widen(const char* text)
@@ -115,6 +117,11 @@ std::wstring stats_dir()
 std::wstring thumbs_dir()
 {
     return profile_dir() + L"\\webview\\default\\thumbs";
+}
+
+std::wstring thumbs_large_dir()
+{
+    return profile_dir() + L"\\webview\\default\\thumbs-l";
 }
 
 int64_t now_unix_ms()
@@ -362,6 +369,49 @@ bool jpeg_encoder(CLSID& clsid)
     return false;
 }
 
+// 裁中間的正方形（同網頁的 background-size:cover）縮成 size×size 存成 JPEG。
+// 先存暫存檔再改名，網頁不會讀到寫到一半的圖；暫存檔名帶執行緒編號，兩首同封面的歌同時做也不會互搶
+bool save_square_jpeg(Gdiplus::Bitmap& source, const CLSID& jpeg, int size, const std::wstring& final_path)
+{
+    const auto width = static_cast<int>(source.GetWidth());
+    const auto height = static_cast<int>(source.GetHeight());
+    const int side = std::min(width, height);
+    const int crop_x = (width - side) / 2;
+    const int crop_y = (height - side) / 2;
+
+    Gdiplus::Bitmap result(size, size, PixelFormat24bppRGB);
+    {
+        Gdiplus::Graphics graphics(&result);
+        graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        graphics.Clear(Gdiplus::Color(255, 24, 24, 24));
+        Gdiplus::ImageAttributes attributes;
+        attributes.SetWrapMode(Gdiplus::WrapModeTileFlipXY);      // 邊緣不要混進透明的黑邊
+        graphics.DrawImage(&source, Gdiplus::Rect(0, 0, size, size), crop_x, crop_y, side, side,
+            Gdiplus::UnitPixel, &attributes);
+    }
+
+    Gdiplus::EncoderParameters parameters{};
+    ULONG quality = thumb_jpeg_quality;
+    parameters.Count = 1;
+    parameters.Parameter[0].Guid = Gdiplus::EncoderQuality;
+    parameters.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+    parameters.Parameter[0].NumberOfValues = 1;
+    parameters.Parameter[0].Value = &quality;
+
+    std::error_code ignored;
+    std::filesystem::create_directories(std::filesystem::path(final_path).parent_path(), ignored);
+    wchar_t temp_suffix[32];
+    std::swprintf(temp_suffix, std::size(temp_suffix), L".%lu.tmp", GetCurrentThreadId());
+    const auto temp_path = final_path + temp_suffix;
+    if (result.Save(temp_path.c_str(), &jpeg, &parameters) != Gdiplus::Ok
+        || !MoveFileExW(temp_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(temp_path.c_str());
+        return std::filesystem::exists(final_path, ignored);
+    }
+    return true;
+}
+
 // 取封面、存縮圖，回傳檔名（不含副檔名）；沒封面或失敗回空字串。已經存過同一張就直接回傳檔名
 std::string make_thumb(const metadb_handle_ptr& track)
 {
@@ -378,67 +428,40 @@ std::string make_thumb(const metadb_handle_ptr& track)
 
         const auto hash = fnv1a(data->get_ptr(), data->get_size());
         const auto key = fmt::format("{:016x}", hash);
-        const auto folder = thumbs_dir();
-        const auto final_path = folder + L"\\" + widen(key.c_str()) + L".jpg";
+        const auto file_name = widen(key.c_str()) + L".jpg";
+        const auto small_path = thumbs_dir() + L"\\" + file_name;
+        const auto large_path = thumbs_large_dir() + L"\\" + file_name;
         std::error_code ignored;
-        if (std::filesystem::exists(final_path, ignored))
+        const bool has_small = std::filesystem::exists(small_path, ignored);
+        const bool has_large = std::filesystem::exists(large_path, ignored);
+        if (has_small && has_large)
             return key;
+        const auto fallback = has_small ? key : std::string{};
 
         if (!ensure_gdiplus())
-            return {};
+            return fallback;
 
         wil::com_ptr<IStream> stream;
         stream.attach(SHCreateMemStream(static_cast<const BYTE*>(data->get_ptr()), gsl::narrow<UINT>(data->get_size())));
         if (!stream)
-            return {};
+            return fallback;
 
         Gdiplus::Bitmap source(stream.get());
         const auto width = static_cast<int>(source.GetWidth());
         const auto height = static_cast<int>(source.GetHeight());
         if (source.GetLastStatus() != Gdiplus::Ok || width <= 0 || height <= 0)
-            return {};
-
-        // 裁中間的正方形（同網頁的 background-size:cover）
-        const int side = std::min(width, height);
-        const int crop_x = (width - side) / 2;
-        const int crop_y = (height - side) / 2;
-
-        Gdiplus::Bitmap result(thumb_size, thumb_size, PixelFormat24bppRGB);
-        {
-            Gdiplus::Graphics graphics(&result);
-            graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-            graphics.Clear(Gdiplus::Color(255, 24, 24, 24));
-            Gdiplus::ImageAttributes attributes;
-            attributes.SetWrapMode(Gdiplus::WrapModeTileFlipXY);      // 邊緣不要混進透明的黑邊
-            graphics.DrawImage(&source, Gdiplus::Rect(0, 0, thumb_size, thumb_size), crop_x, crop_y, side, side,
-                Gdiplus::UnitPixel, &attributes);
-        }
+            return fallback;
 
         CLSID jpeg{};
         if (!jpeg_encoder(jpeg))
-            return {};
-        Gdiplus::EncoderParameters parameters{};
-        ULONG quality = thumb_jpeg_quality;
-        parameters.Count = 1;
-        parameters.Parameter[0].Guid = Gdiplus::EncoderQuality;
-        parameters.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
-        parameters.Parameter[0].NumberOfValues = 1;
-        parameters.Parameter[0].Value = &quality;
+            return fallback;
 
-        std::filesystem::create_directories(folder, ignored);
-        // 先存暫存檔再改名，網頁不會讀到寫到一半的圖；暫存檔名帶執行緒編號，兩首同封面的歌同時做也不會互搶
-        wchar_t temp_suffix[32];
-        std::swprintf(temp_suffix, std::size(temp_suffix), L".%lu.tmp", GetCurrentThreadId());
-        const auto temp_path = final_path + temp_suffix;
-        if (result.Save(temp_path.c_str(), &jpeg, &parameters) != Gdiplus::Ok) {
-            DeleteFileW(temp_path.c_str());
-            return std::filesystem::exists(final_path, ignored) ? key : std::string{};
-        }
-        if (!MoveFileExW(temp_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            DeleteFileW(temp_path.c_str());
-            return std::filesystem::exists(final_path, ignored) ? key : std::string{};
-        }
+        // 已經有小的（大縮圖這版之前播過的歌）只補大的；大的失敗不影響回傳，網頁會退回小的
+        if (!has_small && !save_square_jpeg(source, jpeg, thumb_size, small_path))
+            return {};
+        // 原圖不到 600 就照原尺寸存，不硬放大
+        if (!has_large)
+            save_square_jpeg(source, jpeg, std::min(thumb_large_size, std::min(width, height)), large_path);
         return key;
     } catch (const std::exception&) {
         return {};
