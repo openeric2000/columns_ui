@@ -2,6 +2,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <thread>
 
 // 自編版新增（2026-11-27）：朋友版、筆電版的程式自動更新，fb2k 裡的提示。
 // 計畫書：維護者工作區 docs\計畫書\朋友版程式自動更新計畫書.md（Step 5）
@@ -16,6 +18,8 @@
 // - 按「現在更新」：叫 launch.ps1 -UpdateApp -WaitPid <這個行程>（等 fb2k 關掉 → 系統管理員身分跑安裝程式 → 重開 fb2k），
 //   然後 fb2k 正常關閉（跟選單的結束一樣，設定、播放清單都會存）。按「下次再說」或關掉對話框：這次開著的期間不再問
 // - 主環境（foobar2000.exe 旁邊沒有 update\）、219、169 什麼都不做；公開版（NOCTURNE_PUBLIC_BUILD）整個模組不編進去
+// - 2026-11-29 加 request_send_plays()（計畫書 docs\計畫書\筆電聆聽紀錄即時同步計畫書.md Step 2）：聆聽紀錄每寫一筆就叫
+//   launch.ps1 -SendPlays，筆電聽完一首幾秒內就送到主電腦。只有筆電版的 config.json 有送紀錄的設定，朋友版的啟動器什麼都不做
 
 #ifndef NOCTURNE_PUBLIC_BUILD
 
@@ -203,7 +207,42 @@ public:
 
 initquit_factory_t<AppUpdateInitQuit> app_update_initquit;
 
+std::mutex g_send_mutex;
+bool g_send_running{};   // 有一個 -SendPlays 在跑（受 g_send_mutex 保護）
+bool g_send_again{};     // 跑的期間又寫了新的一筆：跑完再送一次（受 g_send_mutex 保護）
+
 } // namespace
+
+void request_send_plays()
+{
+    std::error_code error;
+    if (!std::filesystem::exists(launcher_path(), error))
+        return;
+    {
+        std::scoped_lock lock(g_send_mutex);
+        // 連續切歌時不同時開好幾個 PowerShell：正在送就記下來，送完再送一次
+        if (g_send_running) {
+            g_send_again = true;
+            return;
+        }
+        g_send_running = true;
+    }
+    std::thread([] {
+        for (;;) {
+            if (const auto handle = run_launcher(L"-SendPlays")) {
+                // 啟動器自己有逾時；這裡最多等 5 分鐘，等不到也照樣往下（不會卡住之後的送出）
+                WaitForSingleObject(handle, 5 * 60 * 1000);
+                CloseHandle(handle);
+            }
+            std::scoped_lock lock(g_send_mutex);
+            if (!g_send_again) {
+                g_send_running = false;
+                return;
+            }
+            g_send_again = false;
+        }
+    }).detach();
+}
 
 } // namespace cui::app_update
 

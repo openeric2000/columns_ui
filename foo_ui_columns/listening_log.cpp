@@ -73,6 +73,12 @@ std::optional<double> listened_seconds(metadb_handle*)
 //   另外兩個小檔：library.js（曲庫總首數、媒體庫根目錄，啟動時寫）、now.js（正在播放，換歌、暫停、停止時寫）。
 //   .js 都是從 .jsonl 或 fb2k 狀態算出來的，刪掉也沒關係，下次啟動會再產生。
 // - 新的播放次數（Step 8）：播放器上看得到的次數改照新門檻算，見下面「新的播放次數」一節與 listening_log.h。
+// - 即時送出（2026-11-29，docs\計畫書\筆電聆聽紀錄即時同步計畫書.md Step 2）：每寫一行就請啟動器送到主電腦
+//   （app_update.cpp 的 request_send_plays；只有筆電版有啟動器和送紀錄的設定，其他環境什麼都不做）。
+
+namespace cui::app_update {
+void request_send_plays();
+}
 
 namespace cui::listening_log {
 
@@ -1294,10 +1300,16 @@ void finish(bool sync)
         panels::playlist_view::PlaylistView::s_on_now_playing_file_change(done->track, done->track);
 
     const auto path = plays_file(done->start_ms);
-    if (sync)
+    // 寫完才請啟動器送（筆電即時同步）；關 fb2k 時也送，啟動器是獨立的行程，fb2k 結束後照樣跑完
+    if (sync) {
         append_line(path, line);
-    else
-        std::thread([path, line] { append_line(path, line); }).detach();
+        app_update::request_send_plays();
+    } else {
+        std::thread([path, line] {
+            append_line(path, line);
+            app_update::request_send_plays();
+        }).detach();
+    }
 }
 
 void start(const metadb_handle_ptr& track)
@@ -1959,18 +1971,22 @@ std::shared_ptr<const MainCounts> read_main_counts()
     return out;
 }
 
-// 開著的期間每 5 分鐘一輪：
-// - 主環境：筆電的檔有新的就併、重讀次數表；次數有變就重寫給筆電的次數表
-// - 筆電：主環境的次數表換了（啟動器下載了新的）就重讀次數表
+// 開著的期間：
+// - 每 10 秒（2026-11-29 從 5 分鐘改，docs\計畫書\筆電聆聽紀錄即時同步計畫書.md Step 3）：
+//   主環境：筆電的檔有新的就併、重讀次數表；筆電：主環境的次數表換了（啟動器下載了新的）就重讀次數表。
+//   沒變時只比對幾個檔的大小與時間，成本可以忽略
+// - 每 5 分鐘：主環境次數有變就重寫給筆電的次數表（約 3 MB，不跟著改成 10 秒）
 // 播放清單上的次數跟著更新
 void start_laptop_watch()
 {
     std::thread([] {
-        for (;;) {
-            for (int tick = 0; tick < 60; ++tick) {
+        constexpr int check_seconds = 10;
+        constexpr int export_every = 5 * 60 / check_seconds;
+        for (int round = 1;; ++round) {
+            for (int tick = 0; tick < check_seconds; ++tick) {
                 if (core_api::is_shutting_down())
                     return;
-                std::this_thread::sleep_for(std::chrono::seconds(5));
+                std::this_thread::sleep_for(std::chrono::seconds(1));
             }
             if (core_api::is_shutting_down())
                 return;
@@ -1982,7 +1998,7 @@ void start_laptop_watch()
             }
             if (reload)
                 load_counts();   // 載入完會自己輸出次數表
-            else
+            else if (round % export_every == 0)
                 export_counts();
         }
     }).detach();
