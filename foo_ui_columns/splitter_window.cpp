@@ -313,8 +313,7 @@ HWND create_now_playing_snapshot(HWND owner, std::unique_ptr<NowPlayingSnapshot>
     DwmSetWindowAttribute(wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
 
     // 不用 ShowWindow：它會把截圖視窗排到整個桌面最上面，fb2k 在背景用快速鍵切換時會閃到別的程式前面（2026-11-23）
-    SetWindowPos(wnd, nocturne_dcomp::overlay_insert_after(owner, wnd), 0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    nocturne_dcomp::show_above_owner(owner, wnd);
     UpdateWindow(wnd);
     return wnd;
 }
@@ -391,9 +390,7 @@ HWND create_now_playing_composition(
     if (!register_now_playing_snapshot_class())
         return nullptr;
 
-    const auto wnd = CreateWindowEx(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        now_playing_snapshot_class_name, L"", WS_POPUP, window_rect.left, window_rect.top, wil::rect_width(window_rect),
-        wil::rect_height(window_rect), owner, nullptr, core_api::get_my_instance(), nullptr);
+    const auto wnd = nocturne_dcomp::create_overlay_window(now_playing_snapshot_class_name, owner, window_rect);
     if (!wnd)
         return nullptr;
 
@@ -403,8 +400,7 @@ HWND create_now_playing_composition(
         DestroyWindow(wnd);
         return nullptr;
     };
-    if (FAILED(g->dcomp->CreateTargetForHwnd(wnd, TRUE, s.target.put())) || FAILED(g->dcomp->CreateVisual(s.root.put()))
-        || FAILED(s.target->SetRoot(s.root.get())))
+    if (!nocturne_dcomp::attach_root(*g, wnd, s.target, s.root))
         return fail();
     if (s.main && !add_snapshot_main_layer(*g, s, s.main.get()))
         return fail();
@@ -419,11 +415,8 @@ HWND create_now_playing_composition(
     s.notify_wnd = notify_wnd;
     SetWindowLongPtr(wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(snapshot.release()));
 
-    // 關掉 Windows 開視窗時的淡入動畫；不用 ShowWindow（會排到整個桌面最上面，見 overlay_insert_after）
-    BOOL disable_transitions = TRUE;
-    DwmSetWindowAttribute(wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
-    SetWindowPos(wnd, nocturne_dcomp::overlay_insert_after(owner, wnd), 0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    // 淡入動畫在建立視窗時已經關掉（create_overlay_window）
+    nocturne_dcomp::show_above_owner(owner, wnd);
     g->dcomp->WaitForCommitCompletion();
     return wnd;
 }

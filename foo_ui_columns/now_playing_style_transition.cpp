@@ -70,7 +70,6 @@ using Signature = std::vector<int>;
 using nocturne_dcomp::Graphics;
 using nocturne_dcomp::graphics;
 using nocturne_dcomp::make_surface;
-using nocturne_dcomp::overlay_insert_after;
 
 // 一層：圖＋以封面中心為準的縮放＋透明度
 struct Layer {
@@ -653,17 +652,7 @@ HWND create_overlay(HWND owner, const RECT& screen)
     if (!class_registered)
         return nullptr;
 
-    // 沒有重新導向點陣圖：畫面完全由 DirectComposition 提供，沒放內容的地方是透明的
-    const auto wnd = CreateWindowEx(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, window_class_name, L"",
-        WS_POPUP, screen.left, screen.top, wil::rect_width(screen), wil::rect_height(screen), owner, nullptr,
-        core_api::get_my_instance(), nullptr);
-
-    if (wnd) {
-        // 關掉 Windows 開視窗時的淡入動畫，一出現就要跟原本的畫面一模一樣
-        BOOL disable_transitions = TRUE;
-        DwmSetWindowAttribute(wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
-    }
-    return wnd;
+    return nocturne_dcomp::create_overlay_window(window_class_name, owner, screen);
 }
 
 // 蓋層：截下來的舊畫面（封面方塊時底下再墊一層內插的底），蓋上去、等它真的合成到螢幕上才回傳
@@ -673,8 +662,7 @@ bool show_overlay(Graphics& g, Transition& transition, HWND owner, Gdiplus::Bitm
     if (!transition.wnd)
         return false;
 
-    if (FAILED(g.dcomp->CreateTargetForHwnd(transition.wnd, TRUE, transition.target.put()))
-        || FAILED(g.dcomp->CreateVisual(transition.root.put())) || FAILED(transition.target->SetRoot(transition.root.get())))
+    if (!nocturne_dcomp::attach_root(g, transition.wnd, transition.target, transition.root))
         return false;
 
     if (base) {
@@ -693,9 +681,7 @@ bool show_overlay(Graphics& g, Transition& transition, HWND owner, Gdiplus::Bitm
 
     if (FAILED(g.dcomp->Commit()))
         return false;
-    // 不用 ShowWindow：它會把蓋層排到整個桌面最上面（見 overlay_insert_after）
-    SetWindowPos(transition.wnd, overlay_insert_after(owner, transition.wnd), 0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    nocturne_dcomp::show_above_owner(owner, transition.wnd);
     g.dcomp->WaitForCommitCompletion();
     [[maybe_unused]] const auto hr = DwmFlush();
     return true;

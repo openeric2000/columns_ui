@@ -1443,19 +1443,13 @@ std::unique_ptr<Chip::SlideOverlay> Chip::create_overlay(nocturne_dcomp::Graphic
     overlay->screen = screen;
     overlay->chip_width = m_chip_width;
 
-    // 沒有重新導向點陣圖：畫面完全由 DirectComposition 提供，沒放內容的地方是透明的。掛在主視窗底下，跟著它在最上層
-    overlay->wnd = CreateWindowEx(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-        slide_class_name, L"", WS_POPUP, screen.left, screen.top, wil::rect_width(screen), height,
-        GetAncestor(m_wnd, GA_ROOT), nullptr, core_api::get_my_instance(), nullptr);
+    // 掛在主視窗底下，跟著它在最上層；滑鼠穿過去（WS_EX_TRANSPARENT）。淡入動畫在建立時就關掉
+    overlay->wnd = nocturne_dcomp::create_overlay_window(
+        slide_class_name, GetAncestor(m_wnd, GA_ROOT), screen, WS_EX_TRANSPARENT);
     if (!overlay->wnd)
         return {};
 
-    // 關掉 Windows 開視窗時的淡入動畫，一出現就要跟底下的裝置顯示一模一樣
-    BOOL disable_transitions = TRUE;
-    DwmSetWindowAttribute(overlay->wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
-
-    if (FAILED(g.dcomp->CreateTargetForHwnd(overlay->wnd, TRUE, overlay->target.put()))
-        || FAILED(g.dcomp->CreateVisual(overlay->visual.put()))) {
+    if (!nocturne_dcomp::attach_root(g, overlay->wnd, overlay->target, overlay->visual)) {
         destroy_overlay(overlay);
         return {};
     }
@@ -1464,7 +1458,7 @@ std::unique_ptr<Chip::SlideOverlay> Chip::create_overlay(nocturne_dcomp::Graphic
     overlay->visual->SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
     overlay->visual->SetOffsetX(offset_x);
     overlay->visual->SetOffsetY(0.f);
-    if (FAILED(overlay->target->SetRoot(overlay->visual.get())) || FAILED(g.dcomp->Commit())) {
+    if (FAILED(g.dcomp->Commit())) {
         destroy_overlay(overlay);
         return {};
     }
