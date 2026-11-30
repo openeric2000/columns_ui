@@ -533,18 +533,9 @@ Gdiplus::Color rgba(BYTE a, BYTE r, BYTE g, BYTE b)
 }
 
 using nocturne_surface::add_rounded;
-
-// 主題字型（Columns UI 的 Common (labels)）；找不到就用系統無襯線
-std::unique_ptr<Gdiplus::FontFamily> create_font_family()
-{
-    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-
-    if (family->GetLastStatus() != Gdiplus::Ok)
-        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-
-    return family;
-}
+// 主題字型（Columns UI 的 Common (labels)，找不到就用系統無襯線）與樣式統一用 nocturne_surface.h 那份（2026-12-01 抽共用）
+using nocturne_surface::regular_style;
+using nocturne_surface::theme_family;
 
 // 暖機 GDI+ 的字型表：進程裡第一次依名稱建立字型家族時，GDI+ 要列舉整台電腦的字型、建內部字型表，
 // 實測 219 要 1.4 秒、169 要 3 秒左右（跟裝了多少字型有關），之後都有快取。不先做的話，第一次顯示提示就在
@@ -617,15 +608,6 @@ void stop()
 
 } // namespace font_warm_up
 
-Gdiplus::FontStyle pick_font_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
-        return Gdiplus::FontStyleBold;
-    return Gdiplus::FontStyleItalic;
-}
-
 // 卡片底的不透明度（0～255）。原本 242（約 95%，幾乎實心）；展開頁封面虛化背景預設開啟後背景會依封面變藍、綠、粉紅，
 // 實心深灰卡片和背景色不搭，所以透出底色（2026-11-08 使用者要求）。第一次調到 205（80%）在深色底上肉眼幾乎看不出差別，
 // 使用者回報「似乎沒動」，所以再降到 150（約 59%）。再透明的話，卡片後面若剛好是亮的文字或圖（播放清單、封面）會透出殘影、壓到卡片上的字
@@ -686,8 +668,8 @@ void draw_static_layer(Gdiplus::Bitmap& bitmap, const Layout& layout, const Cont
     if (text_width <= 0)
         return;
 
-    const auto family = create_font_family();
-    const auto style = pick_font_style(*family);
+    const auto family = theme_family();
+    const auto style = regular_style(*family);
     const Gdiplus::Font caption_font(family.get(), layout.font_caption, style, Gdiplus::UnitPixel);
     const Gdiplus::Font tag_font(family.get(), layout.font_tag, style, Gdiplus::UnitPixel);
     const Gdiplus::Font title_font(family.get(), layout.font_title, style, Gdiplus::UnitPixel);
@@ -821,8 +803,8 @@ void draw_ring(Gdiplus::Bitmap& bitmap, RingCache& cache, const Layout& layout, 
 
     if (content.show_number) {
         if (!cache.family) {
-            cache.family = create_font_family();
-            cache.style = pick_font_style(*cache.family);
+            cache.family = theme_family();
+            cache.style = regular_style(*cache.family);
         }
         if (!cache.font || cache.font_size != layout.font_number) {
             cache.font = std::make_unique<Gdiplus::Font>(

@@ -75,9 +75,10 @@ private:
 
 // 文字顏色（244,240,230）乘上不透明度
 Gdiplus::Color ink(double alpha);
+// 主題字型的字族：GDI+ 字型表還沒暖機完時用系統無襯線（建字族本身用 nocturne_surface.h 那份）
 std::unique_ptr<Gdiplus::FontFamily> theme_family();
-Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family);
-// 圓角路徑統一用 nocturne_surface.h 那份（2026-11-30 抽共用）
+// 字型樣式、圓角路徑統一用 nocturne_surface.h 那份（2026-11-30、12-01 抽共用）
+using nocturne_surface::regular_style;
 using nocturne_surface::add_rounded;
 // 在方框裡置中畫一行字（太長出現刪節號）
 void draw_centered(Gdiplus::Graphics& g, const std::wstring& text, const Gdiplus::Font& font, const Gdiplus::Color& colour,

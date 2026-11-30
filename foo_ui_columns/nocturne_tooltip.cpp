@@ -75,23 +75,9 @@ std::optional<std::wstring> eslyric_tip_text(HWND native)
     return result;
 }
 
-std::unique_ptr<Gdiplus::FontFamily> create_font_family()
-{
-    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-    if (family->GetLastStatus() != Gdiplus::Ok)
-        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-    return family;
-}
-
-Gdiplus::FontStyle pick_font_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
-        return Gdiplus::FontStyleBold;
-    return Gdiplus::FontStyleItalic;
-}
+// 主題字型的字族與樣式統一用 nocturne_surface.h 那份（2026-12-01 抽共用）
+using nocturne_surface::regular_style;
+using nocturne_surface::theme_family;
 
 class TipWindow {
 public:
@@ -211,8 +197,8 @@ bool TipWindow::render(const std::wstring& text, UINT dpi)
     dpi = std::max<UINT>(dpi, USER_DEFAULT_SCREEN_DPI);
     const auto k = static_cast<float>(dpi) / USER_DEFAULT_SCREEN_DPI;
 
-    const auto family = create_font_family();
-    const Gdiplus::Font font(family.get(), font_dip * k, pick_font_style(*family), Gdiplus::UnitPixel);
+    const auto family = theme_family();
+    const Gdiplus::Font font(family.get(), font_dip * k, regular_style(*family), Gdiplus::UnitPixel);
     Gdiplus::StringFormat format(Gdiplus::StringFormat::GenericTypographic());
     format.SetFormatFlags(Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
 
