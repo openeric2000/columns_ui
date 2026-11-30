@@ -6,6 +6,7 @@
 #include "now_playing_cover_zoom.h"
 #include "menu_items.h"
 #include "next_track_toast.h"
+#include "nocturne_common.h"
 #include "nocturne_text.h"
 #include "splitter.h"
 
@@ -41,15 +42,8 @@ constexpr auto fade_in_duration = std::chrono::milliseconds(180);
 constexpr UINT_PTR fade_timer_id = 1;
 constexpr UINT fade_timer_interval_ms = 10;
 
-int dip(int value)
-{
-    return uih::scale_dpi_value(value);
-}
-
-float dip_f(float value)
-{
-    return value * static_cast<float>(uih::scale_dpi_value(1000)) / 1000.0f;
-}
+using nocturne_common::dip;
+using nocturne_common::dip_f;
 
 // 跟 volume_chip.cpp 同一套：draw 畫好的內容用 UpdateLayeredWindow 貼到 wnd（32 位元預乘 alpha 的 DIB）；
 // opacity 是整個視窗再乘上的不透明度（淡入用，0～255）
