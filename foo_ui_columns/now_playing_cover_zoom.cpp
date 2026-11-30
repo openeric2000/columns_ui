@@ -7,6 +7,7 @@
 #include "menu_items.h"
 #include "next_track_toast.h"
 #include "nocturne_common.h"
+#include "nocturne_eslyric_overlay.h"
 #include "nocturne_text.h"
 #include "splitter.h"
 
@@ -901,7 +902,7 @@ namespace cui::lyrics_lock {
 namespace {
 
 constexpr wchar_t window_class_name[] = L"columns_ui_lyrics_lock";
-constexpr char eslyric_window_class[] = "uie_eslyric_wnd_class";
+namespace overlay = nocturne_eslyric_overlay;
 
 std::vector<HWND>& live_windows()
 {
@@ -940,50 +941,6 @@ RECT compute_layout(const RECT& bar_rect)
     return RECT{bar_rect.left + column->left, column->top, bar_rect.left + column->right, bottom};
 }
 
-// 蓋層底下那個 ESLyric 視窗（滾輪、右鍵轉給它）
-HWND find_eslyric_under(HWND wnd, POINT screen_point)
-{
-    struct Search {
-        HWND self;
-        POINT point;
-        HWND found;
-    } search{wnd, screen_point, nullptr};
-
-    EnumChildWindows(
-        GetParent(wnd),
-        [](HWND child, LPARAM lp) -> BOOL {
-            auto& state = *reinterpret_cast<Search*>(lp);
-            if (child == state.self || !IsWindowVisible(child))
-                return TRUE;
-            char name[64]{};
-            GetClassNameA(child, name, static_cast<int>(std::size(name)));
-            if (strcmp(name, eslyric_window_class) != 0)
-                return TRUE;
-            RECT rect{};
-            GetWindowRect(child, &rect);
-            if (!PtInRect(&rect, state.point))
-                return TRUE;
-            state.found = child;
-            return FALSE;
-        },
-        reinterpret_cast<LPARAM>(&search));
-
-    return search.found;
-}
-
-// 滑鼠按鍵訊息（座標是蓋層的用戶區座標）換算成 ESLyric 視窗的座標再送過去
-void forward_client_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-    POINT screen = pt;
-    ClientToScreen(wnd, &screen);
-    const auto target = find_eslyric_under(wnd, screen);
-    if (!target)
-        return;
-    ScreenToClient(target, &screen);
-    SendMessage(target, msg, wp, MAKELPARAM(screen.x, screen.y));
-}
-
 void render(HWND wnd)
 {
     RECT client{};
@@ -1002,25 +959,7 @@ void apply_layout(HWND wnd)
 {
     const auto it = bar_rects().find(wnd);
     const auto target = it == bar_rects().end() ? RECT{} : compute_layout(it->second);
-
-    if (IsRectEmpty(&target)) {
-        if (IsWindowVisible(wnd))
-            ShowWindow(wnd, SW_HIDE);
-        return;
-    }
-
-    RECT current{};
-    GetWindowRect(wnd, &current);
-    MapWindowPoints(HWND_DESKTOP, GetParent(wnd), reinterpret_cast<POINT*>(&current), 2);
-    const auto visible = IsWindowVisible(wnd) != FALSE;
-
-    if (!visible || !EqualRect(&current, &target))
-        SetWindowPos(wnd, HWND_TOP, target.left, target.top, target.right - target.left, target.bottom - target.top,
-            SWP_NOACTIVATE);
-    // 排版批次（defer_layout）可能已經改了大小，所以每次都重貼一次（只是一塊單色，很便宜）
-    render(wnd);
-    if (!visible)
-        SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    overlay::apply_layout(wnd, target, render);
 }
 
 LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1056,19 +995,15 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     // 滾輪、右鍵、中鍵照常交給底下的歌詞
     case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL: {
-        const POINT screen{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (const auto target = find_eslyric_under(wnd, screen))
-            return SendMessage(target, msg, wp, lp);
-        return 0;
-    }
+    case WM_MOUSEHWHEEL:
+        return overlay::forward_wheel(wnd, msg, wp, lp);
     case WM_RBUTTONDOWN:
     case WM_RBUTTONUP:
     case WM_RBUTTONDBLCLK:
     case WM_MBUTTONDOWN:
     case WM_MBUTTONUP:
     case WM_MBUTTONDBLCLK:
-        forward_client_message(wnd, msg, wp, lp);
+        overlay::forward_client_message(wnd, msg, wp, lp);
         return 0;
     }
     return DefWindowProc(wnd, msg, wp, lp);

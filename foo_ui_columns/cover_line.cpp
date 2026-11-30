@@ -3,6 +3,7 @@
 
 #include "menu_items.h"
 #include "next_track_toast.h"
+#include "nocturne_eslyric_overlay.h"
 #include "nocturne_segment.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
@@ -16,7 +17,7 @@ namespace {
 
 constexpr wchar_t hotspot_class_name[] = L"columns_ui_cover_line_hotspot";
 constexpr wchar_t picker_class_name[] = L"columns_ui_cover_line_picker";
-constexpr char eslyric_window_class[] = "uie_eslyric_wnd_class";
+namespace overlay = nocturne_eslyric_overlay;
 // 熱區比那一排的排版高度上下各多一點，比較好點到
 constexpr int hotspot_pad_dip = 10;
 
@@ -544,48 +545,6 @@ RECT compute_layout(const RECT& bar_rect)
         std::min(static_cast<int>(stage_height), *bottom + pad)};
 }
 
-// 熱區底下那個 ESLyric 視窗（右鍵以外的滑鼠訊息轉給它）
-HWND find_eslyric_under(HWND wnd, POINT screen_point)
-{
-    struct Search {
-        HWND self;
-        POINT point;
-        HWND found;
-    } search{wnd, screen_point, nullptr};
-
-    EnumChildWindows(
-        GetParent(wnd),
-        [](HWND child, LPARAM lp) -> BOOL {
-            auto& state = *reinterpret_cast<Search*>(lp);
-            if (child == state.self || !IsWindowVisible(child))
-                return TRUE;
-            char name[64]{};
-            GetClassNameA(child, name, static_cast<int>(std::size(name)));
-            if (strcmp(name, eslyric_window_class) != 0)
-                return TRUE;
-            RECT rect{};
-            GetWindowRect(child, &rect);
-            if (!PtInRect(&rect, state.point))
-                return TRUE;
-            state.found = child;
-            return FALSE;
-        },
-        reinterpret_cast<LPARAM>(&search));
-
-    return search.found;
-}
-
-void forward_client_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    POINT screen{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-    ClientToScreen(wnd, &screen);
-    const auto target = find_eslyric_under(wnd, screen);
-    if (!target)
-        return;
-    ScreenToClient(target, &screen);
-    SendMessage(target, msg, wp, MAKELPARAM(screen.x, screen.y));
-}
-
 void render_hotspot(HWND wnd)
 {
     RECT client{};
@@ -603,24 +562,7 @@ void apply_layout(HWND wnd)
 {
     const auto it = bar_rects().find(wnd);
     const auto target = it == bar_rects().end() ? RECT{} : compute_layout(it->second);
-
-    if (IsRectEmpty(&target)) {
-        if (IsWindowVisible(wnd))
-            ShowWindow(wnd, SW_HIDE);
-        return;
-    }
-
-    RECT current{};
-    GetWindowRect(wnd, &current);
-    MapWindowPoints(HWND_DESKTOP, GetParent(wnd), reinterpret_cast<POINT*>(&current), 2);
-    const auto visible = IsWindowVisible(wnd) != FALSE;
-
-    if (!visible || !EqualRect(&current, &target))
-        SetWindowPos(wnd, HWND_TOP, target.left, target.top, target.right - target.left, target.bottom - target.top,
-            SWP_NOACTIVATE);
-    render_hotspot(wnd);
-    if (!visible)
-        SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    overlay::apply_layout(wnd, target, render_hotspot);
 }
 
 LRESULT CALLBACK hotspot_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -665,15 +607,11 @@ LRESULT CALLBACK hotspot_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MBUTTONDOWN:
     case WM_MBUTTONUP:
     case WM_MBUTTONDBLCLK:
-        forward_client_message(wnd, msg, wp, lp);
+        overlay::forward_client_message(wnd, msg, wp, lp);
         return 0;
     case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL: {
-        const POINT screen{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (const auto target = find_eslyric_under(wnd, screen))
-            return SendMessage(target, msg, wp, lp);
-        return 0;
-    }
+    case WM_MOUSEHWHEEL:
+        return overlay::forward_wheel(wnd, msg, wp, lp);
     }
     return DefWindowProc(wnd, msg, wp, lp);
 }
