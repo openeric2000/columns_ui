@@ -275,6 +275,9 @@ struct State {
     // 截到的背景（視窗大小，BGRA）
     std::vector<uint32_t> backdrop;
     bool has_backdrop{};
+    // 最小化時排到的重截（2026-11-30）：主視窗最小化時展開頁截不到（客戶區是 0），背景會停在上一首的顏色；
+    // 先記著，還原後第一格再截
+    bool recapture_pending{};
     // 不動的那一層：背景（錶框內已調飽和、壓暗）＋背光＋刻度與字
     std::vector<uint32_t> base;
     // 每格畫面：base＋指針、峰值燈、軸蓋
@@ -973,7 +976,53 @@ void rebuild_geometry(State& state, int width, int height, float scale)
     }
 }
 
-// 讀整個展開頁的截圖（BGRA）
+// 只讀展開頁截圖裡錶周圍那一塊（BGRA）：(ox, oy)＝錶左上角在截圖裡的位置，w×h＝錶的大小。
+// fill_backdrop 最遠只取到錶外 10 像素（band_far），多留一點邊，結果跟讀整張一樣。
+// 讀整張（219 是 2947×1048、約 12 MB）要 22～24 ms（2026-11-17 實測）；這塊只有錶加一圈邊。
+// 回傳讀到的那塊在截圖裡的左上角 (sx, sy) 和大小，給 fill_backdrop 換算錶的位置
+bool read_stage_region(HBITMAP stage, int ox, int oy, int w, int h, std::vector<uint32_t>& pixels, int& sx, int& sy,
+    int& sub_w, int& sub_h)
+{
+    BITMAP info{};
+    GetObject(stage, sizeof(info), &info);
+    const auto stage_w = static_cast<int>(info.bmWidth);
+    const auto stage_h = static_cast<int>(info.bmHeight);
+    if (stage_w <= 0 || stage_h <= 0)
+        return false;
+
+    constexpr int margin = 16;
+    sx = std::clamp(ox - margin, 0, stage_w);
+    sy = std::clamp(oy - margin, 0, stage_h);
+    sub_w = std::clamp(ox + w + margin, 0, stage_w) - sx;
+    sub_h = std::clamp(oy + h + margin, 0, stage_h) - sy;
+    if (sub_w <= 0 || sub_h <= 0)
+        return false;
+    BITMAPINFO header{};
+    header.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    header.bmiHeader.biWidth = sub_w;
+    header.bmiHeader.biHeight = -sub_h;
+    header.bmiHeader.biPlanes = 1;
+    header.bmiHeader.biBitCount = 32;
+    header.bmiHeader.biCompression = BI_RGB;
+    const auto screen_dc = wil::GetDC(nullptr);
+    void* sub_bits{};
+    const wil::unique_hbitmap sub_bitmap(CreateDIBSection(screen_dc.get(), &header, DIB_RGB_COLORS, &sub_bits, nullptr, 0));
+    if (!sub_bitmap || !sub_bits)
+        return false;
+    const wil::unique_hdc stage_dc(CreateCompatibleDC(screen_dc.get()));
+    const auto _select_stage = wil::SelectObject(stage_dc.get(), stage);
+    {
+        const wil::unique_hdc sub_dc(CreateCompatibleDC(screen_dc.get()));
+        const auto _select_sub = wil::SelectObject(sub_dc.get(), sub_bitmap.get());
+        BitBlt(sub_dc.get(), 0, 0, sub_w, sub_h, stage_dc.get(), sx, sy, SRCCOPY);
+        GdiFlush();
+    }
+    const auto* sub_pixels = static_cast<const uint32_t*>(sub_bits);
+    pixels.assign(sub_pixels, sub_pixels + static_cast<size_t>(sub_w) * sub_h);
+    return true;
+}
+
+// 讀整個展開頁的截圖（BGRA）；只剩 debug_dump 用（它要整張），錶的背景用 read_stage_region
 bool read_stage_pixels(std::vector<uint32_t>& pixels, int& stage_w, int& stage_h, RECT& stage_screen)
 {
     HWND owner{};
@@ -1138,17 +1187,21 @@ void fill_backdrop(State& state, const std::vector<uint32_t>& pixels, int stage_
 // 取錶框後面的虛化背景
 void capture_backdrop(HWND wnd, State& state)
 {
-    std::vector<uint32_t> pixels;
-    int stage_w{};
-    int stage_h{};
     RECT stage_screen{};
-    if (!read_stage_pixels(pixels, stage_w, stage_h, stage_screen))
+    HWND owner{};
+    const auto stage = panels::splitter::FlatSplitterPanel::s_capture_now_playing_stage(stage_screen, owner);
+    if (!stage)
         return;
 
     RECT screen = state.window_rect;
     MapWindowPoints(GetParent(wnd), HWND_DESKTOP, reinterpret_cast<POINT*>(&screen), 2);
-    fill_backdrop(state, pixels, stage_w, stage_h, static_cast<int>(screen.left - stage_screen.left),
-        static_cast<int>(screen.top - stage_screen.top));
+    const auto ox = static_cast<int>(screen.left - stage_screen.left);
+    const auto oy = static_cast<int>(screen.top - stage_screen.top);
+    std::vector<uint32_t> pixels;
+    int sx{}, sy{}, sub_w{}, sub_h{};
+    if (!read_stage_region(stage.get(), ox, oy, state.width, state.height, pixels, sx, sy, sub_w, sub_h))
+        return;
+    fill_backdrop(state, pixels, sub_w, sub_h, ox - sx, oy - sy);
 }
 
 // ---- 錶面（不動的部分）----
@@ -4017,6 +4070,11 @@ void recapture(HWND wnd)
     auto* state = state_of(wnd);
     if (!state || !IsWindowVisible(wnd))
         return;
+    if (IsIconic(GetAncestor(wnd, GA_ROOT))) {
+        state->recapture_pending = true;
+        return;
+    }
+    state->recapture_pending = false;
     capture_backdrop(wnd, *state);
     present(wnd, *state);
 }
@@ -4092,6 +4150,9 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
                 KillTimer(wnd, frame_timer_id);
                 return 0;
             }
+            // 最小化期間排到的重截：還原後第一格補截（recapture 裡最小化時會再記一次，不會截到空的）
+            if (state->recapture_pending && !IsIconic(GetAncestor(wnd, GA_ROOT)))
+                recapture(wnd);
             const auto now = GetTickCount64();
             const auto dt = std::clamp((now - state->last_tick) / 1000.0, 0.001, 0.1);
             state->last_tick = now;
@@ -4316,9 +4377,7 @@ void draw_into_slide(HWND wnd, const RECT& bar_rect, HBITMAP stage, const RECT& 
 
     BITMAP info{};
     GetObject(stage, sizeof(info), &info);
-    const auto stage_w = static_cast<int>(info.bmWidth);
-    const auto stage_h = static_cast<int>(info.bmHeight);
-    if (stage_w <= 0 || stage_h <= 0)
+    if (info.bmWidth <= 0 || info.bmHeight <= 0)
         return;
     const auto moved = !EqualRect(&state->window_rect, &target) || is_restyled(*state, *content, style);
     adopt_target(*state, *content, style, target, moved);
@@ -4329,38 +4388,12 @@ void draw_into_slide(HWND wnd, const RECT& bar_rect, HBITMAP stage, const RECT& 
     const auto ox = static_cast<int>(screen.left - stage_screen.left);
     const auto oy = static_cast<int>(screen.top - stage_screen.top);
 
-    // 只讀錶周圍那一塊（2026-11-17）：fill_backdrop 最遠只取到錶外 10 像素（band_far），多留一點邊，結果跟讀整張一樣。
-    // 以前用 GetDIBits 把整張展開頁截圖（219 是 2947×1048、約 12 MB）讀成陣列，這一格要 22～24 ms，展開要等它畫完才開始滑
-    constexpr int margin = 16;
-    const auto sx = std::clamp(ox - margin, 0, stage_w);
-    const auto sy = std::clamp(oy - margin, 0, stage_h);
-    const auto sub_w = std::clamp(ox + state->width + margin, 0, stage_w) - sx;
-    const auto sub_h = std::clamp(oy + state->height + margin, 0, stage_h) - sy;
-    if (sub_w <= 0 || sub_h <= 0)
+    // 只讀錶周圍那一塊（2026-11-17，2026-11-30 抽成 read_stage_region 跟 capture_backdrop 共用）：
+    // 以前讀整張，這一格要 22～24 ms，展開要等它畫完才開始滑
+    std::vector<uint32_t> pixels;
+    int sx{}, sy{}, sub_w{}, sub_h{};
+    if (!read_stage_region(stage, ox, oy, state->width, state->height, pixels, sx, sy, sub_w, sub_h))
         return;
-    BITMAPINFO header{};
-    header.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    header.bmiHeader.biWidth = sub_w;
-    header.bmiHeader.biHeight = -sub_h;
-    header.bmiHeader.biPlanes = 1;
-    header.bmiHeader.biBitCount = 32;
-    header.bmiHeader.biCompression = BI_RGB;
-    const auto screen_dc = wil::GetDC(nullptr);
-    void* sub_bits{};
-    const wil::unique_hbitmap sub_bitmap(
-        CreateDIBSection(screen_dc.get(), &header, DIB_RGB_COLORS, &sub_bits, nullptr, 0));
-    if (!sub_bitmap || !sub_bits)
-        return;
-    const wil::unique_hdc stage_dc(CreateCompatibleDC(screen_dc.get()));
-    const auto _select_stage = wil::SelectObject(stage_dc.get(), stage);
-    {
-        const wil::unique_hdc sub_dc(CreateCompatibleDC(screen_dc.get()));
-        const auto _select_sub = wil::SelectObject(sub_dc.get(), sub_bitmap.get());
-        BitBlt(sub_dc.get(), 0, 0, sub_w, sub_h, stage_dc.get(), sx, sy, SRCCOPY);
-        GdiFlush();
-    }
-    const auto* sub_pixels = static_cast<const uint32_t*>(sub_bits);
-    const std::vector<uint32_t> pixels(sub_pixels, sub_pixels + static_cast<size_t>(sub_w) * sub_h);
 
     fill_backdrop(*state, pixels, sub_w, sub_h, ox - sx, oy - sy);
     if (!ensure_dib(*state))
@@ -4370,6 +4403,9 @@ void draw_into_slide(HWND wnd, const RECT& bar_rect, HBITMAP stage, const RECT& 
 
     // 畫好的那一格是預乘透明度的（跟分層視窗用的同一張），照樣疊上去
     const BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    const auto screen_dc = wil::GetDC(nullptr);
+    const wil::unique_hdc stage_dc(CreateCompatibleDC(screen_dc.get()));
+    const auto _select_stage = wil::SelectObject(stage_dc.get(), stage);
     GdiAlphaBlend(stage_dc.get(), ox, oy, state->width, state->height, state->memory_dc.get(), 0, 0, state->width,
         state->height, blend);
     state->slide_ready = true;
