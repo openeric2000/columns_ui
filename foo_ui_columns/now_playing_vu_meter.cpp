@@ -394,6 +394,8 @@ struct State {
     bool dsd_candidate{};
     double dsd_silent_for{};
     bool dsd_active{};
+    // 這一首是照「上一首要接手」直接接手的（見 use_dsd_source）：fb2k 其實有給資料就退回
+    bool dsd_presumed{};
     // 上一格的時間（steady_clock 秒；2026-11-30 前用 GetTickCount64，只有 16 ms 解析度）與每格時間的平均（換算平均格數用）
     double last_tick{};
     double frame_dt{1 / 64.0};
@@ -2669,11 +2671,41 @@ void log_needles(const State& state, double dt, const double* rms, double refere
 // 前 50 秒小約 1.5 dB，但平均版 3 秒就把副歌拉回平均，副歌紅區中位 0.5%、燈中位每分鐘 0 次，主副歌幾乎一樣高。
 // 這版：60 秒後每 10 秒一段，指針高低跟音訊大小的斜率 0.62 → 1.09（1＝音訊大幾 dB 指針就高幾 VU），
 // 最大聲段落紅區約 7%、小聲段落約 0%；整首紅區中位 6.9%、指針中位 −2.0 VU
+// 「自動」校準的起點（2026-11-30）：fb2k 剛開完（或 VU 視窗新建）時沒有上一首可接，原本拿第一格有聲音的音量當起點，
+// 前奏小聲時起點太低，指針頂到 +3、峰值燈亮約 0.7 秒（219 錄影：深愛前奏 −41 dB，校準值兩秒才從 −28.4 爬到 −24.8）。
+// 改成換歌和關掉 VU 視窗時記下段落音量與保持值，新開的第一首從記下的值接著走，跟換歌一樣
+constexpr auto auto_hold_config_key = "nocturne.vu.autoHoldDb";
+constexpr auto auto_power_config_key = "nocturne.vu.autoPowerDb";
+
+void save_auto_calibration(const State& state)
+{
+    if (!state.auto_hold_valid || state.auto_power <= 0)
+        return;
+    const auto store = fb2k::configStore::get();
+    store->setConfigFloat(auto_hold_config_key, state.auto_hold_db);
+    store->setConfigFloat(auto_power_config_key, 10.0 * std::log10(state.auto_power));
+}
+
+bool load_auto_calibration(State& state)
+{
+    const auto store = fb2k::configStore::get();
+    const auto hold = store->getConfigFloat(auto_hold_config_key, std::nan(""));
+    const auto power_db = store->getConfigFloat(auto_power_config_key, std::nan(""));
+    if (!std::isfinite(hold) || !std::isfinite(power_db))
+        return false;
+    state.auto_hold_db = hold;
+    state.auto_power = std::pow(10.0, power_db / 10.0);
+    state.auto_hold_valid = true;
+    return true;
+}
+
 void update_auto_reference(State& state, double dt, const double* rms)
 {
     const auto power = (rms[0] * rms[0] + rms[1] * rms[1]) / 2.0;
     if (power <= std::pow(10.0, auto_gate_dbfs / 10.0))
         return;
+    if (!state.auto_hold_valid)
+        load_auto_calibration(state);
     const auto warming = state.auto_warm < auto_warm_seconds;
     const auto tau = warming ? auto_fast_seconds : auto_section_seconds;
     state.auto_power = state.auto_power <= 0 ? power : state.auto_power + (power - state.auto_power) * std::min(1.0, dt / tau);
@@ -2694,6 +2726,19 @@ void update_auto_reference(State& state, double dt, const double* rms)
 
 // 播 DSD 時 fb2k 給的資料連續這麼久全是 0，就改成自己讀檔
 constexpr double dsd_takeover_seconds = 0.3;
+// 上一首 DSD 是不是靠自己讀檔（2026-11-30）：是的話下一首（含重開 fb2k 後）一開始就接手，不用先等 0.3 秒全是 0——
+// 播放中才展開頁面時，指針原本要停 0.3 秒才動。fb2k 其實有給資料（例如 SACD 輸出改回 PCM）就退回、清掉這個記憶
+constexpr auto dsd_takeover_config_key = "nocturne.vu.dsdTakeoverExpected";
+bool& dsd_takeover_expected()
+{
+    static bool value = fb2k::configStore::get()->getConfigBool(dsd_takeover_config_key, false);
+    return value;
+}
+void set_dsd_takeover_expected(bool value)
+{
+    if (std::exchange(dsd_takeover_expected(), value) != value)
+        fb2k::configStore::get()->setConfigBool(dsd_takeover_config_key, value);
+}
 
 // 這一格要不要改用自己讀 DSD 檔（見 now_playing_dsd_source.h）：本機的 .dff／.dsf，而且 fb2k 給的資料連續
 // dsd_takeover_seconds 秒全是 0。同一首接手後就一直自己讀，換歌重新判斷。fb2k_silent＝這一格 fb2k 的資料全是 0（或拿不到）
@@ -2709,15 +2754,30 @@ bool use_dsd_source(State& state, double dt, bool fb2k_silent, metadb_handle_ptr
         state.dsd_candidate = dsd_source::is_candidate(track);
         state.dsd_silent_for = 0;
         state.dsd_active = false;
+        state.dsd_presumed = false;
     }
     if (!state.dsd_candidate)
         return false;
+    // 照記憶直接接手的這首，fb2k 其實有給資料：退回用 fb2k 的，以後也先等 0.3 秒
+    if (state.dsd_presumed && !fb2k_silent) {
+        state.dsd_active = false;
+        state.dsd_presumed = false;
+        state.dsd_silent_for = 0;
+        set_dsd_takeover_expected(false);
+    }
+    if (!state.dsd_active && dsd_takeover_expected() && fb2k_silent) {
+        state.dsd_active = true;
+        state.dsd_presumed = true;
+        return true;
+    }
     if (!state.dsd_active) {
         // 還沒接手也先讀一次播放位置：平滑時鐘要從換歌第一格定錨，等 0.3 秒接手時 fb2k 回報的位置可能已經停住了
         // （2026-11-30，見 now_playing_dsd_source.cpp 的 PositionClock）
         dsd_source::playback_seconds();
         state.dsd_silent_for = fb2k_silent ? state.dsd_silent_for + dt : 0;
         state.dsd_active = dsd_source::forced() || state.dsd_silent_for >= dsd_takeover_seconds;
+        if (state.dsd_active && !dsd_source::forced())
+            set_dsd_takeover_expected(true);
 #if defined(NOCTURNE_BUILD_DEV)
         if (state.dsd_active) {
             pfc::string8 profile;
@@ -4266,6 +4326,8 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         windows.erase(std::remove(windows.begin(), windows.end(), wnd), windows.end());
         if (const auto& open_picker = picker::current(); open_picker && open_picker->meter == wnd)
             picker::close();
+        if (const auto* state = state_of(wnd))
+            save_auto_calibration(*state);
         states().erase(wnd);
         break;
     }
@@ -4347,6 +4409,7 @@ public:
         }
         // 換歌：「自動」校準重新快速找位置（保留上一首的平均當起點，同一張專輯不會跳）
         for (const auto& [wnd, state] : states()) {
+            save_auto_calibration(*state);
             state->auto_warm = 0;
             state->spec_auto_warm = 0;
         }
