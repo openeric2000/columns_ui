@@ -231,15 +231,7 @@ Gdiplus::Color rgba(BYTE a, BYTE r, BYTE g, BYTE b)
     return Gdiplus::Color(a, r, g, b);
 }
 
-void add_round_rect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
-{
-    const auto d = radius * 2;
-    path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-    path.AddArc(rect.GetRight() - d, rect.Y, d, d, 270, 90);
-    path.AddArc(rect.GetRight() - d, rect.GetBottom() - d, d, d, 0, 90);
-    path.AddArc(rect.X, rect.GetBottom() - d, d, d, 90, 90);
-    path.CloseFigure();
-}
+using nocturne_surface::add_rounded;
 
 // 主題字型（Columns UI 的 Common (labels)）；找不到就用系統無襯線
 std::unique_ptr<Gdiplus::FontFamily> create_font_family()
@@ -355,7 +347,7 @@ void draw_static_layer(Gdiplus::Bitmap& bitmap, const Layout& layout, const Cont
 
     // 底色、細邊跟其他浮動元件統一（nocturne_surface.h），不透明度維持 card_alpha（半透明，透出展開頁背景色）
     Gdiplus::GraphicsPath card;
-    add_round_rect(card, Gdiplus::RectF(0.5f, 0.5f, width - 1, height - 1), static_cast<float>(layout.radius));
+    add_rounded(card, Gdiplus::RectF(0.5f, 0.5f, width - 1, height - 1), static_cast<float>(layout.radius));
     Gdiplus::SolidBrush background(nocturne_surface::fill_colour(card_alpha));
     g.FillPath(&background, &card);
     Gdiplus::Pen border(nocturne_surface::edge_colour(), 1.f);
@@ -367,7 +359,7 @@ void draw_static_layer(Gdiplus::Bitmap& bitmap, const Layout& layout, const Cont
         const Gdiplus::RectF box(x, (height - layout.cover) / 2.f, static_cast<float>(layout.cover),
             static_cast<float>(layout.cover));
         Gdiplus::GraphicsPath cover_path;
-        add_round_rect(cover_path, box, static_cast<float>(layout.cover_radius));
+        add_rounded(cover_path, box, static_cast<float>(layout.cover_radius));
 
         if (cover) {
             g.SetClip(&cover_path);
@@ -442,7 +434,7 @@ void draw_static_layer(Gdiplus::Bitmap& bitmap, const Layout& layout, const Cont
         const auto pill_x = x + caption_bounds.Width + layout.gap * 0.6f;
         const auto pill_y = y + (caption_box - pill_height) / 2.f;
         Gdiplus::GraphicsPath pill;
-        add_round_rect(pill,
+        add_rounded(pill,
             Gdiplus::RectF(pill_x, pill_y, tag_bounds.Width + layout.tag_pad_x * 2, pill_height), pill_height / 2.f);
         Gdiplus::Pen pill_border(rgba(56, 255, 255, 255), 1.f);
         g.DrawPath(&pill_border, &pill);
@@ -1159,7 +1151,7 @@ void Controller::render_and_present(const Want& want, const Layout& layout, doub
         Gdiplus::Graphics g(&m_surface.canvas());
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         Gdiplus::GraphicsPath card;
-        add_round_rect(card, Gdiplus::RectF(0.5f, 0.5f, static_cast<float>(layout.width) - 1, static_cast<float>(layout.height) - 1),
+        add_rounded(card, Gdiplus::RectF(0.5f, 0.5f, static_cast<float>(layout.width) - 1, static_cast<float>(layout.height) - 1),
             static_cast<float>(layout.radius));
         Gdiplus::SolidBrush wash(rgba(24, 255, 255, 255));
         g.FillPath(&wash, &card);

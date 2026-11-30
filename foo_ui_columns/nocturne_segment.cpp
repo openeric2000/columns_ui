@@ -156,21 +156,6 @@ Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family)
     return family.IsStyleAvailable(Gdiplus::FontStyleBold) ? Gdiplus::FontStyleBold : Gdiplus::FontStyleItalic;
 }
 
-void add_rounded(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
-{
-    radius = std::min({radius, rect.Width / 2.f, rect.Height / 2.f});
-    if (radius <= 0.f) {
-        path.AddRectangle(rect);
-        return;
-    }
-    const auto d = radius * 2.f;
-    path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-    path.AddArc(rect.GetRight() - d, rect.Y, d, d, 270, 90);
-    path.AddArc(rect.GetRight() - d, rect.GetBottom() - d, d, d, 0, 90);
-    path.AddArc(rect.X, rect.GetBottom() - d, d, d, 90, 90);
-    path.CloseFigure();
-}
-
 namespace {
 
 void draw_aligned(Gdiplus::Graphics& g, const std::wstring& text, const Gdiplus::Font& font, const Gdiplus::Color& colour,

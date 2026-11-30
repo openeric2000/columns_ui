@@ -16,6 +16,8 @@
 #include <thread>
 #include <vector>
 
+#include "nocturne_surface.h"
+
 namespace cui::nocturne_segment {
 
 using Clock = std::chrono::steady_clock;
@@ -75,7 +77,8 @@ private:
 Gdiplus::Color ink(double alpha);
 std::unique_ptr<Gdiplus::FontFamily> theme_family();
 Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family);
-void add_rounded(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius);
+// 圓角路徑統一用 nocturne_surface.h 那份（2026-11-30 抽共用）
+using nocturne_surface::add_rounded;
 // 在方框裡置中畫一行字（太長出現刪節號）
 void draw_centered(Gdiplus::Graphics& g, const std::wstring& text, const Gdiplus::Font& font, const Gdiplus::Color& colour,
     const Gdiplus::RectF& box);
