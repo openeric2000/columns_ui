@@ -534,6 +534,12 @@ void ProgressBar::tick()
         set_interval(interval_hidden_ms);
         return;
     }
+    // 主視窗最小化時看不到，但視窗還算「可見」，原本照樣每 16 ms 讀位置、還把系統計時精度拉到 1 ms（2026-11-30）。
+    // 改成跟暫停一樣 100 ms 看一次、不讀位置；還原後下一次就回到 16 ms（最多晚 100 ms，被還原動畫蓋住）
+    if (IsIconic(GetAncestor(m_wnd, GA_ROOT))) {
+        set_interval(interval_idle_ms);
+        return;
+    }
 
     const auto view = sample_view();
     apply_view(view);

@@ -32,6 +32,8 @@ constexpr double pi = 3.14159265358979323846;
 
 constexpr UINT_PTR frame_timer_id = 1;
 constexpr UINT frame_interval_ms = 15;
+// 主視窗最小化時：不算指針、不畫，只隔這麼久看一下還原了沒（2026-11-30，219 VU 模式最小化時主執行緒每秒還花 177 ms）
+constexpr UINT minimized_interval_ms = 100;
 // 換歌後背景（封面虛化）會換，過一下再重截兩次：ESLyric 換圖要一點時間
 constexpr UINT_PTR recapture_timer_id = 2;
 constexpr UINT_PTR recapture_late_timer_id = 3;
@@ -278,6 +280,8 @@ struct State {
     // 最小化時排到的重截（2026-11-30）：主視窗最小化時展開頁截不到（客戶區是 0），背景會停在上一首的顏色；
     // 先記著，還原後第一格再截
     bool recapture_pending{};
+    // 最小化中，計時器已改成 minimized_interval_ms
+    bool minimized_slow{};
     // 不動的那一層：背景（錶框內已調飽和、壓暗）＋背光＋刻度與字
     std::vector<uint32_t> base;
     // 每格畫面：base＋指針、峰值燈、軸蓋
@@ -4150,8 +4154,17 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
                 KillTimer(wnd, frame_timer_id);
                 return 0;
             }
-            // 最小化期間排到的重截：還原後第一格補截（recapture 裡最小化時會再記一次，不會截到空的）
-            if (state->recapture_pending && !IsIconic(GetAncestor(wnd, GA_ROOT)))
+            // 最小化時看不到：計時器放慢、不算也不畫（別處重設成 15 ms 的話這裡會再放慢）。
+            // 還原後第一格回到 15 ms；指針的 dt 最多算 0.1 秒，不會一下甩太遠
+            if (IsIconic(GetAncestor(wnd, GA_ROOT))) {
+                SetTimer(wnd, frame_timer_id, minimized_interval_ms, nullptr);
+                state->minimized_slow = true;
+                return 0;
+            }
+            if (std::exchange(state->minimized_slow, false))
+                SetTimer(wnd, frame_timer_id, frame_interval_ms, nullptr);
+            // 最小化期間排到的重截：還原後第一格補截
+            if (state->recapture_pending)
                 recapture(wnd);
             const auto now = GetTickCount64();
             const auto dt = std::clamp((now - state->last_tick) / 1000.0, 0.001, 0.1);
