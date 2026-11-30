@@ -25,6 +25,7 @@
 #include "playlist_item_helpers.h"
 #include "cover_line.h"
 #include "listening_log.h"
+#include "now_playing_dsd_source.h"
 
 namespace cui::main_menu {
 
@@ -681,8 +682,11 @@ public:
 
     void on_playback_pause(bool state) override
     {
+        // ASIO 原生 DSD 跳轉、換歌後停住過的這首，fb2k 回報的位置比聲音慢約 1 秒，暫停時改記定錨時鐘的位置
+        // （2026-11-30，見 now_playing_dsd_source.h 的 stalled_pause_position）
         if (state)
-            set_paused_position(playback_control::get()->playback_get_position());
+            set_paused_position(
+                dsd_source::stalled_pause_position().value_or(playback_control::get()->playback_get_position()));
         else
             clear_paused_position();
     }

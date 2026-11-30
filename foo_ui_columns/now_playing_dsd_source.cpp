@@ -632,6 +632,14 @@ public:
         return now + m_last_estimate;
     }
     void reset() { m_samples.clear(); }
+    // 從指定位置重新定錨（暫停後繼續：見 StallWatch）
+    void anchor_at(double position)
+    {
+        const auto now = seconds_now();
+        m_samples.clear();
+        m_samples.emplace_back(now, position - now);
+        m_last_estimate = position - now;
+    }
 
 private:
     static constexpr double window_s = 4.0;
@@ -660,6 +668,117 @@ bool anchor_wanted()
 #endif
 }
 
+// 進度條與時間文字什麼時候改用定錨時鐘（2026-11-30，見 stalled_track_position）。進度條、時間文字看不到 fb2k 給視覺化的資料，
+// 不知道是不是原生 DSD，所以看症狀：本機 DSD 跳轉或換歌後 0.3～2 秒內，fb2k 回報的位置比時鐘落後超過 0.25 秒，就當這首會停住，
+// 之後整首都用時鐘。PCM 輸出（SACD 設 PCM）回報的位置不會停，照舊用 fb2k 的。上一首停過的話下一首一開始就先用時鐘
+// （不然每首前 0.3 秒紅線停住、偵測到才往前跳 0.3 秒）；跳轉後 1 秒回報的位置一直正常就改回 fb2k 的。
+// 暫停、繼續不改判斷。219 錄影（2026-11-30）：停住過的這首按暫停時，fb2k 回報的位置比聲音慢約 0.9 秒，時間文字退一秒、紅線往回跳，
+// 繼續後回報的位置不再停、但一直慢那麼多。所以暫停時記下時鐘的位置（給暫停中的時間文字和進度條），繼續時時鐘從那裡接著推
+class StallWatch {
+public:
+    std::optional<double> position()
+    {
+        const auto api = play_control::get();
+        if (!api->is_playing() || api->is_paused())
+            return {};
+        if (!m_track_checked) {
+            m_track_checked = true;
+            metadb_handle_ptr track;
+            m_candidate = api->get_now_playing(track) && is_candidate(track);
+            m_stalled = m_candidate && s_expect_stall;
+        }
+        if (!m_candidate)
+            return {};
+
+        // 時鐘每格都要問，跳轉後第一格才會定錨在跳轉目標（VU 沒開時也一樣）
+        const auto clock = g_clock.position();
+        const auto reported = api->playback_get_position();
+        const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!m_armed) {
+            m_armed = true;
+            m_since = now;
+            m_start = reported;
+            m_round_stalled = false;
+        }
+        const auto elapsed = now - m_since;
+        if (m_deciding && elapsed <= decide_s) {
+            const auto lag = elapsed - (reported - m_start);
+            if (elapsed >= stall_min_s && lag > stall_lag_s) {
+                m_stalled = m_round_stalled = s_expect_stall = true;
+            } else if (elapsed >= normal_after_s && !m_round_stalled && lag < normal_lag_s) {
+                m_stalled = s_expect_stall = false;
+            }
+        }
+        if (!m_stalled) {
+            m_last_time = 0;
+            return {};
+        }
+        m_last_position = clock;
+        m_last_time = now;
+        return clock;
+    }
+    // 暫停中：停住過的這首傳回按下暫停那一刻時鐘的位置（從暫停前最後一次算的位置往後推到第一次被問的時候），其他情況傳回空。
+    // 暫停的通知誰先收到不一定，所以第一次被問時才算、之後都傳回同一個值
+    std::optional<double> pause_position()
+    {
+        if (!m_pause_position && m_stalled && m_last_time > 0) {
+            const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            m_pause_position = m_last_position + std::clamp(now - m_last_time, 0.0, 0.1);
+        }
+        return m_pause_position;
+    }
+    // 換歌、開始播、停止：重新判斷這首是不是本機 DSD
+    void reset_track()
+    {
+        m_track_checked = false;
+        m_armed = false;
+        m_deciding = true;
+        m_last_time = 0;
+        m_pause_position.reset();
+    }
+    // 跳轉：重新量這一次有沒有停住（暫停中跳轉時，暫停位置改成跳轉目標，見 menu_items.cpp）
+    void reset_seek()
+    {
+        m_armed = false;
+        m_deciding = true;
+        m_last_time = 0;
+        m_pause_position.reset();
+    }
+    // 暫停：記下時鐘的位置。繼續：時鐘從暫停的位置接著推，不定錨在 fb2k 回報的（慢了的）位置
+    void on_pause(bool paused)
+    {
+        m_armed = false;
+        m_deciding = false;
+        if (paused) {
+            pause_position();
+            return;
+        }
+        if (const auto resume_at = std::exchange(m_pause_position, std::nullopt))
+            g_clock.anchor_at(*resume_at);
+        m_last_time = 0;
+    }
+
+private:
+    static constexpr double stall_min_s = 0.3;
+    static constexpr double stall_lag_s = 0.25;
+    static constexpr double normal_after_s = 1.0;
+    static constexpr double normal_lag_s = 0.1;
+    static constexpr double decide_s = 2.0;
+    static inline bool s_expect_stall{};
+    bool m_track_checked{};
+    bool m_candidate{};
+    bool m_stalled{};
+    bool m_armed{};
+    bool m_deciding{true};
+    bool m_round_stalled{};
+    double m_since{};
+    double m_start{};
+    double m_last_position{};
+    double m_last_time{};
+    std::optional<double> m_pause_position;
+};
+StallWatch g_stall_watch;
+
 class PositionClockReset : public play_callback_static {
 public:
     unsigned get_flags() override
@@ -667,11 +786,31 @@ public:
         return flag_on_playback_starting | flag_on_playback_new_track | flag_on_playback_stop | flag_on_playback_seek
             | flag_on_playback_pause;
     }
-    void on_playback_starting(play_control::t_track_command, bool) override { g_clock.reset(); }
-    void on_playback_new_track(metadb_handle_ptr) override { g_clock.reset(); }
-    void on_playback_stop(play_control::t_stop_reason) override { g_clock.reset(); }
-    void on_playback_seek(double) override { g_clock.reset(); }
-    void on_playback_pause(bool) override { g_clock.reset(); }
+    void on_playback_starting(play_control::t_track_command, bool) override
+    {
+        g_clock.reset();
+        g_stall_watch.reset_track();
+    }
+    void on_playback_new_track(metadb_handle_ptr) override
+    {
+        g_clock.reset();
+        g_stall_watch.reset_track();
+    }
+    void on_playback_stop(play_control::t_stop_reason) override
+    {
+        g_clock.reset();
+        g_stall_watch.reset_track();
+    }
+    void on_playback_seek(double) override
+    {
+        g_clock.reset();
+        g_stall_watch.reset_seek();
+    }
+    void on_playback_pause(bool paused) override
+    {
+        g_clock.reset();
+        g_stall_watch.on_pause(paused);
+    }
     void on_playback_edited(metadb_handle_ptr) override {}
     void on_playback_dynamic_info(const file_info&) override {}
     void on_playback_dynamic_info_track(const file_info&) override {}
@@ -716,6 +855,18 @@ bool read(const metadb_handle_ptr& track, double end_seconds, size_t samples, au
 double playback_seconds()
 {
     return g_clock.position() + playback_offset_s;
+}
+
+std::optional<double> stalled_track_position()
+{
+    return g_stall_watch.position();
+}
+
+std::optional<double> stalled_pause_position()
+{
+    if (!play_control::get()->is_paused())
+        return {};
+    return g_stall_watch.pause_position();
 }
 
 bool forced()

@@ -6,6 +6,7 @@
 #include "now_playing_progress.h"
 #include "menu_items.h"
 #include "nocturne_timing.h"
+#include "now_playing_dsd_source.h"
 
 #pragma comment(lib, "winmm.lib")
 
@@ -478,6 +479,13 @@ View ProgressBar::sample_view()
     if (m_seek_hold) {
         position = m_seek_hold->seconds;
         view.preview_seconds = position;
+    } else if (const auto anchored = view.paused ? std::nullopt : dsd_source::stalled_track_position()) {
+        // ASIO 原生 DSD 跳轉、換歌後 fb2k 回報的位置會停約 1.6 秒、之後整首都慢那麼多，聲音其實馬上出來（2026-11-30，
+        // 見 now_playing_dsd_source.h）：改用跟 VU 同一套定錨時鐘。時間文字（%cui_time_text%）也跟著這個位置走，
+        // 每過一整秒通知一次重算，跟 fb2k 自己每秒更新的次數一樣
+        m_smoother.reset();
+        position = std::min(*anchored, length);
+        view.preview_seconds = position;
     } else {
         auto source = playback->playback_get_position();
         // 暫停中 ASIO+DSD 回報的位置會前後跳（見 menu_items.cpp），改用按下暫停時記下的位置
@@ -531,6 +539,11 @@ void ProgressBar::apply_view(const View& view)
 void ProgressBar::tick()
 {
     if (!IsWindowVisible(m_wnd)) {
+        // 看不到時不再更新預覽位置；DSD 定錨中的位置留著會讓時間文字停住，交還給 fb2k 回報的位置
+        if (m_view.preview_seconds && !m_dragging) {
+            m_view.preview_seconds.reset();
+            main_menu::set_seek_preview({});
+        }
         set_interval(interval_hidden_ms);
         return;
     }
