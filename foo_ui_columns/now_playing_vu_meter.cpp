@@ -34,8 +34,6 @@ constexpr UINT_PTR frame_timer_id = 1;
 constexpr UINT frame_interval_ms = 15;
 // 主視窗最小化時：不算指針、不畫，只隔這麼久看一下還原了沒（2026-11-30，219 VU 模式最小化時主執行緒每秒還花 177 ms）
 constexpr UINT minimized_interval_ms = 100;
-// 停止或暫停、指針和燈都停穩了：沒東西要畫，計時器放慢到這麼久（2026-11-30）。開始播放、取消暫停時由 play callback 叫回 15 ms
-constexpr UINT idle_interval_ms = 100;
 // 換歌後背景（封面虛化）會換，過一下再重截兩次：ESLyric 換圖要一點時間
 constexpr UINT_PTR recapture_timer_id = 2;
 constexpr UINT_PTR recapture_late_timer_id = 3;
@@ -284,8 +282,6 @@ struct State {
     bool recapture_pending{};
     // 最小化中，計時器已改成 minimized_interval_ms
     bool minimized_slow{};
-    // 靜止中，計時器已改成 idle_interval_ms。別處把計時器設回 15 ms 時要一起清掉，否則下一格以為已經放慢、不會再放慢
-    bool idle_slow{};
     // 不動的那一層：背景（錶框內已調飽和、壓暗）＋背光＋刻度與字
     std::vector<uint32_t> base;
     // 每格畫面：base＋指針、峰值燈、軸蓋
@@ -3093,8 +3089,6 @@ void debug_dump(HWND wnd)
     ShowWindow(wnd, SW_SHOWNA);
     // 藏起來時 WM_SHOWWINDOW 會把指針的計時器關掉，要開回來（2026-11-12 第一次測時指針因此停住）
     SetTimer(wnd, frame_timer_id, frame_interval_ms, nullptr);
-    if (auto* state = state_of(wnd))
-        state->idle_slow = false;
     if (!ok)
         return;
 
@@ -4065,7 +4059,6 @@ void apply_layout(HWND wnd, bool instant = false)
         present(wnd, *state);
         SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetTimer(wnd, frame_timer_id, frame_interval_ms, nullptr);
-        state->idle_slow = false;
         // 剛切到 VU 模式時，背景可能還在交叉淡化、或封面虛化圖還沒換好，過一下再截兩次
         schedule_recapture(wnd);
         return;
@@ -4166,7 +4159,6 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             if (IsIconic(GetAncestor(wnd, GA_ROOT))) {
                 SetTimer(wnd, frame_timer_id, minimized_interval_ms, nullptr);
                 state->minimized_slow = true;
-                state->idle_slow = false;
                 return 0;
             }
             if (std::exchange(state->minimized_slow, false))
@@ -4185,14 +4177,6 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
                 QueryPerformanceCounter(&end);
                 QueryPerformanceFrequency(&frequency);
                 state->last_frame_ms = (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
-            }
-            // 沒在播（停止或暫停）而且這格什麼都沒變：放慢到 idle_interval_ms；一有變化或開始播就回 15 ms
-            const auto playback = play_control::get();
-            const auto settled = !(playback->is_playing() && !playback->is_paused()) && !changed && !state->fading
-                && !state->needs_present;
-            if (settled != state->idle_slow) {
-                SetTimer(wnd, frame_timer_id, settled ? idle_interval_ms : frame_interval_ms, nullptr);
-                state->idle_slow = settled;
             }
             return 0;
         }
@@ -4215,26 +4199,10 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProc(wnd, msg, wp, lp);
 }
 
-// 靜止放慢中的錶叫回 15 ms（開始播、取消暫停時，不用等下一個 100 ms）
-void wake_idle()
-{
-    for (const auto wnd : live_windows()) {
-        auto* state = state_of(wnd);
-        if (!state || !state->idle_slow || !IsWindowVisible(wnd))
-            continue;
-        state->idle_slow = false;
-        state->last_tick = GetTickCount64();
-        SetTimer(wnd, frame_timer_id, frame_interval_ms, nullptr);
-    }
-}
-
 // 換歌：背景會換，排兩次重截
 class NewTrackCallback : public play_callback_static {
 public:
-    unsigned get_flags() override
-    {
-        return flag_on_playback_new_track | flag_on_playback_starting | flag_on_playback_pause;
-    }
+    unsigned get_flags() override { return flag_on_playback_new_track; }
     void on_playback_new_track(metadb_handle_ptr track) override
     {
         for (const auto wnd : live_windows()) {
@@ -4250,18 +4218,10 @@ public:
         }
         ++track_serial;
     }
-    void on_playback_starting(play_control::t_track_command command, bool paused) override
-    {
-        if (!paused)
-            wake_idle();
-    }
+    void on_playback_starting(play_control::t_track_command command, bool paused) override {}
     void on_playback_stop(play_control::t_stop_reason reason) override {}
     void on_playback_seek(double time) override {}
-    void on_playback_pause(bool state) override
-    {
-        if (!state)
-            wake_idle();
-    }
+    void on_playback_pause(bool state) override {}
     void on_playback_edited(metadb_handle_ptr track) override {}
     void on_playback_dynamic_info(const file_info& info) override {}
     void on_playback_dynamic_info_track(const file_info& info) override {}
