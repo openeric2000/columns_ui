@@ -976,14 +976,15 @@ std::optional<std::string> text_for(metadb_handle* handle)
 // 以及 %cui_now_playing_style%（展開頁樣式 1～3）
 // 以及 %cui_paused_position_ms%／%cui_paused_length_ms%（暫停時的位置與曲長，毫秒；沒在暫停時不存在）
 // 以及 %cui_now_playing_file%（這一列的歌就是正在播放的檔案時為 1，否則不存在；播放清單的 ▶ 標記用）
+// 以及 %cui_quality_tier%（音質等級 1 有損、2 CD、3 Hi-Res、4 DSD；main.xml 規格列、封面下那排的上色用）
 // 標題格式可能在別的執行緒算，所以展開狀態讀 atomic，不碰分割面板本身；樣式只是單一 32 位元整數設定值，直接讀
 class NowPlayingViewFieldProvider : public metadb_display_field_provider {
 public:
 #ifdef NOCTURNE_PUBLIC_BUILD
     // 公開版沒有聆聽紀錄（listening_log.cpp），最後三個新播放次數欄位（%cui_play_count% 等，Step 8）不提供
-    t_uint32 get_field_count() override { return 21; }
+    t_uint32 get_field_count() override { return 22; }
 #else
-    t_uint32 get_field_count() override { return 24; }
+    t_uint32 get_field_count() override { return 25; }
 #endif
     void get_field_name(t_uint32 index, pfc::string_base& out) override
     {
@@ -991,8 +992,8 @@ public:
             "cui_paused_length_ms", "cui_now_playing_file", "cui_time_text", "cui_volume_icon", "cui_expanded_bg",
             "cui_now_playing_mode", "cui_now_playing_mode_toast", "cui_queue_allow_duplicates", "cui_expanded_compact",
             "cui_cover_line", "cui_next_title", "cui_next_artist", "cui_last_played_ago", "cui_repeat_streak",
-            "cui_play_rank", "cui_list_marquee", "cui_time_remaining", "cui_time_left", "cui_play_count",
-            "cui_last_played", "cui_listened_seconds"};
+            "cui_play_rank", "cui_list_marquee", "cui_time_remaining", "cui_time_left", "cui_quality_tier",
+            "cui_play_count", "cui_last_played", "cui_listened_seconds"};
         out = names[index];
     }
 
@@ -1004,7 +1005,7 @@ public:
         // %cui_listened_seconds%：新的累計聆聽秒數（整數），取代版面原本的 $mul(%play_count%,%length_seconds%)
         // 0 次、沒播過時跟 foo_playcount 一模一樣：寫「0」「N/A」，條件判斷的真假也照它（使用者 11/23：清單沒播過的要顯示 0）。
         // 次數表還沒載入完（剛啟動那一下）直接用 foo_playcount 的舊值，畫面不會閃成空白
-        if (index >= 21 && index <= 23) {
+        if (index >= 22 && index <= 24) {
             if (!handle)
                 return false;
             static titleformat_object::ptr fallback[3];
@@ -1043,8 +1044,8 @@ public:
             const auto write_live = [&] {
                 pfc::string8 live;
                 pfc::string8 truth;
-                handle->format_title(nullptr, live, fallback[index - 21], nullptr);
-                handle->format_title(nullptr, truth, fallback_if[index - 21], nullptr);
+                handle->format_title(nullptr, live, fallback[index - 22], nullptr);
+                handle->format_title(nullptr, truth, fallback_if[index - 22], nullptr);
                 out->write(titleformat_inputtypes::meta, live.c_str());
                 return std::string_view(truth.c_str()) == "1";
             };
@@ -1053,14 +1054,14 @@ public:
                 return truth;
             };
 
-            if (index == 21) {
+            if (index == 22) {
                 const auto count = cui::listening_log::play_count(handle);
                 if (!count)
                     return write_live();
                 return write(pfc::format_uint(*count).get_ptr(),
                     *count > 0 || empty_truth(zero_truth, "%play_count%", "0"));
             }
-            if (index == 22) {
+            if (index == 23) {
                 const auto last = cui::listening_log::last_played(handle);
                 if (!last)
                     return write_live();
@@ -1073,6 +1074,29 @@ public:
                 return write_live();
             const auto whole = static_cast<uint64_t>(std::max(0.0, *seconds));
             return write(pfc::format_uint(whole).get_ptr(), whole > 0 || empty_truth(zero_truth, "%play_count%", "0"));
+        }
+
+        // %cui_quality_tier%：音質等級（2026-12-01，Step 14 抽共用）。main.xml 原本在規格列四個編碼字、封面下那排四個等級字
+        // 各寫一份完整的判斷（共 8 份），改成都讀這個欄位。規則照 2026-11-15 使用者定的：
+        //   DSD → 4；沒有位元數（有損）→ 1；位元數 ≥24 且取樣率 ≥48 kHz → 3（Hi-Res）；其他無損 → 2（CD）
+        // 直接拿原本那段標題格式來算，%codec% 的推算方式（沒有 codec 資訊時看副檔名等）跟以前一模一樣。
+        // 沒有歌時照舊算成 1（以前空的欄位走到「沒有位元數」那支）
+        if (index == 21) {
+            if (!handle) {
+                out->write(titleformat_inputtypes::meta, "1");
+                return true;
+            }
+            static titleformat_object::ptr tier_script;
+            static std::once_flag tier_compiled;
+            std::call_once(tier_compiled, [] {
+                titleformat_compiler::get()->compile_safe(tier_script,
+                    "$if($strstr($upper(%codec%),DSD),4,"
+                    "$if(%__bitspersample%,$ifgreater(%__bitspersample%,23,$ifgreater(%samplerate%,47999,3,2),2),1))");
+            });
+            pfc::string8 tier;
+            handle->format_title(nullptr, tier, tier_script, nullptr);
+            out->write(titleformat_inputtypes::meta, tier.c_str());
+            return true;
         }
 
         // %cui_time_remaining%：播放列時間後半段要顯示剩餘時間時為 1，顯示曲長時不存在（2026-11-22）
