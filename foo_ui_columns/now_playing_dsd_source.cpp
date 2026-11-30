@@ -19,8 +19,10 @@ constexpr double keep_before_s = 0.5;
 constexpr double read_ahead_s = 1.0;
 // 跳轉後從目標往前這麼多秒開始讀（濾波器要先吃一點資料，VU 也要往前看一小段）
 constexpr double seek_back_s = 0.3;
-// 每次讀多少（秒）
+// 每次讀多少（秒）。存貨少於 read_ahead_s − read_step_s 才開始補，一次補到滿（2026-11-30：原本每格都補一點，一秒讀檔解碼 60 多次）
 constexpr double read_step_s = 0.125;
+// 播放位置往前的部分多出這麼多秒才丟：丟的時候整個陣列往前搬（約 0.5 MB），原本每格都搬、主執行緒拿鎖時要等它
+constexpr double trim_slack_s = 0.25;
 // 沒人要資料超過這麼久就關檔、停下來（展開頁收合、換到不用 VU 的模式）
 constexpr ULONGLONG idle_ms = 1000;
 // 聲音與畫面的時間差（秒，加在播放位置上）：219（PCM、Null Output）六首 DSD 對照 fb2k 給視覺化的資料，
@@ -228,7 +230,8 @@ public:
         // 存兩份，m_history[m_position, m_position + n) 永遠是由舊到新、連續的
         m_history[m_position] = value;
         m_history[m_position + n] = value;
-        m_position = (m_position + 1) % n;
+        if (++m_position == n)
+            m_position = 0;
         if (++m_phase < m_factor)
             return false;
         m_phase = 0;
@@ -441,24 +444,26 @@ private:
 
         const auto total_samples = static_cast<int64_t>(m_format->bytes_per_channel / m_bytes_per_output);
         const auto target = std::min(total_samples, want + static_cast<int64_t>(read_ahead_s * output_rate));
-        if (m_next_sample >= target) {
+        // 沒在補的時候，存貨還夠（少於 read_step_s 秒的缺口）就先不補；檔尾那段照常補到底
+        const auto refill_at
+            = target == total_samples ? target : target - static_cast<int64_t>(read_step_s * output_rate);
+        if (m_next_sample >= (m_busy ? target : refill_at)) {
             m_busy = false;
             trim(want);
             return;
         }
 
         const auto count = std::min<int64_t>(target - m_next_sample, static_cast<int64_t>(read_step_s * output_rate));
-        std::vector<float> pcm;
-        if (!decode(static_cast<size_t>(count), pcm)) {
+        if (!decode(static_cast<size_t>(count), m_pcm)) {
             m_busy = false;
             return;
         }
         {
             std::scoped_lock lock(g_shared.mutex);
             if (g_shared.ready_path == m_path)
-                g_shared.ready.insert(g_shared.ready.end(), pcm.begin(), pcm.end());
+                g_shared.ready.insert(g_shared.ready.end(), m_pcm.begin(), m_pcm.end());
         }
-        m_next_sample += static_cast<int64_t>(pcm.size() / 2);
+        m_next_sample += static_cast<int64_t>(m_pcm.size() / 2);
         trim(want);
         m_busy = m_next_sample < target;
     }
@@ -469,7 +474,7 @@ private:
         std::scoped_lock lock(g_shared.mutex);
         const auto keep_from = want - static_cast<int64_t>(keep_before_s * output_rate);
         const auto drop = std::min<int64_t>(keep_from - g_shared.ready_start, static_cast<int64_t>(g_shared.ready.size() / 2));
-        if (drop > 0) {
+        if (drop > static_cast<int64_t>(trim_slack_s * output_rate)) {
             g_shared.ready.erase(g_shared.ready.begin(), g_shared.ready.begin() + drop * 2);
             g_shared.ready_start += drop;
         }
@@ -480,28 +485,35 @@ private:
     {
         const auto& format = *m_format;
         const auto bytes = count * m_bytes_per_output;
-        std::vector<uint8_t> left(bytes);
-        std::vector<uint8_t> right(bytes);
+        // 暫存陣列跟著 Worker 重複用，不每次配置
+        auto& left = m_left;
+        auto& right = m_right;
+        auto& raw = m_raw;
+        left.resize(bytes);
+        right.resize(bytes);
 
         if (format.block_interleaved) {
-            // DSF：涵蓋這段的那幾組（每組＝每聲道各一塊）整段讀進來再拆
+            // DSF：涵蓋這段的那幾組（每組＝每聲道各一塊）整段讀進來，每組左右各複製一段
+            //（原本逐位元組算除法與餘數，DSD64 一秒七十萬次）
             const auto block = static_cast<uint64_t>(format.block_size);
             const auto first_group = m_next_byte / block;
             const auto last_group = (m_next_byte + bytes - 1) / block;
             const auto group_bytes = block * format.channels;
-            std::vector<uint8_t> raw(static_cast<size_t>((last_group - first_group + 1) * group_bytes));
+            raw.resize(static_cast<size_t>((last_group - first_group + 1) * group_bytes));
             if (!read_at(m_file.get(), format.data_start + first_group * group_bytes, raw.data(), static_cast<DWORD>(raw.size())))
                 return false;
-            for (size_t i = 0; i < bytes; ++i) {
-                const auto index = m_next_byte + i;
-                const auto group = index / block - first_group;
-                const auto within = index % block;
-                left[i] = raw[static_cast<size_t>(group * group_bytes + within)];
-                right[i] = raw[static_cast<size_t>(group * group_bytes + block + within)];
+            size_t done{};
+            auto within = m_next_byte % block;
+            for (auto group = first_group; done < bytes; ++group, within = 0) {
+                const auto take = static_cast<size_t>(std::min<uint64_t>(block - within, bytes - done));
+                const auto* base = raw.data() + static_cast<size_t>((group - first_group) * group_bytes + within);
+                std::memcpy(left.data() + done, base, take);
+                std::memcpy(right.data() + done, base + block, take);
+                done += take;
             }
         } else {
             // DFF：聲道逐位元組交錯
-            std::vector<uint8_t> raw(bytes * format.channels);
+            raw.resize(bytes * format.channels);
             if (!read_at(m_file.get(), format.data_start + m_next_byte * format.channels, raw.data(), static_cast<DWORD>(raw.size())))
                 return false;
             for (size_t i = 0; i < bytes; ++i) {
@@ -534,6 +546,10 @@ private:
     int64_t m_next_sample{};
     bool m_decoded{};
     bool m_busy{};
+    std::vector<uint8_t> m_left;
+    std::vector<uint8_t> m_right;
+    std::vector<uint8_t> m_raw;
+    std::vector<float> m_pcm;
 };
 
 void ensure_thread()
