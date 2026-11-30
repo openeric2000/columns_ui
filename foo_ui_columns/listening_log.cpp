@@ -177,13 +177,74 @@ std::string native_path(const metadb_handle_ptr& track)
     return std::string(out.c_str());
 }
 
-std::string format(const metadb_handle_ptr& track, const char* script)
+// titleformat 腳本：第一次用到才編譯，之後共用同一份（2026-12-01，原本換歌時每個欄位都重編一次）。
+// 只當 static 用；編好的腳本可以在任何執行緒拿來 format
+class Script {
+public:
+    explicit Script(const char* source) : m_source(source) {}
+
+    std::string format(metadb_handle* handle)
+    {
+        std::call_once(m_compiled, [this] { titleformat_compiler::get()->compile_safe(m_object, m_source); });
+        pfc::string8 text;
+        handle->format_title(nullptr, text, m_object, nullptr);
+        return std::string(text.c_str());
+    }
+
+private:
+    const char* m_source;
+    std::once_flag m_compiled;
+    titleformat_object::ptr m_object;
+};
+
+// 腳本用 $char(1) 分開幾個欄位（歌名、藝人、專輯裡不會有這個字元）：切成 count 個，不足補空字串、多的丟掉
+std::vector<std::string> split_fields(std::string_view text, size_t count)
 {
-    titleformat_object::ptr object;
-    titleformat_compiler::get()->compile_safe(object, script);
-    pfc::string8 text;
-    track->format_title(nullptr, text, object, nullptr);
-    return std::string(text.c_str());
+    std::vector<std::string> out(1);
+    for (const char ch : text) {
+        if (ch != '\x01')
+            out.back() += ch;
+        else if (out.size() < count)
+            out.emplace_back();
+        else
+            break;
+    }
+    out.resize(count);
+    return out;
+}
+
+struct TrackMeta {
+    std::string title;
+    std::string artist;
+    std::string album;
+};
+
+// 歌名、藝人、專輯：一個腳本一次取（換歌時開始、結束各取一次）
+TrackMeta track_meta(const metadb_handle_ptr& track)
+{
+    static Script script("[%title%]$char(1)[%artist%]$char(1)[%album%]");
+    auto fields = split_fields(script.format(track.get_ptr()), 3);
+    return {std::move(fields[0]), std::move(fields[1]), std::move(fields[2])};
+}
+
+// 開始時間落在本地時間的哪一年（plays-年.jsonl 照這個分檔）
+int local_year(int64_t unix_ms)
+{
+    const auto seconds = static_cast<time_t>(unix_ms / 1000);
+    tm local{};
+    localtime_s(&local, &seconds);
+    return local.tm_year + 1900;
+}
+
+// 播放紀錄檔：plays-年（這台記的）、laptop-plays-年（主環境併進來的筆電播放，見「筆電的聆聽紀錄」）。副檔名另外看
+bool is_own_plays_file(std::wstring_view name)
+{
+    return name.starts_with(L"plays-");
+}
+
+bool is_plays_file(std::wstring_view name)
+{
+    return is_own_plays_file(name) || name.starts_with(L"laptop-plays-");
 }
 
 // 所有紀錄檔的寫入共用一把鎖，背景執行緒與關 fb2k 時的同步寫入不會交錯
@@ -223,6 +284,44 @@ bool write_file_atomic(const std::wstring& path, const std::string& text)
     return true;
 }
 
+// 讀整個檔（UTF-8）；沒有或太大傳回空字串
+std::string read_file(const std::wstring& path)
+{
+    const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return {};
+    LARGE_INTEGER size{};
+    std::string data;
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < 512ll * 1024 * 1024) {
+        data.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read{};
+        if (!ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr))
+            read = 0;
+        data.resize(read);
+    }
+    CloseHandle(file);
+    return data;
+}
+
+template <class Callback>
+void for_each_line(const std::string& data, Callback&& callback)
+{
+    size_t begin = 0;
+    while (begin < data.size()) {
+        auto end = data.find('\n', begin);
+        if (end == std::string::npos)
+            end = data.size();
+        std::string_view line(data.data() + begin, end - begin);
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        // 只收完整的一行（fb2k 當掉時最後一行可能只寫了一半）
+        if (line.size() >= 2 && line.front() == '{' && line.back() == '}')
+            callback(line);
+        begin = end + 1;
+    }
+}
+
 // .jsonl 旁邊給瀏覽器讀的 .js：路徑與每一行要包的函式名稱。不是聆聽紀錄的 .jsonl 傳回空的
 struct JsMirror {
     std::wstring path;
@@ -236,9 +335,7 @@ std::optional<JsMirror> js_mirror(const std::wstring& jsonl_path)
         return {};
     const auto stem = path.stem().wstring();
     // laptop-plays-年：筆電的播放（下面「筆電的聆聽紀錄」），格式跟 plays-年 一樣，網頁用同一個函式收
-    std::string callback = stem == L"history"                                                    ? "NS_HISTORY"
-        : stem.starts_with(L"plays-") || stem.starts_with(L"laptop-plays-") ? "NS_PLAY"
-                                                                                                 : "";
+    std::string callback = stem == L"history" ? "NS_HISTORY" : is_plays_file(stem) ? "NS_PLAY" : "";
     if (callback.empty())
         return {};
     path.replace_extension(L".js");
@@ -265,39 +362,18 @@ void rebuild_js_mirror(const std::wstring& jsonl_path)
         return;
 
     std::scoped_lock lock(file_mutex);
-    const auto file = CreateFileW(jsonl_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
+    // .jsonl 不見了（例如剛被搬走）就不動 .js；空的 .jsonl 照舊寫成空的 .js
+    if (GetFileAttributesW(jsonl_path.c_str()) == INVALID_FILE_ATTRIBUTES)
         return;
-    LARGE_INTEGER size{};
-    std::string data;
-    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < 512ll * 1024 * 1024) {
-        data.resize(static_cast<size_t>(size.QuadPart));
-        DWORD read{};
-        if (!ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr))
-            read = 0;
-        data.resize(read);
-    }
-    CloseHandle(file);
-
+    const auto data = read_file(jsonl_path);
     std::string out;
     out.reserve(data.size() + data.size() / 8);
-    size_t begin = 0;
-    while (begin < data.size()) {
-        auto end = data.find('\n', begin);
-        if (end == std::string::npos)
-            end = data.size();
-        std::string_view line(data.data() + begin, end - begin);
-        if (!line.empty() && line.back() == '\r')
-            line.remove_suffix(1);
-        if (line.size() >= 2 && line.front() == '{' && line.back() == '}') {
-            out += mirror->callback;
-            out += '(';
-            out += line;
-            out += ");\n";
-        }
-        begin = end + 1;
-    }
+    for_each_line(data, [&](std::string_view line) {
+        out += mirror->callback;
+        out += '(';
+        out += line;
+        out += ");\n";
+    });
     write_file_atomic(mirror->path, out);
 }
 
@@ -512,11 +588,13 @@ struct MainCounts {
 };
 std::shared_ptr<const MainCounts> main_counts;   // 受 counts_mutex 保護；沒有表＝照筆電自己的算
 
-// 正在播的這一次已經聽的秒數（播完才加進 Counts::listened）。也受 counts_mutex 保護
+// 正在播的這一次已經聽的秒數（播完才加進 Counts::listened）。live_key 受 counts_mutex 保護
 // 2026-11-23：次數在播放中過門檻就加一，秒數卻要等播完才加，資訊卡會出現「累計聽了 不到 1 分鐘」；
 // 累計聆聽時間查的是正在播的這首時，把這一次已經聽的秒數也算進去
+// live_listened（2026-12-01 改 atomic）：每秒更新那次不取寫入鎖，存完自己把 lookup_generation 加一（見 on_playback_time）；
+// 換歌、播完清成 0 時照舊在寫入鎖裡跟 live_key、次數表一起改，查的人（拿讀取鎖）不會看到算兩次的瞬間
 std::string live_key;
-double live_listened{};
+std::atomic<double> live_listened{};
 
 void clear_live()
 {
@@ -560,63 +638,17 @@ std::string format_local_time(int64_t unix_ms)
         local.tm_hour, local.tm_min, local.tm_sec);
 }
 
-// foo_playcount 的 %last_played% 現值（快照裡沒有的歌用）；跟 live_play_count 一樣只編譯一次（2026-11-30，原本每次都編）
+// foo_playcount 的 %last_played%、%play_count% 現值（快照裡沒有的歌用）
 std::string live_last_played(metadb_handle* handle)
 {
-    static titleformat_object::ptr script;
-    static std::once_flag compiled;
-    std::call_once(compiled, [] { titleformat_compiler::get()->compile_safe(script, "[%last_played%]"); });
-    pfc::string8 text;
-    handle->format_title(nullptr, text, script, nullptr);
-    return std::string(text.c_str());
+    static Script script("[%last_played%]");
+    return script.format(handle);
 }
 
 uint32_t live_play_count(metadb_handle* handle)
 {
-    static titleformat_object::ptr script;
-    static std::once_flag compiled;
-    std::call_once(compiled, [] { titleformat_compiler::get()->compile_safe(script, "[%play_count%]"); });
-    pfc::string8 text;
-    handle->format_title(nullptr, text, script, nullptr);
-    return static_cast<uint32_t>(std::strtoul(text.c_str(), nullptr, 10));
-}
-
-// 讀整個檔（UTF-8）；沒有或太大傳回空字串
-std::string read_file(const std::wstring& path)
-{
-    const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-        return {};
-    LARGE_INTEGER size{};
-    std::string data;
-    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < 512ll * 1024 * 1024) {
-        data.resize(static_cast<size_t>(size.QuadPart));
-        DWORD read{};
-        if (!ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr))
-            read = 0;
-        data.resize(read);
-    }
-    CloseHandle(file);
-    return data;
-}
-
-template <class Callback>
-void for_each_line(const std::string& data, Callback&& callback)
-{
-    size_t begin = 0;
-    while (begin < data.size()) {
-        auto end = data.find('\n', begin);
-        if (end == std::string::npos)
-            end = data.size();
-        std::string_view line(data.data() + begin, end - begin);
-        if (!line.empty() && line.back() == '\r')
-            line.remove_suffix(1);
-        // 只收完整的一行（fb2k 當掉時最後一行可能只寫了一半）
-        if (line.size() >= 2 && line.front() == '{' && line.back() == '}')
-            callback(line);
-        begin = end + 1;
-    }
+    static Script script("[%play_count%]");
+    return static_cast<uint32_t>(std::strtoul(script.format(handle).c_str(), nullptr, 10));
 }
 
 // 從我們自己寫的一行 JSON 取值。key 帶引號與冒號（"\"p\":"），字串裡的引號都有跳脫，不會誤配到值裡面
@@ -717,14 +749,13 @@ void remember_recorded(const std::string& key, const std::string& title, const s
 // 紀錄的來源檔（.jsonl）；接回時要改的還有給瀏覽器讀的 .js 和縮圖對照表。laptop-plays-年 是筆電的播放
 bool is_record_source(const std::wstring& name)
 {
-    return ((name.starts_with(L"plays-") || name.starts_with(L"laptop-plays-")) && name.ends_with(L".jsonl"))
-        || name == L"history.jsonl" || name == L"history-lastfm.jsonl" || name == L"baseline.jsonl";
+    return (is_plays_file(name) && name.ends_with(L".jsonl")) || name == L"history.jsonl"
+        || name == L"history-lastfm.jsonl" || name == L"baseline.jsonl";
 }
 
 bool is_record_file(const std::wstring& name)
 {
-    return is_record_source(name)
-        || ((name.starts_with(L"plays-") || name.starts_with(L"laptop-plays-")) && name.ends_with(L".js"))
+    return is_record_source(name) || (is_plays_file(name) && name.ends_with(L".js"))
         || name == L"history.js" || name == L"history-lastfm.js" || name == L"history-thumbs.json"
         || name == L"history-thumbs.js";
 }
@@ -830,11 +861,9 @@ Candidate make_candidate(const metadb_handle_ptr& track, const titleformat_objec
     Candidate out{native_path(track), track->get_subsong_index(), track->get_length()};
     pfc::string8 meta;
     track->format_title(nullptr, meta, script, nullptr);
-    const std::string_view text(meta.c_str());
-    const auto split = text.find('\x01');
-    out.title = std::string(text.substr(0, split));
-    if (split != std::string_view::npos)
-        out.artist = std::string(text.substr(split + 1));
+    auto fields = split_fields(meta.c_str(), 2);
+    out.title = std::move(fields[0]);
+    out.artist = std::move(fields[1]);
     return out;
 }
 
@@ -1262,10 +1291,7 @@ uint64_t next_session_id{1};
 
 std::wstring plays_file(int64_t start_ms)
 {
-    const auto seconds = static_cast<time_t>(start_ms / 1000);
-    tm local{};
-    localtime_s(&local, &seconds);
-    return stats_dir() + L"\\plays-" + std::to_wstring(local.tm_year + 1900) + L".jsonl";
+    return stats_dir() + L"\\plays-" + std::to_wstring(local_year(start_ms)) + L".jsonl";
 }
 
 // 收尾：把上一首寫成一行。sync＝關 fb2k 時直接寫完；平常交給背景執行緒
@@ -1296,19 +1322,18 @@ void finish(bool sync)
     line += ",\"s\":";
     line += std::to_string(done->track->get_subsong_index());
     line += fmt::format(",\"len\":{:.1f},\"sec\":{}", done->length, done->listened);
-    const auto title = format(done->track, "[%title%]");
-    const auto artist = format(done->track, "[%artist%]");
+    const auto meta = track_meta(done->track);
     line += ",\"ti\":";
-    append_json_string(line, title);
+    append_json_string(line, meta.title);
     line += ",\"ar\":";
-    append_json_string(line, artist);
+    append_json_string(line, meta.artist);
     line += ",\"al\":";
-    append_json_string(line, format(done->track, "[%album%]"));
+    append_json_string(line, meta.album);
     line += ",\"img\":";
     append_json_string(line, done->thumb);
     line += "}";
     // 之後搬檔時要知道這首有紀錄
-    remember_recorded(count_key(done->track), title, artist, done->length);
+    remember_recorded(count_key(done->track), meta.title, meta.artist, done->length);
 
     // 新的累計聆聽時間：寫進紀錄檔的這一次也加進次數表（次數在播放中過門檻時已經加過）
     // 這一次有算進次數的話，最後播放改成結束時間（過門檻時先記開始時間，播放中顯示「現在」）
@@ -1348,12 +1373,13 @@ void start(const metadb_handle_ptr& track)
     const auto start_ms = now_unix_ms();
     std::string prefix = fmt::format("{{\"t\":{},\"p\":", start_ms);
     append_json_string(prefix, native_path(track));
+    const auto meta = track_meta(track);
     prefix += fmt::format(",\"len\":{:.1f},\"ti\":", track->get_length());
-    append_json_string(prefix, format(track, "[%title%]"));
+    append_json_string(prefix, meta.title);
     prefix += ",\"ar\":";
-    append_json_string(prefix, format(track, "[%artist%]"));
+    append_json_string(prefix, meta.artist);
     prefix += ",\"al\":";
-    append_json_string(prefix, format(track, "[%album%]"));
+    append_json_string(prefix, meta.album);
 
     uint64_t id{};
     {
@@ -1402,11 +1428,10 @@ public:
             if (!current)
                 return;
             ++current->listened;
-            {
-                // 鎖的順序跟 add_count 一樣：先 session_mutex 再 counts_mutex
-                CountsWriteLock counts_lock;
-                live_listened = current->listened;
-            }
+            // 每秒一次，不取次數表的寫入鎖：存完把版本號加一，lookup 的快取就會重查。
+            // 跟換歌、播完清成 0 不會打架：那些也只在主執行緒（播放回呼）做
+            live_listened = current->listened;
+            ++lookup_generation;
             if (!current->counted && new_rule_counted(current->length, current->listened)) {
                 current->counted = true;
                 if (add_count(*current, true))
@@ -1514,18 +1539,7 @@ void save_history()
 
             pfc::string8 meta;
             track->format_title(nullptr, meta, meta_script, nullptr);
-            std::vector<std::string> fields;
-            std::string field;
-            for (const char ch : std::string_view(meta.c_str())) {
-                if (ch == '\x01') {
-                    fields.push_back(std::move(field));
-                    field.clear();
-                } else {
-                    field += ch;
-                }
-            }
-            fields.push_back(std::move(field));
-            fields.resize(4);
+            const auto fields = split_fields(meta.c_str(), 4);
 
             text += "{\"p\":";
             append_json_string(text, native_path(track));
@@ -1545,21 +1559,8 @@ void save_history()
             ++tracks;
         }
 
-        std::error_code error;
-        std::filesystem::create_directories(std::filesystem::path(final_path).parent_path(), error);
-        const auto temp_path = final_path + L".tmp";
-        const auto file = CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE)
+        if (!write_file_atomic(final_path, text))
             return;
-        DWORD written{};
-        const auto ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr)
-            && written == text.size();
-        CloseHandle(file);
-        if (!ok || !MoveFileExW(temp_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            DeleteFileW(temp_path.c_str());
-            return;
-        }
         rebuild_js_mirror(final_path);
         fb2k::inMainThread([tracks] {
             console::print(fmt::format("Nocturne: listening history saved ({} tracks)", tracks).c_str());
@@ -1687,19 +1688,13 @@ void save_library_tracks()
             if (slash == std::string::npos)
                 continue;
             track->format_title(nullptr, meta, meta_script, nullptr);
+            auto fields = split_fields(meta.c_str(), 3);
             Entry entry;
             entry.file = path.substr(slash + 1);
             entry.subsong = track->get_subsong_index();
-            std::string* fields[] = {&entry.title, &entry.artist, &entry.length};
-            size_t field = 0;
-            for (const char ch : std::string_view(meta.c_str())) {
-                if (ch == '\x01') {
-                    if (++field >= std::size(fields))
-                        break;
-                } else {
-                    *fields[field] += ch;
-                }
-            }
+            entry.title = std::move(fields[0]);
+            entry.artist = std::move(fields[1]);
+            entry.length = std::move(fields[2]);
             by_dir[path.substr(0, slash)].push_back(std::move(entry));
         }
 
@@ -1779,14 +1774,6 @@ std::optional<std::string> map_laptop_path(const std::string& path, const Laptop
     return {};
 }
 
-int local_year(int64_t unix_ms)
-{
-    const auto seconds = static_cast<time_t>(unix_ms / 1000);
-    tm local{};
-    localtime_s(&local, &seconds);
-    return local.tm_year + 1900;
-}
-
 std::mutex laptop_mutex;
 std::string laptop_signature;   // 上次併的時候筆電那幾個檔的大小與時間（受 laptop_mutex 保護）
 std::atomic<int64_t> laptop_up_to{};   // 併進來的筆電播放裡最晚的開始時間（輸出次數表時告訴筆電）
@@ -1805,7 +1792,7 @@ bool merge_laptop()
         std::filesystem::last_write_time(stats_dir() + L"\\laptop-merge.json", error).time_since_epoch().count());
     for (const auto& entry : std::filesystem::directory_iterator(config->source, error)) {
         const auto name = entry.path().filename().wstring();
-        if (!name.starts_with(L"plays-") || entry.path().extension() != L".jsonl")
+        if (!is_own_plays_file(name) || entry.path().extension() != L".jsonl")
             continue;
         std::error_code ignored;
         signature += fmt::format("|{}:{}:{}", narrow(name.c_str()), entry.file_size(ignored),
@@ -1828,7 +1815,7 @@ bool merge_laptop()
     std::unordered_set<std::string> own;
     for (const auto& entry : std::filesystem::directory_iterator(stats_dir(), error)) {
         const auto name = entry.path().filename().wstring();
-        if (!name.starts_with(L"plays-") || entry.path().extension() != L".jsonl")
+        if (!is_own_plays_file(name) || entry.path().extension() != L".jsonl")
             continue;
         for_each_line(read_file(entry.path().wstring()), [&](std::string_view line) {
             if (const auto path = json_string(line, "\"p\":"))
@@ -1975,6 +1962,100 @@ std::string relative_lower(std::string_view path, std::string_view root_name)
     return lower.substr(at + marker.size());
 }
 
+// ---------- 播放器上顯示的值：次數、最後播放、累計聆聽秒數 ----------
+// 播放器（play_count 等，經過 lookup 的快取）和給筆電的次數表（export_counts）共用這一套算法
+
+// 這首在次數表裡的資料與起點
+struct Lookup {
+    uint32_t base{};
+    Counts entry;
+    double live{};   // 正在播的就是這首：這一次已經聽的秒數（不到 5 秒的播放不會記，這裡一樣不算）
+    // 筆電有主環境的次數表時：base＝主環境的次數，entry 只有主環境還沒收到的這台播放
+    bool from_main{};
+    std::string main_lp;
+    double main_sec{};
+};
+
+// 從次數表的一筆（呼叫端已經在讀取鎖裡複製出來）算出起點。live 是這首正在播的秒數（不是這首就 0）
+Lookup resolve(metadb_handle* handle, const std::string& path, uint32_t subsong, Counts entry, double live,
+    const std::shared_ptr<const MainCounts>& main)
+{
+    Lookup out;
+    out.entry = std::move(entry);
+    out.live = live;
+    if (main) {
+        // 主環境表裡沒有（主環境沒播過）：只算這台的
+        out.from_main = true;
+        const auto rel = relative_lower(path, main->root_name);
+        if (!rel.empty())
+            if (const auto it = main->rows.find(count_key(rel, subsong)); it != main->rows.end()) {
+                out.base = it->second.n;
+                out.main_lp = it->second.lp;
+                out.main_sec = it->second.sec;
+            }
+        return out;
+    }
+    if (out.entry.in_baseline) {
+        out.base = out.entry.base;
+    } else {
+        // 快照裡沒有：foo_playcount 現值扣掉切換之後照 60 秒規則算的次數
+        const auto played = live_play_count(handle);
+        out.base = played > out.entry.old_rule ? played - out.entry.old_rule : 0;
+    }
+    return out;
+}
+
+// 次數表還沒載入完傳回 false
+bool lookup_uncached(metadb_handle* handle, Lookup& out)
+{
+    const metadb_handle_ptr track(handle);
+    const auto path = native_path(track);
+    const auto subsong = track->get_subsong_index();
+    const auto key = count_key(path, subsong);
+    Counts entry;
+    double live{};
+    std::shared_ptr<const MainCounts> main;
+    {
+        std::shared_lock lock(counts_mutex);
+        if (!counts_loaded)
+            return false;
+        if (const auto it = counts.find(key); it != counts.end())
+            entry = it->second;
+        if (const double now_live = live_listened; key == live_key && now_live >= min_listened_seconds)
+            live = now_live;
+        main = main_counts;
+    }
+    out = resolve(handle, path, subsong, std::move(entry), live, main);
+    return true;
+}
+
+uint32_t count_of(const Lookup& found)
+{
+    return found.base + found.entry.added;
+}
+
+std::string last_played_of(const Lookup& found, metadb_handle* handle)
+{
+    if (found.from_main) {
+        // 主環境的最後播放和這台之後的，取比較晚的（同一種寫法，字串比大小就是比時間）
+        auto own = found.entry.added > 0 ? format_local_time(found.entry.last_ms) : std::string{};
+        return std::max(found.main_lp, own);
+    }
+    if (found.entry.added > 0)
+        return format_local_time(found.entry.last_ms);
+    if (found.entry.in_baseline)
+        return found.entry.base_last;
+    auto live = live_last_played(handle);
+    return live == "N/A" ? std::string{} : live;
+}
+
+double seconds_of(const Lookup& found, metadb_handle* handle)
+{
+    if (found.from_main)
+        return found.main_sec + found.entry.listened + found.live;
+    return found.base * std::max(0.0, handle->get_length()) + found.entry.listened + found.live;
+}
+
 void export_counts()
 {
     std::scoped_lock lock(laptop_mutex);
@@ -1984,14 +2065,20 @@ void export_counts()
     const auto generation = counts_generation.load();
     if (generation == exported_generation)
         return;
-    std::vector<std::string> keys;
+    // 2026-12-01：在讀取鎖裡複製一份表，每首直接算（原本每首各查 3 次 lookup，每次重轉路徑、重拿鎖）。
+    // 算法跟播放器上顯示的共用 resolve 和 *_of（快照裡沒有的歌會讀 foo_playcount 的現值）
+    std::unordered_map<std::string, Counts> table;
+    std::string playing_key;
+    double playing_live{};
+    std::shared_ptr<const MainCounts> main;
     {
         std::shared_lock counts_lock(counts_mutex);
         if (!counts_loaded)
             return;
-        keys.reserve(counts.size());
-        for (const auto& item : counts)
-            keys.push_back(item.first);
+        table = counts;
+        playing_key = live_key;
+        playing_live = live_listened;
+        main = main_counts;
     }
     // 音樂資料夾：合併設定換到的那個前綴（E:\音樂\），去掉最後的反斜線取名字
     std::string root = config->maps.front().second;
@@ -2004,7 +2091,7 @@ void export_counts()
     append_json_string(text, root_name);
     text += "}\n";
     size_t rows{};
-    for (const auto& key : keys) {
+    for (const auto& [key, entry] : table) {
         if (core_api::is_shutting_down())
             return;
         const auto bar = key.rfind('|');
@@ -2017,16 +2104,17 @@ void export_counts()
         pfc::string8 canonical;
         ::filesystem::g_get_canonical_path(path.c_str(), canonical);
         const auto handle = metadb::get()->handle_create(canonical, subsong);
-        // 跟播放器上顯示的同一套算法（快照裡沒有的歌會讀 foo_playcount 的現值）
-        const auto n = play_count(handle.get_ptr()).value_or(0);
-        const auto lp = last_played(handle.get_ptr()).value_or("");
+        const auto live = key == playing_key && playing_live >= min_listened_seconds ? playing_live : 0.0;
+        const auto found = resolve(handle.get_ptr(), path, subsong, entry, live, main);
+        const auto n = count_of(found);
+        const auto lp = last_played_of(found, handle.get_ptr());
         if (n == 0 && lp.empty())
             continue;
         text += "{\"r\":";
         append_json_string(text, std::string_view(path).substr(prefix.size()));
         text += fmt::format(",\"s\":{},\"n\":{},\"lp\":", subsong, n);
         append_json_string(text, lp);
-        text += fmt::format(",\"sec\":{:.0f}}}\n", listened_seconds(handle.get_ptr()).value_or(0));
+        text += fmt::format(",\"sec\":{:.0f}}}\n", seconds_of(found, handle.get_ptr()));
         ++rows;
     }
     if (write_file_atomic(config->export_dir + L"\\main-counts.jsonl", text))
@@ -2134,9 +2222,9 @@ void load_counts()
         const auto name = file.path().filename().wstring();
         // 筆電的播放（laptop-plays-年）也算進新次數與聆聽時間；60 秒規則的次數不算：那是拿來扣主環境 foo_playcount 的，
         // 主環境的 foo_playcount 沒數到筆電聽的
-        const bool laptop = name.starts_with(L"laptop-plays-");
-        if ((!name.starts_with(L"plays-") && !laptop) || file.path().extension() != L".jsonl")
+        if (!is_plays_file(name) || file.path().extension() != L".jsonl")
             continue;
+        const bool laptop = !is_own_plays_file(name);
         for_each_line(read_file(file.path().wstring()), [&](std::string_view line) {
             const auto start = static_cast<int64_t>(json_number(line, "\"t\":").value_or(0));
             const auto path = json_string(line, "\"p\":");
@@ -2218,12 +2306,9 @@ void save_baseline_and_load()
                 return;
             const auto& track = items->get_item_ref(index);
             track->format_title(nullptr, buffer, script, nullptr);
-            const std::string_view value(buffer.c_str());
-            const auto split = value.find('\x01');
-            if (split == std::string_view::npos)
-                continue;
-            const auto played = static_cast<uint32_t>(std::strtoul(std::string(value.substr(0, split)).c_str(), nullptr, 10));
-            std::string last(value.substr(split + 1));
+            auto fields = split_fields(buffer.c_str(), 2);
+            const auto played = static_cast<uint32_t>(std::strtoul(fields[0].c_str(), nullptr, 10));
+            auto last = std::move(fields[1]);
             if (last == "N/A")
                 last.clear();
             if (played == 0 && last.empty())
@@ -2257,55 +2342,6 @@ void on_library_ready()
 }
 
 FB2K_ON_INIT_STAGE(on_library_ready, init_stages::after_library_init);
-
-// 這首在次數表裡的資料與起點。次數表還沒載入完傳回 false
-struct Lookup {
-    uint32_t base{};
-    Counts entry;
-    double live{};   // 正在播的就是這首：這一次已經聽的秒數（不到 5 秒的播放不會記，這裡一樣不算）
-    // 筆電有主環境的次數表時：base＝主環境的次數，entry 只有主環境還沒收到的這台播放
-    bool from_main{};
-    std::string main_lp;
-    double main_sec{};
-};
-
-bool lookup_uncached(metadb_handle* handle, Lookup& out)
-{
-    const metadb_handle_ptr track(handle);
-    const auto path = native_path(track);
-    const auto key = count_key(path, track->get_subsong_index());
-    std::shared_ptr<const MainCounts> main;
-    {
-        std::shared_lock lock(counts_mutex);
-        if (!counts_loaded)
-            return false;
-        if (const auto it = counts.find(key); it != counts.end())
-            out.entry = it->second;
-        if (key == live_key && live_listened >= min_listened_seconds)
-            out.live = live_listened;
-        main = main_counts;
-    }
-    if (main) {
-        // 主環境表裡沒有（主環境沒播過）：只算這台的
-        out.from_main = true;
-        const auto rel = relative_lower(path, main->root_name);
-        if (!rel.empty())
-            if (const auto it = main->rows.find(count_key(rel, track->get_subsong_index())); it != main->rows.end()) {
-                out.base = it->second.n;
-                out.main_lp = it->second.lp;
-                out.main_sec = it->second.sec;
-            }
-        return true;
-    }
-    if (out.entry.in_baseline) {
-        out.base = out.entry.base;
-    } else {
-        // 快照裡沒有：foo_playcount 現值扣掉切換之後照 60 秒規則算的次數
-        const auto live = live_play_count(handle);
-        out.base = live > out.entry.old_rule ? live - out.entry.old_rule : 0;
-    }
-    return true;
-}
 
 // lookup 的短期快取（2026-11-30）：ESLyric 每次重排版面都叫一大串欄位，同一首歌一秒內要查上萬次
 // （219 最小化時光是轉路徑就每秒 14.8 ms）。同一首 0.1 秒內再查、次數表也沒改過（lookup_generation 沒變）就回上次的結果。
@@ -2372,7 +2408,7 @@ std::optional<uint32_t> play_count(metadb_handle* handle)
     Lookup found;
     if (!handle || !lookup(handle, found))
         return {};
-    return found.base + found.entry.added;
+    return count_of(found);
 }
 
 std::optional<std::string> last_played(metadb_handle* handle)
@@ -2380,17 +2416,7 @@ std::optional<std::string> last_played(metadb_handle* handle)
     Lookup found;
     if (!handle || !lookup(handle, found))
         return {};
-    if (found.from_main) {
-        // 主環境的最後播放和這台之後的，取比較晚的（同一種寫法，字串比大小就是比時間）
-        auto own = found.entry.added > 0 ? format_local_time(found.entry.last_ms) : std::string{};
-        return std::max(found.main_lp, own);
-    }
-    if (found.entry.added > 0)
-        return format_local_time(found.entry.last_ms);
-    if (found.entry.in_baseline)
-        return found.entry.base_last;
-    auto live = live_last_played(handle);
-    return live == "N/A" ? std::string{} : live;
+    return last_played_of(found, handle);
 }
 
 std::optional<double> listened_seconds(metadb_handle* handle)
@@ -2398,9 +2424,7 @@ std::optional<double> listened_seconds(metadb_handle* handle)
     Lookup found;
     if (!handle || !lookup(handle, found))
         return {};
-    if (found.from_main)
-        return found.main_sec + found.entry.listened + found.live;
-    return found.base * std::max(0.0, handle->get_length()) + found.entry.listened + found.live;
+    return seconds_of(found, handle);
 }
 
 } // namespace cui::listening_log
