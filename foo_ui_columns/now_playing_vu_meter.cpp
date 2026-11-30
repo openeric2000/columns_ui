@@ -2713,6 +2713,9 @@ bool use_dsd_source(State& state, double dt, bool fb2k_silent, metadb_handle_ptr
     if (!state.dsd_candidate)
         return false;
     if (!state.dsd_active) {
+        // 還沒接手也先讀一次播放位置：平滑時鐘要從換歌第一格定錨，等 0.3 秒接手時 fb2k 回報的位置可能已經停住了
+        // （2026-11-30，見 now_playing_dsd_source.cpp 的 PositionClock）
+        dsd_source::playback_seconds();
         state.dsd_silent_for = fb2k_silent ? state.dsd_silent_for + dt : 0;
         state.dsd_active = dsd_source::forced() || state.dsd_silent_for >= dsd_takeover_seconds;
 #if defined(NOCTURNE_BUILD_DEV)

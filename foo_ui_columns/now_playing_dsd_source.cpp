@@ -5,6 +5,9 @@
 #endif
 
 #include "now_playing_dsd_source.h"
+#if defined(NOCTURNE_BUILD_DEV)
+#include "config_vars.h"
+#endif
 
 #include <deque>
 
@@ -589,6 +592,11 @@ initquit_factory_t<DsdSourceInitQuit> g_dsd_source_initquit;
 // 「回報位置 − 時鐘」的第 10 百分位：超前的異常佔到 9 成也濾得掉，正常抖動（±14 ms）只偏約 10 ms。
 // 第 25 百分位時，開播頭 1.7 秒（回報位置比實際超前約 1.1 秒、慢慢收回來）比原始位置晚約 0.4 秒才收斂。
 // 換歌、跳轉、暫停、停止時清掉重來，不等百分位慢慢跟上。只在主執行緒用
+// 2026-11-30 晚：使用者聽到播放中按下一首後指針晚 1～2 秒才動。219 紀錄：換歌後 fb2k 回報的位置走到 0.2～0.3 秒就停約 1.1 秒，
+// 之後整首都比時鐘慢約 1.1 秒（看了 30 秒都是），第 10 百分位跟著一起慢；對照檔案本身的音量，VU 晚約 1.1 秒（從停止開始播時準）。
+// 原本以為那 1.1 秒聲音也停了（重新緩衝），使用者聽起來聲音沒停，所以試「定錨」：清掉重來後第一筆回報位置就定下來，
+// 之後只靠時鐘一比一推，回報停住、往前跳都不跟；差超過 jump_s 才重新定錨。開發版有開關可對照，release 一律定錨
+bool anchor_wanted();
 class PositionClock {
 public:
     double position()
@@ -604,6 +612,13 @@ public:
         // 差太多（漏接的跳轉之類）：比異常的 1 秒大很多才當成真的換了位置
         if (!m_samples.empty() && std::abs(sample - m_last_estimate) > jump_s)
             m_samples.clear();
+        if (anchor_wanted()) {
+            // 定錨：清掉重來後第一筆就是答案，之後只靠時鐘往前推（見 anchor_wanted）
+            if (m_samples.empty())
+                m_samples.emplace_back(now, sample);
+            m_last_estimate = m_samples.front().second;
+            return now + m_last_estimate;
+        }
         m_samples.emplace_back(now, sample);
         while (m_samples.size() > 1 && now - m_samples.front().first > window_s)
             m_samples.pop_front();
@@ -630,6 +645,20 @@ private:
     double m_last_estimate{};
 };
 PositionClock g_clock;
+
+#if defined(NOCTURNE_BUILD_DEV)
+advconfig_checkbox_factory dev_dsd_anchor("Nocturne 開發版：DSD 播放位置換歌時定錨（不跟 fb2k 回報的停頓）",
+    {0x6d2b0f47, 0x1e93, 0x4c6a, {0xa5, 0x58, 0x0b, 0x7e, 0x92, 0xd1, 0x3f, 0x84}}, cui::config::advconfig_branch_columns_ui_id,
+    102, true);
+#endif
+bool anchor_wanted()
+{
+#if defined(NOCTURNE_BUILD_DEV)
+    return dev_dsd_anchor.get();
+#else
+    return true;
+#endif
+}
 
 class PositionClockReset : public play_callback_static {
 public:
