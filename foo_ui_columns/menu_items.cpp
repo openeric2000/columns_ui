@@ -1624,6 +1624,23 @@ std::optional<double> get_paused_position()
     return static_cast<double>(position) / 1000.0;
 }
 
+DisplayPosition get_display_position(bool paused)
+{
+    // 暫停時記下的位置已經是定錨時鐘的值（見 PausedPositionPlayCallback::on_playback_pause），所以暫停中不用再看定錨
+    if (!paused) {
+        if (const auto anchored = dsd_source::stalled_track_position())
+            return {*anchored, true};
+    }
+
+    auto source = playback_control::get()->playback_get_position();
+    // 暫停中 ASIO+DSD 回報的位置會前後跳，改用按下暫停時記下的位置
+    if (paused) {
+        if (const auto paused_position = get_paused_position())
+            source = *paused_position;
+    }
+    return {source, false};
+}
+
 fbh::ConfigBool show_remaining_time(
     GUID{0x9b4d6e21, 0x73fa, 0x4c08, {0xa5, 0x1e, 0x3d, 0x92, 0xc7, 0x60, 0xb8, 0x4f}}, false,
     [](bool, bool, std::optional<uint32_t>) { fb2k::inMainThread([] { refresh_layout_fields(); }); });

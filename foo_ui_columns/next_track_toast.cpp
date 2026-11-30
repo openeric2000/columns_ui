@@ -12,6 +12,7 @@
 #include "next_track_toast.h"
 #include "font_utils.h"
 #include "menu_items.h"
+#include "nocturne_segment.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "nocturne_timing.h"
@@ -55,8 +56,22 @@ using Clock = std::chrono::steady_clock;
 constexpr wchar_t toast_class_name[] = L"columns_ui_next_track_toast";
 constexpr wchar_t timer_class_name[] = L"columns_ui_next_track_toast_timer";
 constexpr UINT_PTR timer_id = 1;
+// 「動畫中」的代號：實際改由 FrameClock 跟著螢幕刷新驅動（每秒約 frame_target_fps 格），閒置時才用 interval_idle_ms 的 WM_TIMER
 constexpr UINT interval_active_ms = 16;
 constexpr UINT interval_idle_ms = 150;
+// 倒數圈、淡入淡出每秒幾格（2026-11-30）：原本 16 ms 的 WM_TIMER 就算要求 1 ms 計時精度，錄影量到只有每秒約 40 次、間隔不平均。
+// 改跟 VU 一樣用 FrameClock，240 Hz 螢幕每 2 次刷新一格
+constexpr double frame_target_fps = 120.0;
+
+double frame_clock_every()
+{
+    DWM_TIMING_INFO info{};
+    info.cbSize = sizeof(info);
+    if (FAILED(DwmGetCompositionTimingInfo(nullptr, &info)) || info.rateRefresh.uiDenominator == 0)
+        return 1.0;
+    const auto refresh = static_cast<double>(info.rateRefresh.uiNumerator) / info.rateRefresh.uiDenominator;
+    return std::max(1.0, refresh / frame_target_fps);
+}
 // 淡入拉長到 0.8 秒、淡出 0.5 秒，原本 0.3 秒太突然（2026-11-02）
 constexpr double fade_in_seconds = 0.8;
 constexpr double fade_out_seconds = 0.5;
@@ -743,9 +758,24 @@ void draw_static_layer(Gdiplus::Bitmap& bitmap, const Layout& layout, const Cont
         &line_format, &muted);
 }
 
+// 倒數圈每格都要用的 GDI+ 物件（2026-11-30）：原本每格重建字型家族、字型、StringFormat、畫筆，倒數改成每秒 120 格後存起來。
+// 卡片收掉時（destroy_window）一起清掉：不能留到程式結束才由靜態物件解構，那時 GDI+ 可能已經關了
+struct RingCache {
+    std::unique_ptr<Gdiplus::Pen> track;
+    std::unique_ptr<Gdiplus::Pen> arc;
+    float stroke{};
+    std::unique_ptr<Gdiplus::FontFamily> family;
+    Gdiplus::FontStyle style{Gdiplus::FontStyleRegular};
+    std::unique_ptr<Gdiplus::Font> font;
+    float font_size{};
+    std::unique_ptr<Gdiplus::StringFormat> format;
+
+    void reset() { *this = RingCache{}; }
+};
+
 // 動態那一層：倒數圈（每格重畫）。skip_glyph＝滑鼠停在卡片上：圈裡的數字換成「⏭」，告訴人點下去是跳到下一首（2026-11-12）
-void draw_ring(
-    Gdiplus::Bitmap& bitmap, const Layout& layout, const Content& content, double ratio, int number, bool skip_glyph)
+void draw_ring(Gdiplus::Bitmap& bitmap, RingCache& cache, const Layout& layout, const Content& content, double ratio,
+    int number, bool skip_glyph)
 {
     Gdiplus::Graphics g(&bitmap);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -756,18 +786,21 @@ void draw_ring(
     const auto radius = (layout.ring - layout.stroke) / 2.f;
     const Gdiplus::RectF rect(center_x - radius, center_y - radius, radius * 2, radius * 2);
 
-    Gdiplus::Pen track(rgba(255, 61, 61, 61), layout.stroke);
-    g.DrawEllipse(&track, rect);
+    if (!cache.track || cache.stroke != layout.stroke) {
+        cache.track = std::make_unique<Gdiplus::Pen>(rgba(255, 61, 61, 61), layout.stroke);
+        cache.arc = std::make_unique<Gdiplus::Pen>(rgba(255, 229, 38, 43), layout.stroke); // 主題紅 #e5262b
+        cache.arc->SetStartCap(Gdiplus::LineCapRound);
+        cache.arc->SetEndCap(Gdiplus::LineCapRound);
+        cache.stroke = layout.stroke;
+    }
+
+    g.DrawEllipse(cache.track.get(), rect);
 
     // 從 12 點鐘方向順時針畫剩餘的弧，剩餘變少時弧的末端往逆時針退
-    Gdiplus::Pen arc(rgba(255, 229, 38, 43), layout.stroke); // 主題紅 #e5262b
-    arc.SetStartCap(Gdiplus::LineCapRound);
-    arc.SetEndCap(Gdiplus::LineCapRound);
-
     if (ratio >= 0.9995)
-        g.DrawEllipse(&arc, rect);
+        g.DrawEllipse(cache.arc.get(), rect);
     else if (ratio > 0.0005)
-        g.DrawArc(&arc, rect, -90.f, static_cast<float>(360.0 * ratio));
+        g.DrawArc(cache.arc.get(), rect, -90.f, static_cast<float>(360.0 * ratio));
 
     if (skip_glyph) {
         // ⏭：兩個三角形＋一條直線，整組置中，大小跟著圈走（圈內沒開秒數也照樣畫）
@@ -787,14 +820,23 @@ void draw_ring(
     }
 
     if (content.show_number) {
-        const auto family = create_font_family();
-        const Gdiplus::Font font(family.get(), layout.font_number, pick_font_style(*family), Gdiplus::UnitPixel);
-        Gdiplus::StringFormat format;
-        format.SetAlignment(Gdiplus::StringAlignmentCenter);
-        format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        if (!cache.family) {
+            cache.family = create_font_family();
+            cache.style = pick_font_style(*cache.family);
+        }
+        if (!cache.font || cache.font_size != layout.font_number) {
+            cache.font = std::make_unique<Gdiplus::Font>(
+                cache.family.get(), layout.font_number, cache.style, Gdiplus::UnitPixel);
+            cache.font_size = layout.font_number;
+        }
+        if (!cache.format) {
+            cache.format = std::make_unique<Gdiplus::StringFormat>();
+            cache.format->SetAlignment(Gdiplus::StringAlignmentCenter);
+            cache.format->SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        }
         const Gdiplus::SolidBrush brush(rgba(255, 241, 241, 241));
         const auto text = std::to_wstring(std::max(number, 0));
-        g.DrawString(text.c_str(), -1, &font, rect, &format, &brush);
+        g.DrawString(text.c_str(), -1, cache.font.get(), rect, cache.format.get(), &brush);
     }
 }
 
@@ -962,6 +1004,8 @@ public:
     void start();
     void stop();
     void tick();
+    // FrameClock 送來一格：跑一次 tick，再讓它送下一格
+    void on_frame();
     void invalidate_next() { m_next_valid = false; }
     void on_new_track();
     void on_cover_loaded(uint64_t generation, std::shared_ptr<Gdiplus::Bitmap> cover);
@@ -996,8 +1040,10 @@ private:
     // 滑鼠停在卡片上（畫面微亮）；圓角半徑（像素，點擊判斷用，每次畫時更新）
     bool m_hover{};
     int m_corner_radius{};
-    // 掛在 m_timer_wnd 上的雙頻計時器（動畫 16 ms／閒置 150 ms），動畫期間才把系統計時精度調成 1 ms
+    // 閒置時掛在 m_timer_wnd 上的 150 ms 計時器；動畫期間停掉，改由 m_clock 跟著螢幕刷新送訊息給 m_timer_wnd
     nocturne_timing::WindowTimer m_timer;
+    nocturne_segment::FrameClock m_clock;
+    RingCache m_ring_cache;
     double m_alpha{};
     Clock::time_point m_last_tick{Clock::now()};
     // 換曲後到這個時間點之前不顯示
@@ -1119,6 +1165,13 @@ LRESULT CALLBACK timer_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         CATCH_LOG()
         return 0;
     }
+    if (msg == nocturne_segment::FrameClock::message() && g_alive) {
+        try {
+            controller().on_frame();
+        }
+        CATCH_LOG()
+        return 0;
+    }
     return DefWindowProc(wnd, msg, wp, lp);
 }
 
@@ -1155,6 +1208,7 @@ void Controller::stop()
 {
     diag::stop();
 
+    m_clock.stop();
     m_timer.stop();
     if (m_timer_wnd) {
         DestroyWindow(m_timer_wnd);
@@ -1165,9 +1219,30 @@ void Controller::stop()
 
 void Controller::set_interval(UINT ms)
 {
-    // 只有顯示動畫的期間才把系統計時精度調成 1 ms：預設 15.6 ms 的精度下，16 ms 的計時器常常要等到 31 ms 才觸發，
-    // 動畫實測只剩 33～41 Hz；閒置時還原，不影響耗電
-    m_timer.set_interval(ms, ms == interval_active_ms);
+    if (!m_timer_wnd)
+        return;
+
+    // 動畫中：停掉 WM_TIMER，改由 FrameClock 每 frame_clock_every() 次螢幕刷新送一格（已經在跑就不動）
+    if (ms == interval_active_ms) {
+        if (!m_clock.active()) {
+            m_timer.stop();
+            m_clock.ensure(m_timer_wnd, frame_clock_every());
+        }
+        return;
+    }
+
+    // 閒置：停掉 FrameClock（最多等它一次螢幕刷新），回到慢速的 WM_TIMER，不調系統計時精度
+    if (m_clock.active()) {
+        m_clock.stop();
+        m_timer.start(m_timer_wnd, timer_id);
+    }
+    m_timer.set_interval(ms, false);
+}
+
+void Controller::on_frame()
+{
+    tick();
+    m_clock.frame_done();
 }
 
 // 換曲了：提示講的下一首已經在播，舊的提示不用淡出，直接收掉；錄影量到原本換曲後舊提示還會殘留 0.2～0.3 秒
@@ -1192,6 +1267,7 @@ void Controller::destroy_window()
     m_owner = nullptr;
     m_hover = false;
     m_surface.reset();
+    m_ring_cache.reset();
     m_content_valid = false;
     m_static_dirty = true;
     m_content_key = 0;
@@ -1267,18 +1343,21 @@ std::optional<Controller::Want> Controller::evaluate()
             return {};
         }
 
-        // 暫停中 ASIO+DSD 回報的位置會前後跳（見 menu_items.cpp），改用按下暫停時記下的位置，倒數圈才不會抖
+        // 跟進度條讀同一個位置（2026-11-30）：原本播放中讀 fb2k 回報的位置，ASIO 原生 DSD 定錨的這首比進度條慢約 1 秒，
+        // 按暫停的瞬間改讀定錨的暫停位置，倒數圈往前跳一格、按繼續又跳回來。暫停中用按下暫停時記下的位置，倒數圈才不會抖
         const auto paused = playback->is_paused();
-        auto source_position = playback->playback_get_position();
-        if (paused) {
-            if (const auto paused_position = main_menu::get_paused_position())
-                source_position = *paused_position;
-        }
+        const auto shown = main_menu::get_display_position(paused);
 
         playback_section.reset();
 
-        // 再把暫停→繼續瞬間位置往前跳的小誤差吸收掉，圈與數字才不會在狂按暫停時一直跳
-        const auto current_position = m_smoother.filter(source_position, paused);
+        // 再把暫停→繼續瞬間位置往前跳的小誤差吸收掉，圈與數字才不會在狂按暫停時一直跳；定錨時鐘本身就連續，不用再平滑
+        double current_position{};
+        if (shown.anchored) {
+            m_smoother.reset();
+            current_position = shown.seconds;
+        } else {
+            current_position = m_smoother.filter(shown.seconds, paused);
+        }
 
         // 最後 fade_out_seconds 秒就開始淡出，讓提示剛好在歌曲結束時消失（原本到歌曲結束才開始淡出，換曲後還會殘留）
         // 淡出期間仍回傳內容（fading），倒數圈與數字照常往 0 走；原本這段傳回空，畫面凍結在「剩 5% 的紅弧＋1」就淡掉
@@ -1446,7 +1525,8 @@ void Controller::render_and_present(const Want& want, const Layout& layout, doub
     const auto eased = ease(m_alpha);
     m_surface.copy_static_to_canvas();
     // 數字四捨五入：每個數字各顯示 1 秒，「0」出現在最後半秒（剛好是淡出那段）。原本進位，剩不到 1 秒都顯示「1」，看不到 0
-    draw_ring(m_surface.canvas(), layout, m_content, want.ratio, static_cast<int>(std::lround(want.remaining)), m_hover);
+    draw_ring(m_surface.canvas(), m_ring_cache, layout, m_content, want.ratio,
+        static_cast<int>(std::lround(want.remaining)), m_hover);
 
     m_corner_radius = layout.radius;
     if (m_hover) {
