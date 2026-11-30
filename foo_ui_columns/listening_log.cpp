@@ -71,7 +71,7 @@ std::optional<double> listened_seconds(metadb_handle*)
 //   瀏覽器直接開本機檔案時網頁不能讀 .jsonl，只能用 <script> 載入 .js，所以每個 .jsonl 旁邊有一份同名 .js，
 //   每一行包成函式呼叫：plays-年.js 是 NS_PLAY({…});、history.js 是 NS_HISTORY({…});。
 //   往 .jsonl 加一行時同時加到 .js；fb2k 啟動時在背景整份重建一次（兩邊沒同步、或舊資料還沒有 .js 時補齊）。
-//   另外兩個小檔：library.js（曲庫總首數、媒體庫根目錄，啟動時寫）、now.js（正在播放，換歌、暫停、停止時寫）。
+//   另外兩個小檔：library.js（曲庫總首數、媒體庫根目錄、各資料夾首數，啟動時寫）、now.js（正在播放，換歌、暫停、停止時寫）。
 //   .js 都是從 .jsonl 或 fb2k 狀態算出來的，刪掉也沒關係，下次啟動會再產生。
 // - 新的播放次數（Step 8）：播放器上看得到的次數改照新門檻算，見下面「新的播放次數」一節與 listening_log.h。
 // - 即時送出（2026-11-29，docs\計畫書\筆電聆聽紀錄即時同步計畫書.md Step 2）只在開發分支（筆電用）：
@@ -1542,6 +1542,45 @@ void save_history()
 // 根目錄＝完整路徑扣掉媒體庫相對路徑；壓縮檔裡的歌（路徑有「|」）推不出來，跳過。
 // 媒體庫有好幾個資料夾（主環境：E:\音樂、E:\ASMR）時，只看第一首會推到排在前面的那個（11/23 主環境寫成 E:\ASMR，
 // 統計頁河流圖全變「其他」）。所以在整個曲庫平均挑 64 首來推，用最多首落在的那個
+// dirs：磁碟（或網路分享 \\主機\分享）底下第 1～4 層每個資料夾有幾首（含子資料夾）。統計頁照它的排除清單
+// （使用者在頁面上改，DLL 不知道）從總首數扣掉，也拿來算各分類的比例（使用者 2026-11-30）。主環境約 450 個、26 KB。
+// 壓縮檔裡的歌算在壓縮檔所在的資料夾
+static std::map<std::string, size_t> count_library_dirs(const metadb_handle_list& items)
+{
+    constexpr size_t max_depth = 4;
+    std::map<std::string, size_t> dirs;
+    for (size_t index = 0, count = items.get_count(); index < count; ++index) {
+        std::string path = native_path(items[index]);
+        if (path.find('|') != std::string::npos) {
+            const auto start = path.rfind("file://");
+            if (start == std::string::npos)
+                continue;
+            const auto end = path.find('|', start);
+            path = path.substr(start + 7, end == std::string::npos ? std::string::npos : end - start - 7);
+        }
+        // 前綴：E: 或 \\主機\分享
+        size_t pos = 0;
+        if (path.size() > 2 && path[1] == ':' && path[2] == '\\')
+            pos = 2;
+        else if (path.starts_with("\\\\")) {
+            const auto host_end = path.find('\\', 2);
+            pos = host_end == std::string::npos ? std::string::npos : path.find('\\', host_end + 1);
+        } else
+            continue;
+        if (pos == std::string::npos)
+            continue;
+        const auto file_start = path.rfind('\\');
+        for (size_t depth = 0; depth < max_depth; ++depth) {
+            const auto next = path.find('\\', pos + 1);
+            if (next == std::string::npos || next > file_start)
+                break;
+            ++dirs[path.substr(0, next)];
+            pos = next;
+        }
+    }
+    return dirs;
+}
+
 void save_library_info()
 {
     metadb_handle_list items;
@@ -1578,7 +1617,16 @@ void save_library_info()
         }
     std::string body = fmt::format("NS_LIBRARY({{\"total\":{},\"root\":", count);
     append_json_string(body, root);
-    body += fmt::format(",\"at\":{}}});\n", now_unix_ms());
+    body += ",\"dirs\":{";
+    bool first = true;
+    for (const auto& [dir, n] : count_library_dirs(items)) {
+        if (!first)
+            body += ',';
+        first = false;
+        append_json_string(body, dir);
+        body += fmt::format(":{}", n);
+    }
+    body += fmt::format("}},\"at\":{}}});\n", now_unix_ms());
     std::thread([body = std::move(body)] { write_file_atomic(stats_dir() + L"\\library.js", body); }).detach();
 }
 
