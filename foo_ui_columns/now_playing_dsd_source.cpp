@@ -348,8 +348,14 @@ public:
     {
         std::unique_lock lock(g_shared.mutex);
         while (!g_shared.quit) {
-            if (!m_busy)
-                g_shared.wake.wait_for(lock, std::chrono::milliseconds(20));
+            // 檔案還開著：每 20 ms 看一次，太久沒人要資料（idle_ms）就關檔。
+            // 已經沒開檔：沒有要收的東西，一直等到 read() 或結束時叫醒（2026-11-30，原本停止時也每 20 ms 醒一次）
+            if (!m_busy) {
+                if (m_file)
+                    g_shared.wake.wait_for(lock, std::chrono::milliseconds(20));
+                else
+                    g_shared.wake.wait(lock);
+            }
             if (g_shared.quit)
                 break;
 

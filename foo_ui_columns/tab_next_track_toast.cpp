@@ -220,6 +220,7 @@ public:
     void reset_to_defaults() override
     {
         next_track_toast::enabled.reset();
+        next_track_toast::wake();
         next_track_toast::seconds.reset();
         next_track_toast::show_seconds_in_ring.reset();
         next_track_toast::show_cover.reset();
@@ -293,6 +294,7 @@ private:
         case IDC_NEXT_TOAST_ENABLED:
             if (code == BN_CLICKED) {
                 next_track_toast::enabled = is_checked();
+                next_track_toast::wake();
                 update_dependents(wnd);
             }
             break;
