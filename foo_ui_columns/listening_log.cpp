@@ -1212,6 +1212,10 @@ struct Session {
     // now.js 用：開始時間、路徑、歌長、歌名、藝人、專輯（JSON 物件前半，在主執行緒先組好）
     std::string now_prefix;
     bool paused{};
+    // 統計頁的進度條用：pos_at（UTC 毫秒）那一刻播到第幾秒。開始、暫停、繼續、拖動進度時更新；
+    // 播放中網頁自己用 pos＋經過時間往前推，所以平常不用每秒寫 now.js
+    double pos{};
+    int64_t pos_at{};
     // 新的播放次數：這一次已經過了新門檻／60 秒規則（各只算一次）；pending＝過門檻時次數表還沒載入完，載入後補加
     bool counted{};
     bool old_counted{};
@@ -1242,7 +1246,8 @@ std::string now_body(const Session& session)
     std::string body = session.now_prefix;
     body += ",\"img\":";
     append_json_string(body, session.thumb);
-    body += fmt::format(",\"paused\":{},\"at\":{}}}", session.paused ? "true" : "false", now_unix_ms());
+    body += fmt::format(",\"paused\":{},\"pos\":{:.2f},\"pat\":{},\"at\":{}}}", session.paused ? "true" : "false",
+        session.pos, session.pos_at, now_unix_ms());
     return body;
 }
 
@@ -1356,6 +1361,7 @@ void start(const metadb_handle_ptr& track)
         std::scoped_lock lock(session_mutex);
         id = next_session_id++;
         current = Session{id, track, start_ms, track->get_length(), 0, {}, std::move(prefix)};
+        current->pos_at = start_ms;
         write_now(now_body(*current), false);
     }
     {
@@ -1382,7 +1388,8 @@ class ListeningLogPlayCallback : public play_callback_static {
 public:
     unsigned get_flags() override
     {
-        return flag_on_playback_new_track | flag_on_playback_stop | flag_on_playback_time | flag_on_playback_pause;
+        return flag_on_playback_new_track | flag_on_playback_stop | flag_on_playback_seek | flag_on_playback_time
+            | flag_on_playback_pause;
     }
 
     void on_playback_new_track(metadb_handle_ptr track) override { start(track); }
@@ -1429,13 +1436,26 @@ public:
     }
 
     void on_playback_starting(play_control::t_track_command command, bool paused) override {}
-    void on_playback_seek(double time) override {}
-    void on_playback_pause(bool state) override
+    // 拖動進度：統計頁的進度條跟著跳到新位置
+    void on_playback_seek(double time) override
     {
         std::scoped_lock lock(session_mutex);
         if (!current)
             return;
+        current->pos = time;
+        current->pos_at = now_unix_ms();
+        write_now(now_body(*current), false);
+    }
+    // 暫停／繼續：記下當下的位置，統計頁的進度條停在這裡、繼續時從這裡往前走
+    void on_playback_pause(bool state) override
+    {
+        const double position = playback_control::get()->playback_get_position();
+        std::scoped_lock lock(session_mutex);
+        if (!current)
+            return;
         current->paused = state;
+        current->pos = position;
+        current->pos_at = now_unix_ms();
         write_now(now_body(*current), false);
     }
     void on_playback_edited(metadb_handle_ptr track) override {}
