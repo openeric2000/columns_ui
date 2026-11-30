@@ -494,27 +494,15 @@ void draw_thumbnail(Gdiplus::Graphics& g, const Picker& p, const Gdiplus::RectF&
     }
 }
 
+// 分層視窗緩衝用 nocturne_layered.h 那份（2026-12-01 抽共用）
 void present(Picker& p, const std::vector<uint32_t>& pixels)
 {
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = p.width;
-    info.bmiHeader.biHeight = -p.height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    const auto screen_dc = wil::GetDC(nullptr);
-    void* bits{};
-    const wil::unique_hbitmap dib(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!dib || !bits)
+    nocturne_layered::Buffer buffer;
+    if (!buffer.ensure(p.width, p.height))
         return;
-    memcpy(bits, pixels.data(), pixels.size() * 4);
-    const wil::unique_hdc memory_dc(CreateCompatibleDC(screen_dc.get()));
-    const auto _select = wil::SelectObject(memory_dc.get(), dib.get());
-    SIZE size{p.width, p.height};
-    POINT source{0, 0};
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, p.alpha, AC_SRC_ALPHA};
-    UpdateLayeredWindow(p.wnd, screen_dc.get(), nullptr, &size, memory_dc.get(), &source, 0, &blend, ULW_ALPHA);
+    memcpy(buffer.bytes(), pixels.data(), pixels.size() * 4);
+    const auto screen_dc = wil::GetDC(nullptr);
+    buffer.present(p.wnd, screen_dc.get(), nullptr, p.alpha);
 }
 
 void render(Picker& p)

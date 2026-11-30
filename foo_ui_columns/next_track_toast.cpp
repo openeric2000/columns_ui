@@ -541,29 +541,16 @@ class Surface {
 public:
     bool ensure(int width, int height)
     {
-        if (m_bitmap && width == m_width && height == m_height)
+        if (m_buffer.valid() && width == m_buffer.width() && height == m_buffer.height())
             return true;
 
         reset();
 
-        BITMAPINFO info{};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-
-        const auto screen_dc = wil::GetDC(nullptr);
-        m_bitmap.reset(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &m_bits, nullptr, 0));
-        if (!m_bitmap)
+        // DIB 與記憶體 DC 用 nocturne_layered.h 那份（2026-12-01 抽共用）
+        if (!m_buffer.ensure(width, height))
             return false;
 
-        m_dc.reset(CreateCompatibleDC(screen_dc.get()));
-        m_old_bitmap = SelectObject(m_dc.get(), m_bitmap.get());
-        m_width = width;
-        m_height = height;
-        m_canvas = std::make_unique<Gdiplus::Bitmap>(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(m_bits));
+        m_canvas = std::make_unique<Gdiplus::Bitmap>(width, height, width * 4, PixelFormat32bppPARGB, m_buffer.bytes());
         m_static_pixels.assign(static_cast<size_t>(width) * height, 0);
         m_static = std::make_unique<Gdiplus::Bitmap>(
             width, height, width * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(m_static_pixels.data()));
@@ -575,23 +562,17 @@ public:
         m_canvas.reset();
         m_static.reset();
         m_static_pixels.clear();
-        if (m_dc && m_old_bitmap)
-            SelectObject(m_dc.get(), m_old_bitmap);
-        m_old_bitmap = nullptr;
-        m_dc.reset();
-        m_bitmap.reset();
-        m_bits = nullptr;
-        m_width = m_height = 0;
+        m_buffer.reset();
     }
 
     // 靜態層畫好之後，每格先把它複製到要送出的畫面上
     void copy_static_to_canvas()
     {
-        if (m_bits && !m_static_pixels.empty())
-            memcpy(m_bits, m_static_pixels.data(), m_static_pixels.size() * sizeof(uint32_t));
+        if (m_buffer.valid() && !m_static_pixels.empty())
+            memcpy(m_buffer.bytes(), m_static_pixels.data(), m_static_pixels.size() * sizeof(uint32_t));
     }
 
-    HDC dc() const { return m_dc.get(); }
+    HDC dc() const { return m_buffer.dc(); }
     Gdiplus::Bitmap& canvas() { return *m_canvas; }
     Gdiplus::Bitmap& static_layer() { return *m_static; }
     bool is_valid() const { return m_canvas && m_static; }
@@ -599,12 +580,7 @@ public:
     ~Surface() { reset(); }
 
 private:
-    wil::unique_hbitmap m_bitmap;
-    wil::unique_hdc m_dc;
-    HGDIOBJ m_old_bitmap{};
-    void* m_bits{};
-    int m_width{};
-    int m_height{};
+    nocturne_layered::Buffer m_buffer;
     std::vector<uint32_t> m_static_pixels;
     std::unique_ptr<Gdiplus::Bitmap> m_canvas;
     std::unique_ptr<Gdiplus::Bitmap> m_static;

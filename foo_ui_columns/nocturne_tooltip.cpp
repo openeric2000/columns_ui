@@ -3,6 +3,7 @@
 #include "nocturne_tooltip.h"
 
 #include "font_utils.h"
+#include "nocturne_layered.h"
 #include "nocturne_surface.h"
 
 // 自編版新增（2026-11-12）：ESLyric 播放列與展開頁上的滑鼠提示改成自己畫（跟其他浮動元件同一套外觀，nocturne_surface.h）
@@ -97,9 +98,8 @@ private:
 
     HWND m_wnd{};
     HWND m_native{};
-    wil::unique_hbitmap m_bitmap;
-    wil::unique_hdc m_dc;
-    HGDIOBJ m_old_bitmap{};
+    // 分層視窗緩衝用 nocturne_layered.h 那份（2026-12-01 抽共用）
+    nocturne_layered::Buffer m_buffer;
     SIZE m_size{};
     SIZE m_body{};
     int m_shadow{};
@@ -218,35 +218,12 @@ bool TipWindow::render(const std::wstring& text, UINT dpi)
     m_body = {body_w, body_h};
     m_size = {body_w + 2 * m_shadow, body_h + 2 * m_shadow};
 
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = m_size.cx;
-    info.bmiHeader.biHeight = -m_size.cy;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-
-    if (m_dc && m_old_bitmap)
-        SelectObject(m_dc.get(), m_old_bitmap);
-    m_old_bitmap = nullptr;
-    m_bitmap.reset();
-    m_dc.reset();
-
-    const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-    void* bits{};
-    m_bitmap.reset(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!m_bitmap || !bits)
+    // 每次都重建（同原本；字不同大小就不同）
+    m_buffer.reset();
+    if (!m_buffer.ensure(m_size.cx, m_size.cy))
         return false;
-    m_dc.reset(CreateCompatibleDC(screen_dc.get()));
-    m_old_bitmap = SelectObject(m_dc.get(), m_bitmap.get());
 
-    {
-        Gdiplus::Bitmap canvas(m_size.cx, m_size.cy, m_size.cx * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
-        Gdiplus::Graphics g(&canvas);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-        g.Clear(Gdiplus::Color(0, 0, 0, 0));
-
+    nocturne_layered::paint(m_buffer, [&](Gdiplus::Graphics& g) {
         const Gdiplus::RectF body(static_cast<float>(m_shadow), static_cast<float>(m_shadow), static_cast<float>(body_w),
             static_cast<float>(body_h));
         nocturne_surface::paint_panel(g, body, nocturne_surface::tip_radius_dip * k, m_shadow);
@@ -255,7 +232,7 @@ bool TipWindow::render(const std::wstring& text, UINT dpi)
             nocturne_surface::text_bright));
         g.DrawString(text.c_str(), -1, &font,
             Gdiplus::RectF(body.X + pad_x, body.Y + pad_y, measured.Width + 1.f, measured.Height + 1.f), &format, &ink);
-    }
+    });
     return true;
 }
 
@@ -279,11 +256,10 @@ void TipWindow::move(HWND owner, POINT body_origin)
 
 void TipWindow::present(BYTE alpha, bool with_content)
 {
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
     if (with_content) {
-        POINT source{0, 0};
-        UpdateLayeredWindow(m_wnd, nullptr, &m_origin, &m_size, m_dc.get(), &source, 0, &blend, ULW_ALPHA);
+        m_buffer.present(m_wnd, nullptr, &m_origin, alpha);
     } else {
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
         UpdateLayeredWindow(m_wnd, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &blend, ULW_ALPHA);
     }
 }
@@ -327,11 +303,7 @@ void TipWindow::destroy()
         DestroyWindow(m_wnd);
         m_wnd = nullptr;
     }
-    if (m_dc && m_old_bitmap)
-        SelectObject(m_dc.get(), m_old_bitmap);
-    m_old_bitmap = nullptr;
-    m_dc.reset();
-    m_bitmap.reset();
+    m_buffer.reset();
 }
 
 // 原生提示的子類別：要顯示的那一刻決定是不是換成我們的

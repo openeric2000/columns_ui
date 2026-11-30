@@ -4,6 +4,7 @@
 #include "menu_items.h"
 #include "next_track_toast.h"
 #include "nocturne_eslyric_overlay.h"
+#include "nocturne_layered.h"
 #include "nocturne_segment.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
@@ -167,34 +168,10 @@ public:
 initquit_factory_t<CoverLineInitQuit> cover_line_initquit;
 
 // ---- 共用：分層視窗貼圖 ----
+// 2026-12-01 起用 nocturne_layered.h 那份；這裡原本不開反鋸齒，照舊不開（熱區整塊 1/255 的底，邊緣不能被捨入成 0）
 void present_layered(HWND wnd, const POINT* origin, int width, int height, const std::function<void(Gdiplus::Graphics&)>& draw)
 {
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* bits{};
-    const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-    const wil::unique_hdc memory_dc(CreateCompatibleDC(screen_dc.get()));
-    const wil::unique_hbitmap bitmap(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!memory_dc || !bitmap || !bits)
-        return;
-    memset(bits, 0, static_cast<size_t>(width) * height * 4);
-    {
-        Gdiplus::Bitmap canvas(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
-        Gdiplus::Graphics g(&canvas);
-        draw(g);
-    }
-    const auto old = SelectObject(memory_dc.get(), bitmap.get());
-    SIZE size{width, height};
-    POINT source{0, 0};
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(wnd, screen_dc.get(), const_cast<POINT*>(origin), &size, memory_dc.get(), &source, 0, &blend,
-        ULW_ALPHA);
-    SelectObject(memory_dc.get(), old);
+    nocturne_layered::present_drawn(wnd, origin, width, height, 255, draw, false);
 }
 
 // ---- 挑選卡（2026-11-14 改成分段切換，共用 nocturne_segment.h：使用者在預覽頁選 D＋等級 2 動畫＋按住拖曳＋開關淡入淡出）----

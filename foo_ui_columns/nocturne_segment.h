@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "nocturne_layered.h"
 #include "nocturne_surface.h"
 
 namespace cui::nocturne_segment {
@@ -145,11 +146,6 @@ public:
     Presenter() = default;
     Presenter(const Presenter&) = delete;
     Presenter& operator=(const Presenter&) = delete;
-    ~Presenter()
-    {
-        if (m_dc && m_old_bitmap)
-            SelectObject(m_dc.get(), m_old_bitmap);
-    }
 
     void begin_open();
     void begin_close();
@@ -164,12 +160,7 @@ private:
     Tween m_scale;
     bool m_closing{};
     // 畫面緩衝重複使用（每格都重建 DIB 太慢，240 Hz 一格只有約 4 ms）
-    wil::unique_hdc m_dc;
-    wil::unique_hbitmap m_bitmap;
-    HGDIOBJ m_old_bitmap{};
-    void* m_bits{};
-    int m_width{};
-    int m_height{};
+    nocturne_layered::Buffer m_buffer;
 };
 
 // 卡片的動畫時脈（2026-11-14 使用者說幀數不夠：主螢幕 240 Hz、副螢幕 144 Hz，原本 16 ms 計時器只有 60 格）：

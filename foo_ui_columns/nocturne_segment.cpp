@@ -433,31 +433,10 @@ void Presenter::present(HWND wnd, const uint32_t* pixels, int width, int height,
         return;
 
     const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-    if (!m_dc || width != m_width || height != m_height) {
-        if (m_dc && m_old_bitmap)
-            SelectObject(m_dc.get(), m_old_bitmap);
-        m_bitmap.reset();
-        m_dc.reset(CreateCompatibleDC(screen_dc.get()));
-        BITMAPINFO info{};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        m_bits = nullptr;
-        m_bitmap.reset(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &m_bits, nullptr, 0));
-        if (!m_dc || !m_bitmap || !m_bits) {
-            m_dc.reset();
-            m_bitmap.reset();
-            m_bits = nullptr;
-            return;
-        }
-        m_old_bitmap = SelectObject(m_dc.get(), m_bitmap.get());
-        m_width = width;
-        m_height = height;
-    }
-    void* bits = m_bits;
+    // 分層視窗緩衝用 nocturne_layered.h 那份（2026-12-01 抽共用）：大小不變就沿用
+    if (!m_buffer.ensure(width, height))
+        return;
+    void* bits = m_buffer.bytes();
 
     const auto bytes = static_cast<size_t>(width) * height * 4;
     const auto scale = m_scale.value();
@@ -479,11 +458,8 @@ void Presenter::present(HWND wnd, const uint32_t* pixels, int width, int height,
     }
 
     GdiFlush();
-    SIZE size{width, height};
-    POINT source_point{0, 0};
     const auto alpha = static_cast<BYTE>(std::lround(std::clamp(m_alpha.value(), 0.f, 1.f) * 255.f));
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
-    UpdateLayeredWindow(wnd, screen_dc.get(), nullptr, &size, m_dc.get(), &source_point, 0, &blend, ULW_ALPHA);
+    m_buffer.present(wnd, screen_dc.get(), nullptr, alpha);
 }
 
 // ---- 動畫時脈 ----

@@ -12,6 +12,7 @@
 #include "next_track_toast.h"
 #include "nocturne_dcomp.h"
 #include "nocturne_common.h"
+#include "nocturne_layered.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "nocturne_timing.h"
@@ -520,28 +521,11 @@ private:
         const auto width = body_width + 2 * shadow;
         const auto height = body_height + 2 * shadow;
 
-        BITMAPINFO info{};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        void* bits{};
-        const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-        const wil::unique_hdc memory_dc(CreateCompatibleDC(screen_dc.get()));
-        const wil::unique_hbitmap bitmap(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-        if (!bitmap || !bits)
+        nocturne_layered::Buffer buffer;
+        if (!buffer.ensure(width, height))
             return;
-        const auto _select_bitmap = wil::SelectObject(memory_dc.get(), bitmap.get());
 
-        {
-            Gdiplus::Bitmap canvas(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
-            Gdiplus::Graphics g(&canvas);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-            g.Clear(Gdiplus::Color(0, 0, 0, 0));
-
+        nocturne_layered::paint(buffer, [&](Gdiplus::Graphics& g) {
             const Gdiplus::RectF body(static_cast<float>(shadow), static_cast<float>(shadow),
                 static_cast<float>(body_width), static_cast<float>(body_height));
             // 統一外觀（nocturne_surface.h）：柔和陰影＋實心底＋細邊
@@ -564,7 +548,7 @@ private:
                 y += line_name + dip(4);
                 g.DrawString(hint.c_str(), -1, &small_font, Gdiplus::PointF(x, y), &format, &hint_brush);
             }
-        }
+        });
 
         // 位置：面板的中線對齊裝置顯示的中線，面板底邊在裝置顯示上緣再往上 panel_gap_above_chip；不超出該螢幕的工作區
         const auto monitor = MonitorFromRect(&chip_rect, MONITOR_DEFAULTTONEAREST);
@@ -577,10 +561,8 @@ private:
         y = std::max<LONG>(y, monitor_info.rcWork.top - shadow);
 
         POINT origin{x, y};
-        SIZE size{width, height};
-        POINT source{0, 0};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        UpdateLayeredWindow(m_wnd, screen_dc.get(), &origin, &size, memory_dc.get(), &source, 0, &blend, ULW_ALPHA);
+        const auto screen_dc = wil::GetDC(nullptr);
+        buffer.present(m_wnd, screen_dc.get(), &origin, 255);
         ShowWindow(m_wnd, SW_SHOWNOACTIVATE);
     }
 
@@ -604,37 +586,10 @@ struct MenuItem {
     int rank{};
 };
 
-// 把 draw 畫好的內容用 UpdateLayeredWindow 貼到 wnd（32 位元預乘 alpha 的 DIB）
+// 把 draw 畫好的內容用 UpdateLayeredWindow 貼到 wnd（32 位元預乘 alpha 的 DIB；2026-12-01 起用 nocturne_layered.h 那份）
 void present_layered(HWND wnd, const POINT* origin, int width, int height, const std::function<void(Gdiplus::Graphics&)>& draw)
 {
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* bits{};
-    const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-    const wil::unique_hdc memory_dc(CreateCompatibleDC(screen_dc.get()));
-    const wil::unique_hbitmap bitmap(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!bitmap || !bits)
-        return;
-    const auto _select_bitmap = wil::SelectObject(memory_dc.get(), bitmap.get());
-
-    {
-        Gdiplus::Bitmap canvas(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
-        Gdiplus::Graphics g(&canvas);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-        g.Clear(Gdiplus::Color(0, 0, 0, 0));
-        draw(g);
-    }
-
-    SIZE size{width, height};
-    POINT source{0, 0};
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(wnd, screen_dc.get(), const_cast<POINT*>(origin), &size, memory_dc.get(), &source, 0, &blend, ULW_ALPHA);
+    nocturne_layered::present_drawn(wnd, origin, width, height, 255, draw);
 }
 
 // 面板底：柔和陰影＋圓角底＋細框（滑過面板與清單共用的樣子，外觀統一在 nocturne_surface.h）

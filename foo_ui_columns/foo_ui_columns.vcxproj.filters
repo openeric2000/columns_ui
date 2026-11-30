@@ -1142,6 +1142,9 @@
     <ClInclude Include="nocturne_eslyric_overlay.h">
       <Filter>Utilities</Filter>
     </ClInclude>
+    <ClInclude Include="nocturne_layered.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="nocturne_dcomp.h">
       <Filter>Utilities</Filter>
     </ClInclude>
