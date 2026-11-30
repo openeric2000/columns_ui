@@ -43,10 +43,11 @@ constexpr UINT vsync_backup_interval_ms = 100;
 advconfig_checkbox_factory dev_vsync("Nocturne 開發版：VU 跟著螢幕刷新畫（每秒格數見下一項）",
     {0xa1682165, 0x6485, 0x4d5f, {0xb9, 0xab, 0x6e, 0x64, 0xed, 0xcc, 0x34, 0x92}}, cui::config::advconfig_branch_columns_ui_id,
     101, true);
-// 2026-11-30 使用者比過 120 與 90 格，90 就夠（預設 90）
+// 2026-11-30 使用者比過 120 與 90 格，先說 90 就夠，看過三種的 CPU 後改回 120（預設 120）。
+// 219 ASIO 播 DSD、VU 展開，主執行緒每秒：計時器約 64 格 139 ms、90 格 169 ms、120 格 250 ms
 advconfig_integer_factory dev_vsync_fps("Nocturne 開發版：VU 跟著螢幕刷新時每秒幾格（30～240）",
     {0x3c1e6f52, 0x9a7d, 0x4b18, {0x8e, 0x21, 0x5f, 0xd0, 0x7a, 0x43, 0xc9, 0x6b}}, cui::config::advconfig_branch_columns_ui_id,
-    101.5, 90, 30, 240);
+    101.5, 120, 30, 240);
 // 量測用：profile 裡有 nocturne_vu_fps 檔時，開啟時讀一次裡面的數字，蓋過上面兩項（0＝舊的計時器，約每秒 64 格）。
 // 2026-11-30 量測腳本改 config.sqlite 沒用：進階設定的值也存在 foo_ui_columns.dll.cfg，fb2k 開啟時會從那裡匯入蓋掉，
 // .cfg 又有完整性雜湊不能改。沒有這個檔時傳回 −1
@@ -85,7 +86,7 @@ double vsync_target_fps()
         return std::max(30, fps);
     return static_cast<double>(std::clamp<uint64_t>(dev_vsync_fps.get(), 30, 240));
 #else
-    return 90.0;
+    return 120.0;
 #endif
 }
 UINT frame_interval() { return vsync_wanted() ? vsync_backup_interval_ms : frame_interval_ms; }
