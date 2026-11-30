@@ -408,25 +408,9 @@ void refresh_state()
     g_state = std::move(state);
 }
 
-std::unique_ptr<Gdiplus::FontFamily> create_font_family()
-{
-    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-
-    if (family->GetLastStatus() != Gdiplus::Ok)
-        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-
-    return family;
-}
-
-Gdiplus::FontStyle pick_font_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
-        return Gdiplus::FontStyleBold;
-    return Gdiplus::FontStyleItalic;
-}
+// 主題字型的字族與樣式統一用 nocturne_surface.h 那份（2026-12-01 抽共用）
+using nocturne_surface::regular_style;
+using nocturne_surface::theme_family;
 
 // 量文字寬度（像素）
 float measure_text(const std::wstring& text, float px_size)
@@ -434,8 +418,8 @@ float measure_text(const std::wstring& text, float px_size)
     if (text.empty())
         return 0;
 
-    const auto family = create_font_family();
-    const Gdiplus::Font font(family.get(), px_size, pick_font_style(*family), Gdiplus::UnitPixel);
+    const auto family = theme_family();
+    const Gdiplus::Font font(family.get(), px_size, regular_style(*family), Gdiplus::UnitPixel);
     const wil::unique_hdc_window dc(GetDC(nullptr));
     Gdiplus::Graphics graphics(dc.get());
     graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
@@ -511,8 +495,8 @@ private:
 
     void render_and_present(const RECT& chip_rect, const DeviceView& view)
     {
-        const auto family = create_font_family();
-        const auto style = pick_font_style(*family);
+        const auto family = theme_family();
+        const auto style = regular_style(*family);
         const auto small_px = dip_f(panel_small_font_dip);
         const auto name_px = dip_f(panel_name_font_dip);
         const Gdiplus::Font small_font(family.get(), small_px, style, Gdiplus::UnitPixel);
@@ -748,8 +732,8 @@ private:
     // 排版：算每一列的位置與整個視窗的位置、大小
     void layout(const RECT& chip_rect)
     {
-        const auto family = create_font_family();
-        const auto style = pick_font_style(*family);
+        const auto family = theme_family();
+        const auto style = regular_style(*family);
         const auto tag_px = dip_f(tag_font_dip);
         const auto name_px = dip_f(name_font_dip);
 
@@ -813,8 +797,8 @@ private:
 
     void render()
     {
-        const auto family = create_font_family();
-        const auto style = pick_font_style(*family);
+        const auto family = theme_family();
+        const auto style = regular_style(*family);
         const Gdiplus::Font tag_font(family.get(), dip_f(tag_font_dip), style, Gdiplus::UnitPixel);
         const Gdiplus::Font name_font(family.get(), dip_f(name_font_dip), style, Gdiplus::UnitPixel);
         const Gdiplus::FontFamily icon_family(L"Segoe MDL2 Assets");
@@ -1604,8 +1588,8 @@ void Chip::draw_chip(Gdiplus::Graphics& g, int height) const
 
     const auto lit = m_hot || m_menu_open;
     const auto& view = g_state.view;
-    const auto family = create_font_family();
-    const auto style = pick_font_style(*family);
+    const auto family = theme_family();
+    const auto style = regular_style(*family);
     const Gdiplus::Font tag_font(family.get(), dip_f(tag_font_dip), style, Gdiplus::UnitPixel);
     const Gdiplus::Font name_font(family.get(), dip_f(name_font_dip), style, Gdiplus::UnitPixel);
 

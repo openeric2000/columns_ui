@@ -140,20 +140,9 @@ Gdiplus::Color ink(double alpha)
 
 std::unique_ptr<Gdiplus::FontFamily> theme_family()
 {
-    if (next_track_toast::gdiplus_fonts_ready()) {
-        const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-        auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-        if (family->GetLastStatus() == Gdiplus::Ok)
-            return family;
-    }
+    if (next_track_toast::gdiplus_fonts_ready())
+        return nocturne_surface::theme_family();
     return std::unique_ptr<Gdiplus::FontFamily>(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-}
-
-Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    return family.IsStyleAvailable(Gdiplus::FontStyleBold) ? Gdiplus::FontStyleBold : Gdiplus::FontStyleItalic;
 }
 
 namespace {

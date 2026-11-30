@@ -448,21 +448,11 @@ std::unique_ptr<Gdiplus::FontFamily> theme_family()
 {
     if (!next_track_toast::gdiplus_fonts_ready())
         return {};
-    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-    if (family->GetLastStatus() != Gdiplus::Ok)
-        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-    return family;
+    return nocturne_surface::theme_family();
 }
 
-Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
-        return Gdiplus::FontStyleBold;
-    return Gdiplus::FontStyleItalic;
-}
+// 字型樣式統一用 nocturne_surface.h 那份（2026-12-01 抽共用）
+using nocturne_surface::regular_style;
 
 Gdiplus::FontStyle bold_style(const Gdiplus::FontFamily& family)
 {

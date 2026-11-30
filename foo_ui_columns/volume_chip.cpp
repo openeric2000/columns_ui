@@ -109,25 +109,9 @@ void present_layered(HWND wnd, const POINT* origin, int width, int height, const
     UpdateLayeredWindow(wnd, screen_dc.get(), const_cast<POINT*>(origin), &size, memory_dc.get(), &source, 0, &blend, ULW_ALPHA);
 }
 
-std::unique_ptr<Gdiplus::FontFamily> create_font_family()
-{
-    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-
-    if (family->GetLastStatus() != Gdiplus::Ok)
-        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-
-    return family;
-}
-
-Gdiplus::FontStyle pick_font_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
-        return Gdiplus::FontStyleBold;
-    return Gdiplus::FontStyleItalic;
-}
+// 主題字型的字族與樣式統一用 nocturne_surface.h 那份（2026-12-01 抽共用）
+using nocturne_surface::regular_style;
+using nocturne_surface::theme_family;
 
 // 圖示字型：Windows 10 是 Segoe MDL2 Assets，Windows 11 還有 Segoe Fluent Icons。建一次放著不釋放（GDI+ 關閉後才釋放會出錯）
 const Gdiplus::FontFamily* icon_family()
@@ -537,8 +521,8 @@ private:
             text = buffer;
         }
 
-        const auto family = create_font_family();
-        const Gdiplus::Font font(family.get(), dip_f(bubble_font_dip), pick_font_style(*family), Gdiplus::UnitPixel);
+        const auto family = theme_family();
+        const Gdiplus::Font font(family.get(), dip_f(bubble_font_dip), regular_style(*family), Gdiplus::UnitPixel);
         Gdiplus::StringFormat format(Gdiplus::StringFormat::GenericTypographic());
         format.SetAlignment(Gdiplus::StringAlignmentCenter);
         format.SetLineAlignment(Gdiplus::StringAlignmentCenter);

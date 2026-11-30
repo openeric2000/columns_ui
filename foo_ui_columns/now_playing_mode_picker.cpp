@@ -68,24 +68,9 @@ Gdiplus::Color rgba(int r, int g, int b, double a)
         static_cast<BYTE>(g), static_cast<BYTE>(b));
 }
 
-// 主題字型（同 VU 表與下一首提示）
-std::unique_ptr<Gdiplus::FontFamily> theme_family()
-{
-    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-    if (family->GetLastStatus() != Gdiplus::Ok)
-        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-    return family;
-}
-
-Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
-        return Gdiplus::FontStyleBold;
-    return Gdiplus::FontStyleItalic;
-}
+// 主題字型的字族與樣式統一用 nocturne_surface.h 那份（同 VU 表與下一首提示；2026-12-01 抽共用）
+using nocturne_surface::regular_style;
+using nocturne_surface::theme_family;
 
 using nocturne_surface::add_rounded;
 
