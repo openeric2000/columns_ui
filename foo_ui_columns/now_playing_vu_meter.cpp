@@ -77,7 +77,8 @@ bool vsync_wanted()
         return fps > 0;
     return dev_vsync.get();
 #else
-    return false;
+    // release 版也跟著螢幕刷新畫（2026-11-30 使用者決定，跟 219 開發版一樣每秒 120 格）
+    return true;
 #endif
 }
 double vsync_target_fps()
