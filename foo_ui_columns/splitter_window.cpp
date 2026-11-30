@@ -10,6 +10,7 @@
 #include "now_playing_vu_meter.h"
 #include "cover_line.h"
 #include "nocturne_build_info.h"
+#include "nocturne_common.h"
 #include "nocturne_dcomp.h"
 
 namespace cui::panels::splitter {
@@ -25,31 +26,8 @@ namespace {
 
 constexpr UINT_PTR now_playing_bar_subclass_id = 1;
 
-// 自編版新增（展開頁動畫）：跟 CSS 的 cubic-bezier(x1, y1, x2, y2) 相同，給時間比例 x 求進度
-double cubic_bezier(double x1, double y1, double x2, double y2, double x)
-{
-    // 起點 (0,0)、終點 (1,1) 的三次貝茲曲線，在參數 t 的值
-    const auto sample = [](double p1, double p2, double t) {
-        return ((1 + 3 * p1 - 3 * p2) * t + (3 * p2 - 6 * p1)) * t * t + 3 * p1 * t;
-    };
-
-    // x 隨 t 單調遞增，用二分法找出對應的 t
-    double low = 0;
-    double high = 1;
-    double t = x;
-    for (int iteration = 0; iteration < 32; ++iteration) {
-        const auto value = sample(x1, x2, t);
-        if (std::abs(value - x) < 1e-6)
-            break;
-        if (value < x)
-            low = t;
-        else
-            high = t;
-        t = (low + high) / 2;
-    }
-
-    return sample(y1, y2, t);
-}
+// 自編版新增（展開頁動畫）：跟 CSS 的 cubic-bezier 相同的曲線，共用 nocturne_common.h 那份
+using nocturne_common::cubic_bezier;
 
 // 展開頁滑動的診斷紀錄（2026-11-17，只在開發版編進去；個人版、朋友版、公開版整段不存在）：
 // 每段的準備工作、每一格的時間與位置、收尾各花多久，寫到 profile\nocturne_slide_diag.log。
@@ -2067,12 +2045,7 @@ void FlatSplitterPanel::animate_now_playing_slide_composition()
 
     // DirectComposition 只吃分段三次多項式：切 12 段（219 量過跟原曲線最多差 0.18 px），斜率用數值微分
     const auto ease = [expanding](double x) { return now_playing_slide_ease(expanding, x); };
-    const auto slope = [expanding](double x) {
-        constexpr double h = 1e-4;
-        const auto a = std::max(0.0, x - h);
-        const auto b = std::min(1.0, x + h);
-        return (now_playing_slide_ease(expanding, b) - now_playing_slide_ease(expanding, a)) / (b - a);
-    };
+    const auto slope = nocturne_common::numeric_slope(ease);
     const auto animation = g && snapshot && snapshot->stage_visual
         ? nocturne_dcomp::make_animation(*g, static_cast<float>(from), static_cast<float>(to),
               now_playing_animation_duration_ms, ease, slope)
