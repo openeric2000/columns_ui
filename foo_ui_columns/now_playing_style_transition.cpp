@@ -4,6 +4,7 @@
 #include "nocturne_build_info.h"
 #endif
 
+#include "nocturne_common.h"
 #include "nocturne_dcomp.h"
 #include "now_playing_style_transition.h"
 #include "now_playing_cover_zoom.h"
@@ -52,33 +53,10 @@ constexpr ULONGLONG track_wait_limit_ms = 1500;
 constexpr ULONGLONG track_settle_min_ms = 100;
 constexpr ULONGLONG track_settle_limit_ms = 300;
 
-// 跟 CSS 的 cubic-bezier(x1, y1, x2, y2) 相同（同 splitter_window.cpp），給時間比例 x 求進度
-double cubic_bezier(double x1, double y1, double x2, double y2, double x)
-{
-    const auto sample = [](double p1, double p2, double t) {
-        return ((1 + 3 * p1 - 3 * p2) * t + (3 * p2 - 6 * p1)) * t * t + 3 * p1 * t;
-    };
-
-    double low = 0;
-    double high = 1;
-    double t = x;
-    for (int iteration = 0; iteration < 32; ++iteration) {
-        const auto value = sample(x1, x2, t);
-        if (std::abs(value - x) < 1e-6)
-            break;
-        if (value < x)
-            low = t;
-        else
-            high = t;
-        t = (low + high) / 2;
-    }
-
-    return sample(y1, y2, t);
-}
-
+// 跟 CSS 的 cubic-bezier(0.4, 0, 0.2, 1) 相同（曲線共用 nocturne_common.h），給時間比例 x 求進度
 double eased(double x)
 {
-    return cubic_bezier(0.4, 0.0, 0.2, 1.0, std::clamp(x, 0.0, 1.0));
+    return nocturne_common::cubic_bezier(0.4, 0.0, 0.2, 1.0, std::clamp(x, 0.0, 1.0));
 }
 
 using Signature = std::vector<int>;
@@ -126,13 +104,7 @@ std::optional<Layer> make_layer(Graphics& g, Gdiplus::Bitmap& bitmap, const RECT
 wil::com_ptr<IDCompositionAnimation> make_animation(Graphics& g, float from, float to, double length_ms = duration_ms)
 {
     // 這條 bezier 沒有現成的導數公式，用數值微分（跟搬出去之前一樣）
-    const auto slope = [](double x) {
-        constexpr double h = 1e-4;
-        const auto a = std::max(0.0, x - h);
-        const auto b = std::min(1.0, x + h);
-        return (eased(b) - eased(a)) / (b - a);
-    };
-    return nocturne_dcomp::make_animation(g, from, to, length_ms, eased, slope);
+    return nocturne_dcomp::make_animation(g, from, to, length_ms, eased, nocturne_common::numeric_slope(eased));
 }
 
 // 讓一層照動畫縮放、淡入淡出（scale_from == scale_to 就不縮放）

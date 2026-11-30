@@ -1139,6 +1139,9 @@
     <ClInclude Include="nocturne_surface.h">
       <Filter>Utilities</Filter>
     </ClInclude>
+    <ClInclude Include="nocturne_common.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="nocturne_dcomp.h">
       <Filter>Utilities</Filter>
     </ClInclude>
