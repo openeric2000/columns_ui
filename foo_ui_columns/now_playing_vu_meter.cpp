@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <deque>
+#include <emmintrin.h>
 #include <unordered_map>
 
 #if __has_include("nocturne_build_info.h")
@@ -333,6 +334,14 @@ struct State {
     std::vector<float> glow;
     int glow_w{};
     int glow_h{};
+    // 合成用（2026-11-30）：發光層每一格有沒有值、每一欄對應的發光層位置，每格重算，放這裡免得每格重配
+    std::vector<uint8_t> glow_lit;
+    std::vector<int> glow_x0;
+    std::vector<float> glow_ax;
+    std::vector<float> blur_temp;
+    std::vector<float> blur_sums;
+    std::vector<float> curve_top;
+    std::vector<int> curve_start;
     double last_frame_ms{};
     RECT bar_rect{};
     RECT window_rect{}; // 分割面板座標
@@ -1877,8 +1886,54 @@ void stroke_curve(Layer& layer, const State& state, const float* ys, float half,
     }
 }
 
-// 四個通道的三次方塊模糊（近似高斯，半徑≈標準差）
-void blur_rgba(std::vector<float>& buffer, int w, int h, int radius)
+// 四個通道的三次方塊模糊（近似高斯，半徑≈標準差）。
+// 2026-11-30 Step 13：直的那一趟原本一欄一欄往下掃，每一步都跨一整列，快取一直失效；改成一列一列往下掃，
+// 每一欄（含通道）各自的加總放在 sums，累加的順序和式子跟原本一樣，結果逐位元相同（開發版 nocturne_spec_verify 會對照）。
+// temp、sums 由呼叫端保管（每格都會用到，不要每格重配），每一格都會先寫再讀，不用清
+void blur_rgba(std::vector<float>& buffer, std::vector<float>& temp, std::vector<float>& sums, int w, int h, int radius)
+{
+    if (radius < 1 || w <= 0 || h <= 0)
+        return;
+    temp.resize(buffer.size());
+    const auto stride = static_cast<size_t>(w) * 4;
+    sums.resize(stride);
+    const auto norm = 1.f / (2 * radius + 1);
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int y = 0; y < h; ++y) {
+            const auto row = static_cast<size_t>(y) * w;
+            for (int c = 0; c < 4; ++c) {
+                float sum = 0;
+                for (int x = -radius; x <= radius; ++x)
+                    sum += buffer[(row + std::clamp(x, 0, w - 1)) * 4 + c];
+                for (int x = 0; x < w; ++x) {
+                    temp[(row + x) * 4 + c] = sum * norm;
+                    sum += buffer[(row + std::min(x + radius + 1, w - 1)) * 4 + c]
+                        - buffer[(row + std::max(x - radius, 0)) * 4 + c];
+                }
+            }
+        }
+        float* const sum = sums.data();
+        std::fill(sums.begin(), sums.end(), 0.f);
+        for (int y = -radius; y <= radius; ++y) {
+            const auto* src = &temp[static_cast<size_t>(std::clamp(y, 0, h - 1)) * stride];
+            for (size_t i = 0; i < stride; ++i)
+                sum[i] += src[i];
+        }
+        for (int y = 0; y < h; ++y) {
+            auto* dst = &buffer[static_cast<size_t>(y) * stride];
+            const auto* add = &temp[static_cast<size_t>(std::min(y + radius + 1, h - 1)) * stride];
+            const auto* sub = &temp[static_cast<size_t>(std::max(y - radius, 0)) * stride];
+            for (size_t i = 0; i < stride; ++i) {
+                dst[i] = sum[i] * norm;
+                sum[i] += add[i] - sub[i];
+            }
+        }
+    }
+}
+
+#if defined(NOCTURNE_BUILD_DEV)
+// 2026-11-30 以前的模糊，原封不動，給開發版比對
+void blur_rgba_reference(std::vector<float>& buffer, int w, int h, int radius)
 {
     if (radius < 1 || w <= 0 || h <= 0)
         return;
@@ -1911,6 +1966,211 @@ void blur_rgba(std::vector<float>& buffer, int w, int h, int radius)
             }
     }
 }
+#endif
+
+// 發光層的值小於這個就當成 0：模糊的滑動加總離開亮處後會留下 1e-8 這種誤差；乘上 glow_alpha 再 ×255 還遠小於 0.5，不影響捨入
+constexpr float glow_skip_eps = 1e-5f;
+
+// 合成：content（base）＋ 發光（加亮）＋ 這一層（蓋上去），傳回跳過的像素數。
+// 2026-11-30 Step 13：原本每個像素的四個通道逐一做浮點運算，曲線頻譜每格約 7.5 ms，每秒 120 格時主執行緒整秒都在畫頻譜，
+// 點擊排不到處理。改成：這一層透明、周圍四格發光也都是 0 的像素，算出來就是底圖本身，直接跳過；其餘的四個通道用 SSE 一起算。
+// 運算順序跟原本一樣（這個專案是 precise 浮點、沒有 FMA），結果逐位元相同；開發版可用 nocturne_spec_verify 檔跟舊算法對照
+size_t composite_spectrum(State& state, float glow_alpha)
+{
+    const auto& dr = state.dynamic_rect;
+    const auto lw = static_cast<int>(dr.right - dr.left);
+    const auto lh = static_cast<int>(dr.bottom - dr.top);
+    const auto gw = state.glow_w;
+    const auto gh = state.glow_h;
+
+    const auto cells = static_cast<size_t>(gw) * gh;
+    state.glow_lit.resize(cells);
+    for (size_t i = 0; i < cells; ++i) {
+        const auto* g = &state.glow[i * 4];
+        state.glow_lit[i] = std::abs(g[0]) > glow_skip_eps || std::abs(g[1]) > glow_skip_eps
+            || std::abs(g[2]) > glow_skip_eps || std::abs(g[3]) > glow_skip_eps;
+    }
+    // 每一欄對應的發光層位置：式子跟原本逐像素算的一樣，只是每格算一次
+    state.glow_x0.resize(lw);
+    state.glow_ax.resize(lw);
+    for (int x = 0; x < lw; ++x) {
+        const auto gx = std::clamp((x + 0.5f) / spec_glow_downsample - 0.5f, 0.f, gw - 1.001f);
+        state.glow_x0[x] = static_cast<int>(gx);
+        state.glow_ax[x] = gx - state.glow_x0[x];
+    }
+
+    const auto x_begin = std::max(0, static_cast<int>(-dr.left));
+    const auto x_end = std::min(lw, static_cast<int>(state.width - dr.left));
+    const __m128 v255 = _mm_set1_ps(255.f);
+    const __m128 one = _mm_set1_ps(1.f);
+    const __m128 half = _mm_set1_ps(0.5f);
+    const __m128 galpha = _mm_set1_ps(glow_alpha);
+    const __m128i zero = _mm_setzero_si128();
+    size_t skipped = 0;
+    for (int y = 0; y < lh; ++y) {
+        const auto wy = dr.top + y;
+        if (wy < 0 || wy >= state.height)
+            continue;
+        const auto gy = std::clamp((y + 0.5f) / spec_glow_downsample - 0.5f, 0.f, gh - 1.001f);
+        const auto gy0 = static_cast<int>(gy);
+        const auto ay = gy - gy0;
+        const __m128 vay = _mm_set1_ps(ay);
+        const __m128 omy = _mm_set1_ps(1 - ay);
+        const auto* lit0 = &state.glow_lit[static_cast<size_t>(gy0) * gw];
+        const auto* lit1 = lit0 + gw;
+        auto* row = &state.content[static_cast<size_t>(wy) * state.width];
+        const auto* live_row = &state.live[static_cast<size_t>(y) * lw * 4];
+        for (int x = x_begin; x < x_end; ++x) {
+            const auto* l = live_row + static_cast<size_t>(x) * 4;
+            const auto gx0 = state.glow_x0[x];
+            // 這一層只在 blend 過的地方有值，blend 過透明度一定大於 0，所以透明度是 0 就表示四個通道都是 0
+            if (l[3] == 0.f && !(lit0[gx0] | lit0[gx0 + 1] | lit1[gx0] | lit1[gx0 + 1])) {
+                ++skipped;
+                continue;
+            }
+            auto& dst = row[dr.left + x];
+            // 底圖 BGRA 位元組 → r g b a 浮點
+            __m128 c = _mm_cvtepi32_ps(
+                _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(dst)), zero), zero));
+            c = _mm_div_ps(_mm_shuffle_ps(c, c, _MM_SHUFFLE(3, 0, 1, 2)), v255);
+            // 發光：雙線性取樣後加亮
+            const auto ax = state.glow_ax[x];
+            const __m128 vax = _mm_set1_ps(ax);
+            const __m128 omx = _mm_set1_ps(1 - ax);
+            const auto* g00 = &state.glow[(static_cast<size_t>(gy0) * gw + gx0) * 4];
+            const auto* g01 = g00 + static_cast<size_t>(gw) * 4;
+            const __m128 upper = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(g00), omx), _mm_mul_ps(_mm_loadu_ps(g00 + 4), vax));
+            const __m128 lower = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(g01), omx), _mm_mul_ps(_mm_loadu_ps(g01 + 4), vax));
+            const __m128 v = _mm_add_ps(_mm_mul_ps(upper, omy), _mm_mul_ps(lower, vay));
+            c = _mm_min_ps(_mm_add_ps(c, _mm_mul_ps(v, galpha)), one);
+            // 這一層蓋上去
+            c = _mm_min_ps(_mm_add_ps(_mm_loadu_ps(l), _mm_mul_ps(c, _mm_set1_ps(1.f - l[3]))), one);
+            // 預乘：顏色不能超過透明度
+            c = _mm_min_ps(c, _mm_shuffle_ps(c, c, _MM_SHUFFLE(3, 3, 3, 3)));
+            // r g b a → BGRA 位元組（+0.5 後無條件捨去，跟原本的 static_cast 一樣）
+            __m128i q = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(c, v255), half));
+            q = _mm_shuffle_epi32(q, _MM_SHUFFLE(3, 0, 1, 2));
+            q = _mm_packus_epi16(_mm_packs_epi32(q, q), zero);
+            dst = static_cast<uint32_t>(_mm_cvtsi128_si32(q));
+        }
+    }
+    return skipped;
+}
+
+#if defined(NOCTURNE_BUILD_DEV)
+// 開發版：profile 裡有 nocturne_spec_verify 檔時（開啟時看一次），每格也用舊算法算一份，跟新算法逐像素比對，
+// 每 2 秒在 profile\nocturne_spec_verify.log 記一行（格數、比對像素、不同的像素、最大通道差、跳過的比例）
+bool spectrum_verify_enabled()
+{
+    static const bool value = [] {
+        pfc::string8 profile;
+        if (!filesystem::g_get_native_path(core_api::get_profile_path(), profile))
+            return false;
+        return GetFileAttributes((mmh::to_utf16(profile.c_str()) + L"\\nocturne_spec_verify").c_str())
+            != INVALID_FILE_ATTRIBUTES;
+    }();
+    return value;
+}
+
+// 曲線填色、模糊跟舊算法比，逐位元不同的浮點數個數（記進同一行 log 後歸零）
+uint64_t spectrum_verify_fill_mismatch{};
+uint64_t spectrum_verify_blur_mismatch{};
+
+void spectrum_verify_floats(const std::vector<float>& reference, const std::vector<float>& actual, uint64_t& mismatched)
+{
+    const auto n = std::min(reference.size(), actual.size());
+    mismatched += std::max(reference.size(), actual.size()) - n;
+    for (size_t i = 0; i < n; ++i)
+        if (std::memcmp(&reference[i], &actual[i], sizeof(float)) != 0)
+            ++mismatched;
+}
+
+// 2026-11-30 以前的合成，原封不動（只把寫入的地方換成參數）
+void composite_spectrum_reference(const State& state, std::vector<uint32_t>& content, float glow_alpha)
+{
+    const auto& dr = state.dynamic_rect;
+    const auto lw = static_cast<int>(dr.right - dr.left);
+    const auto lh = static_cast<int>(dr.bottom - dr.top);
+    for (int y = 0; y < lh; ++y) {
+        const auto wy = dr.top + y;
+        if (wy < 0 || wy >= state.height)
+            continue;
+        const auto gy = std::clamp((y + 0.5f) / spec_glow_downsample - 0.5f, 0.f, state.glow_h - 1.001f);
+        const auto gy0 = static_cast<int>(gy);
+        const auto ay = gy - gy0;
+        for (int x = 0; x < lw; ++x) {
+            const auto wx = dr.left + x;
+            if (wx < 0 || wx >= state.width)
+                continue;
+            auto& dst = content[static_cast<size_t>(wy) * state.width + wx];
+            float c[4]{static_cast<float>((dst >> 16) & 0xFF) / 255.f, static_cast<float>((dst >> 8) & 0xFF) / 255.f,
+                static_cast<float>(dst & 0xFF) / 255.f, static_cast<float>(dst >> 24) / 255.f};
+            const auto gx = std::clamp((x + 0.5f) / spec_glow_downsample - 0.5f, 0.f, state.glow_w - 1.001f);
+            const auto gx0 = static_cast<int>(gx);
+            const auto ax = gx - gx0;
+            const auto* g00 = &state.glow[(static_cast<size_t>(gy0) * state.glow_w + gx0) * 4];
+            const auto* g01 = g00 + state.glow_w * 4;
+            for (int ch = 0; ch < 4; ++ch) {
+                const auto v = (g00[ch] * (1 - ax) + g00[4 + ch] * ax) * (1 - ay) + (g01[ch] * (1 - ax) + g01[4 + ch] * ax) * ay;
+                c[ch] = std::min(1.f, c[ch] + v * glow_alpha);
+            }
+            const auto* l = &state.live[(static_cast<size_t>(y) * lw + x) * 4];
+            const auto keep = 1.f - l[3];
+            for (int ch = 0; ch < 4; ++ch)
+                c[ch] = std::min(1.f, l[ch] + c[ch] * keep);
+            for (int ch = 0; ch < 3; ++ch)
+                c[ch] = std::min(c[ch], c[3]);
+            dst = (static_cast<uint32_t>(c[3] * 255.f + 0.5f) << 24) | (static_cast<uint32_t>(c[0] * 255.f + 0.5f) << 16)
+                | (static_cast<uint32_t>(c[1] * 255.f + 0.5f) << 8) | static_cast<uint32_t>(c[2] * 255.f + 0.5f);
+        }
+    }
+}
+
+void spectrum_verify_report(const State& state, const std::vector<uint32_t>& reference, size_t skipped)
+{
+    static uint64_t frames{};
+    static uint64_t pixels{};
+    static uint64_t mismatched{};
+    static uint64_t skipped_total{};
+    static int max_diff{};
+    static ULONGLONG last = GetTickCount64();
+
+    const auto& dr = state.dynamic_rect;
+    for (auto wy = std::max(0L, dr.top); wy < std::min(static_cast<LONG>(state.height), dr.bottom); ++wy)
+        for (auto wx = std::max(0L, dr.left); wx < std::min(static_cast<LONG>(state.width), dr.right); ++wx) {
+            const auto index = static_cast<size_t>(wy) * state.width + wx;
+            const auto a = state.content[index];
+            const auto b = reference[index];
+            ++pixels;
+            if (a == b)
+                continue;
+            ++mismatched;
+            for (int shift = 0; shift < 32; shift += 8)
+                max_diff = std::max(max_diff, std::abs(static_cast<int>((a >> shift) & 0xFF) - static_cast<int>((b >> shift) & 0xFF)));
+        }
+    ++frames;
+    skipped_total += skipped;
+
+    const auto now = GetTickCount64();
+    if (now - last < 2000)
+        return;
+    last = now;
+    pfc::string8 profile;
+    FILE* file{};
+    if (filesystem::g_get_native_path(core_api::get_profile_path(), profile)
+        && _wfopen_s(&file, (mmh::to_utf16(profile.c_str()) + L"\\nocturne_spec_verify.log").c_str(), L"ab") == 0 && file) {
+        const auto line = fmt::format("{} frames={} pixels={} mismatched={} max_diff={} skipped={:.1f}% fill_mismatch={} blur_mismatch={}\n",
+            now, frames, pixels, mismatched, max_diff,
+            pixels ? 100.0 * static_cast<double>(skipped_total) / static_cast<double>(pixels) : 0.0,
+            spectrum_verify_fill_mismatch, spectrum_verify_blur_mismatch);
+        fwrite(line.data(), 1, line.size(), file);
+        fclose(file);
+    }
+    frames = pixels = mismatched = skipped_total = 0;
+    spectrum_verify_fill_mismatch = spectrum_verify_blur_mismatch = 0;
+    max_diff = 0;
+}
+#endif
 
 // 畫這一格的頻譜到 content 的 dynamic_rect（content 那塊要先還原成 base）
 void draw_spectrum(State& state)
@@ -2055,20 +2315,54 @@ void draw_spectrum(State& state)
             ys[i] = bottom - static_cast<float>(state.levels[i]) * height * 0.92f;
             peak_ys[i] = bottom - static_cast<float>(state.peaks[i]) * height * 0.92f - 4.f * s;
         }
-        // 曲線下面的淡填色（上 0.42 → 下 0）
+        // 曲線下面的淡填色（上 0.42 → 下 0）。
+        // 2026-11-30 Step 13：原本一欄一欄往下畫，每個像素都跨一整列、快取一直失效（佔頻譜每格約三分之一）；
+        // 改成先算好每一欄的曲線高度，再一列一列畫。每個像素的算式不變、各畫一次，結果逐位元相同
         const auto light = spectrum_light(state);
         const auto x_from = column_x(state, 0);
         const auto x_to = column_x(state, n - 1);
-        for (int x = std::max(0, static_cast<int>(std::floor(x_from - full.ox))); x < std::min(full.w, static_cast<int>(std::ceil(x_to - full.ox))); ++x) {
-            const auto wx = x + 0.5f + full.ox;
-            const auto yc = curve_y(state, ys, wx) - full.oy;
-            const auto y_end = std::min(full.h, static_cast<int>(std::ceil(bottom - full.oy)));
-            for (int y = std::max(0, static_cast<int>(std::floor(yc))); y < y_end; ++y) {
-                const auto coverage = std::clamp(y + 1.f - yc, 0.f, 1.f);
-                const auto a = 0.42f * std::clamp(1.f - (y + 0.5f + full.oy - top) / height, 0.f, 1.f);
-                blend(full, x, y, Rgba{light.r, light.g, light.b, a}, coverage);
+        const auto fill_x0 = std::max(0, static_cast<int>(std::floor(x_from - full.ox)));
+        const auto fill_x1 = std::min(full.w, static_cast<int>(std::ceil(x_to - full.ox)));
+        const auto y_end = std::min(full.h, static_cast<int>(std::ceil(bottom - full.oy)));
+#if defined(NOCTURNE_BUILD_DEV)
+        std::vector<float> fill_reference;
+        if (spectrum_verify_enabled()) {
+            fill_reference = state.live;
+            Layer ref{fill_reference.data(), full.w, full.h, full.k, full.ox, full.oy};
+            for (int x = fill_x0; x < fill_x1; ++x) {
+                const auto wx = x + 0.5f + full.ox;
+                const auto yc = curve_y(state, ys, wx) - full.oy;
+                for (int y = std::max(0, static_cast<int>(std::floor(yc))); y < y_end; ++y) {
+                    const auto coverage = std::clamp(y + 1.f - yc, 0.f, 1.f);
+                    const auto a = 0.42f * std::clamp(1.f - (y + 0.5f + full.oy - top) / height, 0.f, 1.f);
+                    blend(ref, x, y, Rgba{light.r, light.g, light.b, a}, coverage);
+                }
             }
         }
+#endif
+        const auto columns = std::max(0, fill_x1 - fill_x0);
+        state.curve_top.resize(columns);
+        state.curve_start.resize(columns);
+        auto y_first = y_end;
+        for (int i = 0; i < columns; ++i) {
+            const auto wx = fill_x0 + i + 0.5f + full.ox;
+            state.curve_top[i] = curve_y(state, ys, wx) - full.oy;
+            state.curve_start[i] = std::max(0, static_cast<int>(std::floor(state.curve_top[i])));
+            y_first = std::min(y_first, state.curve_start[i]);
+        }
+        for (int y = y_first; y < y_end; ++y) {
+            const auto a = 0.42f * std::clamp(1.f - (y + 0.5f + full.oy - top) / height, 0.f, 1.f);
+            for (int i = 0; i < columns; ++i) {
+                if (y < state.curve_start[i])
+                    continue;
+                const auto coverage = std::clamp(y + 1.f - state.curve_top[i], 0.f, 1.f);
+                blend(full, fill_x0 + i, y, Rgba{light.r, light.g, light.b, a}, coverage);
+            }
+        }
+#if defined(NOCTURNE_BUILD_DEV)
+        if (!fill_reference.empty())
+            spectrum_verify_floats(fill_reference, state.live, spectrum_verify_fill_mismatch);
+#endif
         stroke_curve(full, state, peak_ys, 0.6f * s, Rgba{1.f, 1.f, 1.f, 0.45f}, 2.f * s, 5.f * s);
         const auto bright = spectrum_bright(state);
         stroke_curve(full, state, ys, 1.2f * s, bright);
@@ -2077,44 +2371,34 @@ void draw_spectrum(State& state)
     }
     }
 
-    blur_rgba(state.glow, state.glow_w, state.glow_h,
-        std::max(1, static_cast<int>(std::lround(glow_radius * s / spec_glow_downsample))));
-
-    // 合成：content（base）＋ 發光（加亮）＋ 這一層（蓋上去）
-    for (int y = 0; y < lh; ++y) {
-        const auto wy = dr.top + y;
-        if (wy < 0 || wy >= state.height)
-            continue;
-        const auto gy = std::clamp((y + 0.5f) / spec_glow_downsample - 0.5f, 0.f, state.glow_h - 1.001f);
-        const auto gy0 = static_cast<int>(gy);
-        const auto ay = gy - gy0;
-        for (int x = 0; x < lw; ++x) {
-            const auto wx = dr.left + x;
-            if (wx < 0 || wx >= state.width)
-                continue;
-            auto& dst = state.content[static_cast<size_t>(wy) * state.width + wx];
-            float c[4]{static_cast<float>((dst >> 16) & 0xFF) / 255.f, static_cast<float>((dst >> 8) & 0xFF) / 255.f,
-                static_cast<float>(dst & 0xFF) / 255.f, static_cast<float>(dst >> 24) / 255.f};
-            const auto gx = std::clamp((x + 0.5f) / spec_glow_downsample - 0.5f, 0.f, state.glow_w - 1.001f);
-            const auto gx0 = static_cast<int>(gx);
-            const auto ax = gx - gx0;
-            const auto* g00 = &state.glow[(static_cast<size_t>(gy0) * state.glow_w + gx0) * 4];
-            const auto* g01 = g00 + state.glow_w * 4;
-            for (int ch = 0; ch < 4; ++ch) {
-                const auto v = (g00[ch] * (1 - ax) + g00[4 + ch] * ax) * (1 - ay) + (g01[ch] * (1 - ax) + g01[4 + ch] * ax) * ay;
-                c[ch] = std::min(1.f, c[ch] + v * glow_alpha);
-            }
-            const auto* l = &state.live[(static_cast<size_t>(y) * lw + x) * 4];
-            const auto keep = 1.f - l[3];
-            for (int ch = 0; ch < 4; ++ch)
-                c[ch] = std::min(1.f, l[ch] + c[ch] * keep);
-            // 預乘：顏色不能超過透明度
-            for (int ch = 0; ch < 3; ++ch)
-                c[ch] = std::min(c[ch], c[3]);
-            dst = (static_cast<uint32_t>(c[3] * 255.f + 0.5f) << 24) | (static_cast<uint32_t>(c[0] * 255.f + 0.5f) << 16)
-                | (static_cast<uint32_t>(c[1] * 255.f + 0.5f) << 8) | static_cast<uint32_t>(c[2] * 255.f + 0.5f);
-        }
+    const auto blur_radius = std::max(1, static_cast<int>(std::lround(glow_radius * s / spec_glow_downsample)));
+#if defined(NOCTURNE_BUILD_DEV)
+    std::vector<float> blur_reference;
+    if (spectrum_verify_enabled()) {
+        blur_reference = state.glow;
+        blur_rgba_reference(blur_reference, state.glow_w, state.glow_h, blur_radius);
     }
+#endif
+    blur_rgba(state.glow, state.blur_temp, state.blur_sums, state.glow_w, state.glow_h, blur_radius);
+#if defined(NOCTURNE_BUILD_DEV)
+    if (!blur_reference.empty())
+        spectrum_verify_floats(blur_reference, state.glow, spectrum_verify_blur_mismatch);
+#endif
+
+#if defined(NOCTURNE_BUILD_DEV)
+    std::vector<uint32_t> reference;
+    if (spectrum_verify_enabled()) {
+        reference = state.content;
+        composite_spectrum_reference(state, reference, glow_alpha);
+    }
+#endif
+    const auto skipped = composite_spectrum(state, glow_alpha);
+#if defined(NOCTURNE_BUILD_DEV)
+    if (!reference.empty())
+        spectrum_verify_report(state, reference, skipped);
+#else
+    (void)skipped;
+#endif
 }
 
 // ---- 每格 ----
