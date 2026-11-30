@@ -479,21 +479,15 @@ View ProgressBar::sample_view()
     if (m_seek_hold) {
         position = m_seek_hold->seconds;
         view.preview_seconds = position;
-    } else if (const auto anchored = view.paused ? std::nullopt : dsd_source::stalled_track_position()) {
+    } else if (const auto shown = main_menu::get_display_position(view.paused); shown.anchored) {
         // ASIO 原生 DSD 跳轉、換歌後 fb2k 回報的位置會停約 1.6 秒、之後整首都慢那麼多，聲音其實馬上出來（2026-11-30，
         // 見 now_playing_dsd_source.h）：改用跟 VU 同一套定錨時鐘。時間文字（%cui_time_text%）也跟著這個位置走，
-        // 每過一整秒通知一次重算，跟 fb2k 自己每秒更新的次數一樣
+        // 每過一整秒通知一次重算，跟 fb2k 自己每秒更新的次數一樣。下一首提示的倒數圈也用同一個位置（get_display_position）
         m_smoother.reset();
-        position = std::min(*anchored, length);
+        position = std::min(shown.seconds, length);
         view.preview_seconds = position;
     } else {
-        auto source = playback->playback_get_position();
-        // 暫停中 ASIO+DSD 回報的位置會前後跳（見 menu_items.cpp），改用按下暫停時記下的位置
-        if (view.paused) {
-            if (const auto paused_position = main_menu::get_paused_position())
-                source = *paused_position;
-        }
-        position = m_smoother.filter(source, view.paused);
+        position = m_smoother.filter(shown.seconds, view.paused);
     }
 
     // 滾輪累積中：顯示「目前位置加上累積的秒數」（歌還在播，所以紅線會繼續往前走），等滾輪停下來才真的跳轉
