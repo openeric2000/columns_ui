@@ -29,8 +29,6 @@ inline constexpr uint32_t position_count = 4;
 
 // 啟用提示（關閉＝完全不出現）
 extern fbh::ConfigBool enabled;
-// 提示關閉、停止或暫停時，提示的計時器會停掉；改了 enabled 之後呼叫這個叫醒它。只能在主執行緒呼叫
-void wake();
 // 歌曲最後幾秒開始倒數
 extern fbh::ConfigUint32 seconds;
 // 圈內顯示剩餘秒數

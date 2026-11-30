@@ -972,9 +972,6 @@ public:
     void tick();
     void invalidate_next() { m_next_valid = false; }
     void on_new_track();
-    // 停止、暫停或提示關閉、而且卡片沒在顯示：把閒置計時器整個停掉；開始播、取消暫停、拖進度、換歌、打開提示時叫醒
-    void park();
-    void wake();
     void on_cover_loaded(uint64_t generation, std::shared_ptr<Gdiplus::Bitmap> cover);
     // 卡片可以點（見 toast_wndproc）
     bool hit_test(const POINT& screen_point) const;
@@ -1009,8 +1006,6 @@ private:
     int m_corner_radius{};
     // 掛在 m_timer_wnd 上的雙頻計時器（動畫 16 ms／閒置 150 ms），動畫期間才把系統計時精度調成 1 ms
     nocturne_timing::WindowTimer m_timer;
-    // 計時器停掉中（見 park）
-    bool m_parked{};
     double m_alpha{};
     Clock::time_point m_last_tick{Clock::now()};
     // 換曲後到這個時間點之前不顯示
@@ -1181,27 +1176,6 @@ void Controller::set_interval(UINT ms)
     // 只有顯示動畫的期間才把系統計時精度調成 1 ms：預設 15.6 ms 的精度下，16 ms 的計時器常常要等到 31 ms 才觸發，
     // 動畫實測只剩 33～41 Hz；閒置時還原，不影響耗電
     m_timer.set_interval(ms, ms == interval_active_ms);
-}
-
-// 原本停止、暫停時也每 150 ms 醒一次（2026-11-30 改）
-void Controller::park()
-{
-    if (m_parked || !m_timer_wnd)
-        return;
-    m_timer.stop();
-    m_parked = true;
-    // 監看執行緒看到 0 就不算「主執行緒卡住」，不然停掉計時器 0.7 秒後會被當成卡住去抓堆疊
-    diag::last_tick_ms = 0;
-}
-
-void Controller::wake()
-{
-    if (!m_parked || !m_timer_wnd)
-        return;
-    m_parked = false;
-    m_last_tick = Clock::now();
-    m_timer.start(m_timer_wnd, timer_id);
-    set_interval(interval_idle_ms);
 }
 
 // 換曲了：提示講的下一首已經在播，舊的提示不用淡出，直接收掉；錄影量到原本換曲後舊提示還會殘留 0.2～0.3 秒
@@ -1546,11 +1520,6 @@ void Controller::tick()
     const auto active = want && !want->fading;
 
     if (!active && !m_wnd) {
-        const auto playback = playback_control::get();
-        if (!enabled.get() || !playback->is_playing() || playback->is_paused()) {
-            park();
-            return;
-        }
         set_interval(interval_idle_ms);
         return;
     }
@@ -1645,36 +1614,18 @@ service_factory_single_t<QueueChangeCallback> queue_change_callback;
 // 換曲時馬上收掉提示（見 Controller::on_new_track）
 class NewTrackCallback : public play_callback_static {
 public:
-    unsigned get_flags() override
-    {
-        return flag_on_playback_new_track | flag_on_playback_starting | flag_on_playback_seek | flag_on_playback_pause;
-    }
+    unsigned get_flags() override { return flag_on_playback_new_track; }
 
     void on_playback_new_track(metadb_handle_ptr track) override
     {
-        if (!g_alive)
-            return;
-        controller().on_new_track();
-        controller().wake();
+        if (g_alive)
+            controller().on_new_track();
     }
 
-    // 停止或暫停時計時器停掉了（見 Controller::park），這幾個時候叫醒
-    void on_playback_starting(play_control::t_track_command command, bool paused) override
-    {
-        if (g_alive)
-            controller().wake();
-    }
+    void on_playback_starting(play_control::t_track_command command, bool paused) override {}
     void on_playback_stop(play_control::t_stop_reason reason) override {}
-    void on_playback_seek(double time) override
-    {
-        if (g_alive)
-            controller().wake();
-    }
-    void on_playback_pause(bool state) override
-    {
-        if (g_alive && !state)
-            controller().wake();
-    }
+    void on_playback_seek(double time) override {}
+    void on_playback_pause(bool state) override {}
     void on_playback_edited(metadb_handle_ptr track) override {}
     void on_playback_dynamic_info(const file_info& info) override {}
     void on_playback_dynamic_info_track(const file_info& info) override {}
@@ -1690,12 +1641,6 @@ metadb_handle_ptr predict_next_track(const metadb_handle_ptr& now_playing)
 {
     const auto next = resolve_next(now_playing);
     return next ? next->handle : metadb_handle_ptr{};
-}
-
-void wake()
-{
-    if (g_alive)
-        controller().wake();
 }
 
 bool gdiplus_fonts_ready()
