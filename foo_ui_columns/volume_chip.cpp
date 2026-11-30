@@ -79,15 +79,7 @@ float dip_f(float value)
     return value * static_cast<float>(uih::scale_dpi_value(1000)) / 1000.0f;
 }
 
-void add_round_rect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
-{
-    const auto d = radius * 2;
-    path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-    path.AddArc(rect.GetRight() - d, rect.Y, d, d, 270, 90);
-    path.AddArc(rect.GetRight() - d, rect.GetBottom() - d, d, d, 0, 90);
-    path.AddArc(rect.X, rect.GetBottom() - d, d, d, 90, 90);
-    path.CloseFigure();
-}
+using nocturne_surface::add_rounded;
 
 // 把 draw 畫好的內容用 UpdateLayeredWindow 貼到 wnd（32 位元預乘 alpha 的 DIB）；跟 output_chip.cpp 同一套
 void present_layered(HWND wnd, const POINT* origin, int width, int height, const std::function<void(Gdiplus::Graphics&)>& draw,
@@ -515,7 +507,7 @@ private:
         const auto level_colour = muted ? muted_grey_colour : bright_colour;
         {
             Gdiplus::GraphicsPath track;
-            add_round_rect(track,
+            add_rounded(track,
                 Gdiplus::RectF(centre_x - track_w / 2, static_cast<float>(m_track_top), track_w, static_cast<float>(m_track_len)),
                 track_w / 2);
             const Gdiplus::SolidBrush brush(track_colour);
@@ -523,7 +515,7 @@ private:
         }
         if (static_cast<float>(m_track_bottom) - thumb_y > track_w) {
             Gdiplus::GraphicsPath level;
-            add_round_rect(level,
+            add_rounded(level,
                 Gdiplus::RectF(centre_x - track_w / 2, thumb_y, track_w, static_cast<float>(m_track_bottom) - thumb_y),
                 track_w / 2);
             const Gdiplus::SolidBrush brush(level_colour);
@@ -833,7 +825,7 @@ private:
         if (lit) {
             const auto size = static_cast<float>(dip(highlight_size_dip));
             Gdiplus::GraphicsPath path;
-            add_round_rect(path,
+            add_rounded(path,
                 Gdiplus::RectF((static_cast<float>(width) - size) / 2, (static_cast<float>(height) - size) / 2, size, size),
                 static_cast<float>(dip(highlight_radius_dip)));
             const Gdiplus::SolidBrush brush(Gdiplus::Color(m_pressed ? 40 : 23, 255, 255, 255));

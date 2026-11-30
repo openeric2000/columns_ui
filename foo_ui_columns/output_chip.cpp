@@ -450,15 +450,7 @@ float measure_text(const std::wstring& text, float px_size)
     return bounds.Width;
 }
 
-void add_round_rect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
-{
-    const auto d = radius * 2;
-    path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-    path.AddArc(rect.GetRight() - d, rect.Y, d, d, 270, 90);
-    path.AddArc(rect.GetRight() - d, rect.GetBottom() - d, d, d, 0, 90);
-    path.AddArc(rect.X, rect.GetBottom() - d, d, d, 90, 90);
-    path.CloseFigure();
-}
+using nocturne_surface::add_rounded;
 
 // ---------------------------------------------------------------------------------------------------------------
 // 滑過面板：浮在裝置顯示正上方的圓角面板（分層視窗，不吃滑鼠）
@@ -868,7 +860,7 @@ private:
 
                 if (hover) {
                     Gdiplus::GraphicsPath path;
-                    add_round_rect(path, row_rect, static_cast<float>(dip(6)));
+                    add_rounded(path, row_rect, static_cast<float>(dip(6)));
                     const Gdiplus::SolidBrush brush(Gdiplus::Color(28, 255, 255, 255));
                     g.FillPath(&brush, &path);
                 }
@@ -884,7 +876,7 @@ private:
                     static_cast<float>(m_tag_w), tag_h - 1.f);
                 {
                     Gdiplus::GraphicsPath path;
-                    add_round_rect(path, tag_rect, tag_h / 2.f);
+                    add_rounded(path, tag_rect, tag_h / 2.f);
                     const Gdiplus::Pen pen(tone_border_colour(item.tone), 1.f);
                     g.DrawPath(&pen, &path);
                 }
@@ -1617,7 +1609,7 @@ void Chip::draw_chip(Gdiplus::Graphics& g, int height) const
     // 所以裝置顯示範圍鋪一層幾乎看不見的底（透明度 1/255），滑鼠才碰得到
     {
         Gdiplus::GraphicsPath path;
-        add_round_rect(path, Gdiplus::RectF(0.f, 0.f, static_cast<float>(width), static_cast<float>(height)),
+        add_rounded(path, Gdiplus::RectF(0.f, 0.f, static_cast<float>(width), static_cast<float>(height)),
             static_cast<float>(dip(6)));
         const Gdiplus::SolidBrush hit_brush(Gdiplus::Color(1, 24, 24, 24));
         g.FillPath(&hit_brush, &path);
@@ -1642,7 +1634,7 @@ void Chip::draw_chip(Gdiplus::Graphics& g, int height) const
     const Gdiplus::RectF tag_rect(static_cast<float>(dip(chip_padding)), (height - tag_h) / 2.f, tag_width, tag_h - 1.f);
     {
         Gdiplus::GraphicsPath path;
-        add_round_rect(path, tag_rect, tag_h / 2.f);
+        add_rounded(path, tag_rect, tag_h / 2.f);
         const Gdiplus::Pen pen(tone_border_colour(view.tone), 1.f);
         g.DrawPath(&pen, &path);
     }

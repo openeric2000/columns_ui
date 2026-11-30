@@ -87,20 +87,7 @@ Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family)
     return Gdiplus::FontStyleItalic;
 }
 
-void add_rounded(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
-{
-    radius = std::min({radius, rect.Width / 2.f, rect.Height / 2.f});
-    if (radius <= 0.01f) {
-        path.AddRectangle(rect);
-        return;
-    }
-    const auto d = radius * 2.f;
-    path.AddArc(rect.X, rect.Y, d, d, 180.f, 90.f);
-    path.AddArc(rect.X + rect.Width - d, rect.Y, d, d, 270.f, 90.f);
-    path.AddArc(rect.X + rect.Width - d, rect.Y + rect.Height - d, d, d, 0.f, 90.f);
-    path.AddArc(rect.X, rect.Y + rect.Height - d, d, d, 90.f, 90.f);
-    path.CloseFigure();
-}
+using nocturne_surface::add_rounded;
 
 void fill_rounded(Gdiplus::Graphics& g, const Gdiplus::Brush& brush, const Gdiplus::RectF& rect, float radius)
 {
