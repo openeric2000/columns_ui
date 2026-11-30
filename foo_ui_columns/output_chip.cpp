@@ -14,6 +14,7 @@
 #include "nocturne_common.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
+#include "nocturne_timing.h"
 #include "volume_chip.h"
 
 #pragma comment(lib, "winmm.lib")
@@ -1213,22 +1214,13 @@ private:
         return rect;
     }
 
-    void begin_high_resolution_timer()
-    {
-        if (!m_high_resolution_timer) {
-            timeBeginPeriod(1);
-            m_high_resolution_timer = true;
-        }
-    }
+    void begin_high_resolution_timer() { m_timer_resolution.request(true); }
 
     void stop_sliding_timer()
     {
         if (m_wnd)
             KillTimer(m_wnd, slide_timer_id);
-        if (m_high_resolution_timer) {
-            timeEndPeriod(1);
-            m_high_resolution_timer = false;
-        }
+        m_timer_resolution.request(false);
     }
 
     HWND m_wnd{};
@@ -1251,7 +1243,8 @@ private:
     bool m_slide_back{};
     double m_slide_from{};
     std::chrono::steady_clock::time_point m_slide_start;
-    bool m_high_resolution_timer{};
+    // 滑動動畫中要求 1 ms 計時精度；物件解構時自動還原（原本自己配對 timeBeginPeriod／timeEndPeriod，滑到一半被銷毀會漏還原）
+    nocturne_timing::TimerResolution m_timer_resolution;
     std::unique_ptr<SlideOverlay> m_overlay;
     // 裝置顯示在視窗裡的位置（左緣、寬度）
     int m_chip_x{};
