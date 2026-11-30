@@ -6,11 +6,14 @@
 
 #include "now_playing_dsd_source.h"
 
+#include <deque>
+
 // 播 DSD 時給 VU／頻譜用的 PCM，說明見 now_playing_dsd_source.h
 
 namespace cui::dsd_source {
 
 namespace {
+
 
 constexpr double pi = 3.14159265358979323846;
 
@@ -26,7 +29,8 @@ constexpr double trim_slack_s = 0.25;
 // 沒人要資料超過這麼久就關檔、停下來（展開頁收合、換到不用 VU 的模式）
 constexpr ULONGLONG idle_ms = 1000;
 // 聲音與畫面的時間差（秒，加在播放位置上）：219（PCM、Null Output）六首 DSD 對照 fb2k 給視覺化的資料，
-// 不補正時只差約 5 ms（2026-11-17），所以是 0。主環境純 DSD 走 ASIO，要再實測
+// 不補正時只差約 5 ms（2026-11-17），所以是 0。2026-11-30 219 ASIO（SACD 輸出設 PCM）對照也是 −5 ms；
+// ASIO 原生 DSD 的問題不是固定差，是 fb2k 回報的位置亂跳，見 PositionClock
 constexpr double playback_offset_s = 0.0;
 // 轉出來的音量倍數：219 對照 foo_input_sacd 轉的 PCM，DSD 全部 1＝1.0 時剛好低 6.0 dB
 // （它把 50% 調變當 0 dBFS，SACD 的慣例），所以乘 2
@@ -579,6 +583,74 @@ public:
 
 initquit_factory_t<DsdSourceInitQuit> g_dsd_source_initquit;
 
+// 播放位置的平滑時鐘（2026-11-30）：ASIO 送原生 DSD 時，fb2k 回報的播放位置會亂跳——開播頭 1.4 秒和播放中偶爾
+// 一次往前跳約 1 秒、接著約 1 秒裡「走 187 ms 又彈回」，聲音本身沒跳；VU 照著讀就會提早反應、同一小段重播好幾次
+// （219 ASIO 實測，PCM 模式完全沒有）。異常都是回報的比實際超前，所以用時鐘一比一往前推，位置取最近 window_s 秒
+// 「回報位置 − 時鐘」的第 10 百分位：超前的異常佔到 9 成也濾得掉，正常抖動（±14 ms）只偏約 10 ms。
+// 第 25 百分位時，開播頭 1.7 秒（回報位置比實際超前約 1.1 秒、慢慢收回來）比原始位置晚約 0.4 秒才收斂。
+// 換歌、跳轉、暫停、停止時清掉重來，不等百分位慢慢跟上。只在主執行緒用
+class PositionClock {
+public:
+    double position()
+    {
+        const auto api = play_control::get();
+        const auto reported = api->playback_get_position();
+        if (!api->is_playing() || api->is_paused()) {
+            m_samples.clear();
+            return reported;
+        }
+        const auto now = seconds_now();
+        const auto sample = reported - now;
+        // 差太多（漏接的跳轉之類）：比異常的 1 秒大很多才當成真的換了位置
+        if (!m_samples.empty() && std::abs(sample - m_last_estimate) > jump_s)
+            m_samples.clear();
+        m_samples.emplace_back(now, sample);
+        while (m_samples.size() > 1 && now - m_samples.front().first > window_s)
+            m_samples.pop_front();
+
+        m_scratch.clear();
+        for (const auto& [time, value] : m_samples)
+            m_scratch.push_back(value);
+        const auto nth = m_scratch.begin() + static_cast<ptrdiff_t>(m_scratch.size() / 10);
+        std::nth_element(m_scratch.begin(), nth, m_scratch.end());
+        m_last_estimate = *nth;
+        return now + m_last_estimate;
+    }
+    void reset() { m_samples.clear(); }
+
+private:
+    static constexpr double window_s = 4.0;
+    static constexpr double jump_s = 2.5;
+    static double seconds_now()
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    std::deque<std::pair<double, double>> m_samples;
+    std::vector<double> m_scratch;
+    double m_last_estimate{};
+};
+PositionClock g_clock;
+
+class PositionClockReset : public play_callback_static {
+public:
+    unsigned get_flags() override
+    {
+        return flag_on_playback_starting | flag_on_playback_new_track | flag_on_playback_stop | flag_on_playback_seek
+            | flag_on_playback_pause;
+    }
+    void on_playback_starting(play_control::t_track_command, bool) override { g_clock.reset(); }
+    void on_playback_new_track(metadb_handle_ptr) override { g_clock.reset(); }
+    void on_playback_stop(play_control::t_stop_reason) override { g_clock.reset(); }
+    void on_playback_seek(double) override { g_clock.reset(); }
+    void on_playback_pause(bool) override { g_clock.reset(); }
+    void on_playback_edited(metadb_handle_ptr) override {}
+    void on_playback_dynamic_info(const file_info&) override {}
+    void on_playback_dynamic_info_track(const file_info&) override {}
+    void on_playback_time(double) override {}
+    void on_volume_change(float) override {}
+};
+play_callback_static_factory_t<PositionClockReset> g_position_clock_reset;
+
 } // namespace
 
 bool is_candidate(const metadb_handle_ptr& track)
@@ -614,7 +686,7 @@ bool read(const metadb_handle_ptr& track, double end_seconds, size_t samples, au
 
 double playback_seconds()
 {
-    return play_control::get()->playback_get_position() + playback_offset_s;
+    return g_clock.position() + playback_offset_s;
 }
 
 bool forced()

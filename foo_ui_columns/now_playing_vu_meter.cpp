@@ -2676,8 +2676,9 @@ void log_dsd(const double* fb2k_rms, const double* own_rms, double position)
     static std::string buffer;
     static ULONGLONG last_flush{};
     const auto db = [](double value) { return 20.0 * std::log10(std::max(value, 1e-9)); };
-    buffer += fmt::format("{} {:.4f} {:.2f} {:.2f} {:.2f} {:.2f}\n", GetTickCount64(), position, db(fb2k_rms[0]),
-        db(fb2k_rms[1]), db(own_rms[0]), db(own_rms[1]));
+    // 最後一欄是 fb2k 回報的原始播放位置（2026-11-30 起；position 是平滑後的，見 now_playing_dsd_source.cpp 的 PositionClock）
+    buffer += fmt::format("{} {:.4f} {:.2f} {:.2f} {:.2f} {:.2f} {:.4f}\n", GetTickCount64(), position, db(fb2k_rms[0]),
+        db(fb2k_rms[1]), db(own_rms[0]), db(own_rms[1]), play_control::get()->playback_get_position());
     const auto now = GetTickCount64();
     if (now - last_flush < 2000)
         return;
