@@ -658,14 +658,7 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         return MA_NOACTIVATE;
     case WM_TIMER:
         if (wp == poll_timer_id) {
-            // 截圖輪詢留空檔（2026-11-30）：一次截圖約 30 ms，比 15 ms 的間隔長，截完計時器早就到了，等於一張接一張截，
-            // 主執行緒中間沒空（ESLyric 重畫、別的訊息都要等）。這一輪花得比間隔久，下一輪就隔這麼久再來
-            // （GetTickCount64 一格約 15.6 ms，量不準 30 ms，用 steady_clock；finish() 會關掉這個視窗，之後就不排）
-            const auto started = std::chrono::steady_clock::now();
             on_timer();
-            const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
-            if (g_transition && g_transition->wnd == wnd)
-                SetTimer(wnd, poll_timer_id, static_cast<UINT>(std::clamp<long long>(spent, poll_interval_ms, 200)), nullptr);
             return 0;
         }
         break;
