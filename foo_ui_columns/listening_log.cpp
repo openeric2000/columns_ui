@@ -489,6 +489,14 @@ struct Counts {
 };
 
 std::shared_mutex counts_mutex;
+// 每次拿 counts_mutex 的寫入鎖改東西就加一（lookup 的快取靠它知道要重查，見 lookup）。
+// 跟下面的 counts_generation 分開：那個只在次數變了才加，主環境靠它決定要不要重寫給筆電的表；這個連聽的秒數每秒更新都加
+std::atomic<uint64_t> lookup_generation{};
+// counts_mutex 的寫入鎖：放開前把 lookup_generation 加一。改 counts、live_key、live_listened、main_counts、counts_loaded 一律用它
+struct CountsWriteLock {
+    std::unique_lock<std::shared_mutex> lock{counts_mutex};
+    ~CountsWriteLock() { ++lookup_generation; }
+};
 std::unordered_map<std::string, Counts> counts;   // 鍵：路徑|子音軌
 bool counts_loaded{};                             // 以上兩個都受 counts_mutex 保護
 // 次數表每變一次加一（主環境輸出給筆電的次數表看它決定要不要重寫，見「主環境的次數給筆電」）
@@ -516,7 +524,7 @@ double live_listened{};
 
 void clear_live()
 {
-    std::unique_lock lock(counts_mutex);
+    CountsWriteLock lock;
     live_key.clear();
     live_listened = 0;
 }
@@ -556,13 +564,14 @@ std::string format_local_time(int64_t unix_ms)
         local.tm_hour, local.tm_min, local.tm_sec);
 }
 
-// foo_playcount 的現值（快照裡沒有的歌、還沒載入完時用）
-std::string live_field(metadb_handle* handle, const char* script)
+// foo_playcount 的 %last_played% 現值（快照裡沒有的歌用）；跟 live_play_count 一樣只編譯一次（2026-11-30，原本每次都編）
+std::string live_last_played(metadb_handle* handle)
 {
-    titleformat_object::ptr object;
-    titleformat_compiler::get()->compile_safe(object, script);
+    static titleformat_object::ptr script;
+    static std::once_flag compiled;
+    std::call_once(compiled, [] { titleformat_compiler::get()->compile_safe(script, "[%last_played%]"); });
     pfc::string8 text;
-    handle->format_title(nullptr, text, object, nullptr);
+    handle->format_title(nullptr, text, script, nullptr);
     return std::string(text.c_str());
 }
 
@@ -1002,7 +1011,7 @@ void apply_relinks(const std::vector<Relink>& relinks, const char* when)
         }
     }
     {
-        std::unique_lock lock(counts_mutex);
+        CountsWriteLock lock;
         if (counts_loaded) {
             for (const auto& relink : relinks) {
                 if (const auto it = counts.find(count_key(relink.from, relink.subsong)); it != counts.end()) {
@@ -1226,7 +1235,7 @@ struct Session {
 // 這一次播放過了門檻：次數表加一。次數表還沒載入完傳回 false（呼叫端記下來，載入後補）。呼叫端握著 session_mutex
 bool add_count(const Session& session, bool new_rule)
 {
-    std::unique_lock lock(counts_mutex);
+    CountsWriteLock lock;
     if (!counts_loaded)
         return false;
     auto& entry = counts[count_key(session.track)];
@@ -1310,7 +1319,7 @@ void finish(bool sync)
     bool last_changed{};
     {
         // 這一次的秒數搬進次數表，同一把鎖裡清掉「正在播的秒數」，才不會有一瞬間算兩次
-        std::unique_lock lock(counts_mutex);
+        CountsWriteLock lock;
         live_key.clear();
         live_listened = 0;
         if (counts_loaded) {
@@ -1366,7 +1375,7 @@ void start(const metadb_handle_ptr& track)
     }
     {
         auto key = count_key(track);
-        std::unique_lock lock(counts_mutex);
+        CountsWriteLock lock;
         live_key = std::move(key);
         live_listened = 0;
     }
@@ -1405,7 +1414,7 @@ public:
             ++current->listened;
             {
                 // 鎖的順序跟 add_count 一樣：先 session_mutex 再 counts_mutex
-                std::unique_lock counts_lock(counts_mutex);
+                CountsWriteLock counts_lock;
                 live_listened = current->listened;
             }
             if (!current->counted && new_rule_counted(current->length, current->listened)) {
@@ -2160,7 +2169,7 @@ void load_counts()
 
     fb2k::inMainThread([map, main] {
         {
-            std::unique_lock lock(counts_mutex);
+            CountsWriteLock lock;
             counts = std::move(*map);
             main_counts = main;
             counts_loaded = true;
@@ -2270,7 +2279,7 @@ struct Lookup {
     double main_sec{};
 };
 
-bool lookup(metadb_handle* handle, Lookup& out)
+bool lookup_uncached(metadb_handle* handle, Lookup& out)
 {
     const metadb_handle_ptr track(handle);
     const auto path = native_path(track);
@@ -2308,6 +2317,59 @@ bool lookup(metadb_handle* handle, Lookup& out)
     return true;
 }
 
+// lookup 的短期快取（2026-11-30）：ESLyric 每次重排版面都叫一大串欄位，同一首歌一秒內要查上萬次
+// （219 最小化時光是轉路徑就每秒 14.8 ms）。同一首 0.1 秒內再查、次數表也沒改過（lookup_generation 沒變）就回上次的結果。
+// 記到播放、換歌、聽的秒數更新都會改版本號，所以播放清單收到重畫通知時拿到的一定是新的；0.1 秒是保險
+// （foo_playcount 現值那條路沒有版本號）。只存指標和 fb2k 路徑字串（比對用，指標被重用給別首也認得出來），
+// 不握 fb2k 的物件，關 fb2k 時不用先放掉
+bool lookup(metadb_handle* handle, Lookup& out)
+{
+    struct Entry {
+        const metadb_handle* handle{};
+        std::string fb2k_path;
+        std::chrono::steady_clock::time_point at;
+        uint64_t generation{};
+        Lookup value;
+    };
+    constexpr auto max_age = std::chrono::milliseconds(100);
+    static std::mutex cache_mutex;
+    static std::array<Entry, 8> cache;
+    static size_t next_slot{};
+
+    const char* fb2k_path = handle->get_path();
+    const auto now = std::chrono::steady_clock::now();
+    // 查之前先讀版本號：查的途中有人改了次數表，存下來的就是舊版本，下次會重查
+    const auto generation = lookup_generation.load();
+    {
+        std::scoped_lock lock(cache_mutex);
+        for (const auto& entry : cache) {
+            if (entry.handle == handle && entry.generation == generation && now - entry.at < max_age
+                && entry.fb2k_path == fb2k_path) {
+                out = entry.value;
+                return true;
+            }
+        }
+    }
+
+    if (!lookup_uncached(handle, out))
+        return false;
+
+    std::scoped_lock lock(cache_mutex);
+    // 同一首過期的那格直接覆蓋，不另佔一格把別首擠掉
+    auto it = std::find_if(cache.begin(), cache.end(), [&](const Entry& entry) { return entry.handle == handle; });
+    if (it == cache.end()) {
+        it = cache.begin() + next_slot;
+        next_slot = (next_slot + 1) % cache.size();
+    }
+    auto& slot = *it;
+    slot.handle = handle;
+    slot.fb2k_path = fb2k_path;
+    slot.at = now;
+    slot.generation = generation;
+    slot.value = out;
+    return true;
+}
+
 } // namespace
 
 bool is_counted(double length, uint32_t listened)
@@ -2337,7 +2399,7 @@ std::optional<std::string> last_played(metadb_handle* handle)
         return format_local_time(found.entry.last_ms);
     if (found.entry.in_baseline)
         return found.entry.base_last;
-    auto live = live_field(handle, "[%last_played%]");
+    auto live = live_last_played(handle);
     return live == "N/A" ? std::string{} : live;
 }
 
