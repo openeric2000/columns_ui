@@ -520,7 +520,7 @@ UINT FrameClock::message()
     return id;
 }
 
-void FrameClock::ensure(HWND wnd)
+void FrameClock::ensure(HWND wnd, double every)
 {
     if (m_running || !wnd)
         return;
@@ -529,14 +529,21 @@ void FrameClock::ensure(HWND wnd)
     m_wnd = wnd;
     m_pending = false;
     m_running = true;
-    m_thread = std::thread([this] {
+    m_every = std::max(1.0, every);
+    m_thread = std::thread([this, every = m_every] {
         const auto msg = message();
+        // 累積畫面合成次數，滿 every 次送一則：every 不是整數時（240 Hz 要每秒 90 格＝2.67）輪流隔 3、3、2 次
+        double credit{};
         while (m_running) {
             // 等到下一次畫面合成；DWM 不能用時退回約 4 ms
             if (FAILED(DwmFlush()))
                 Sleep(4);
             if (!m_running)
                 break;
+            credit += 1.0;
+            if (credit + 1e-6 < every)
+                continue;
+            credit -= every;
             if (!m_pending.exchange(true))
                 PostMessage(m_wnd, msg, 0, 0);
         }
