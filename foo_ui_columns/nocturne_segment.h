@@ -178,13 +178,16 @@ public:
     FrameClock& operator=(const FrameClock&) = delete;
     ~FrameClock() { stop(); }
 
-    void ensure(HWND wnd);
+    // every＝平均每幾次畫面合成送一則（2026-11-30 VU 用：240 Hz 螢幕每 2 次一格＝每秒 120 格；可以不是整數）；已經在跑時不改
+    void ensure(HWND wnd, double every = 1.0);
     void stop();
     void frame_done() { m_pending = false; }
     bool active() const { return m_running; }
+    double every() const { return m_every; }
     static UINT message();
 
 private:
+    double m_every{1.0};
     std::thread m_thread;
     std::atomic<bool> m_running{};
     std::atomic<bool> m_pending{};

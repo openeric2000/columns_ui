@@ -10,6 +10,9 @@
 #endif
 
 #include "now_playing_vu_meter.h"
+#if defined(NOCTURNE_BUILD_DEV)
+#include "config_vars.h"
+#endif
 #include "now_playing_cover_zoom.h"
 #include "now_playing_dsd_source.h"
 #include "menu_items.h"
@@ -32,6 +35,73 @@ constexpr double pi = 3.14159265358979323846;
 
 constexpr UINT_PTR frame_timer_id = 1;
 constexpr UINT frame_interval_ms = 15;
+// 跟著螢幕刷新畫（2026-11-30 開發版試驗：使用者主螢幕 240 Hz，15 ms 計時器實際約每秒 64 格，指針甩快時看得到一格一格）：
+// 用 nocturne_segment::FrameClock 平均每 frame_clock_every() 次畫面合成畫一格，目標約每秒 vsync_target_fps() 格
+// （240 Hz 每 2 次＝120 格、節奏平均；90 格的話每格輪流停 3、3、2 次刷新）。計時器留著做最小化偵測，放慢到 vsync_backup_interval_ms
+constexpr UINT vsync_backup_interval_ms = 100;
+#if defined(NOCTURNE_BUILD_DEV)
+advconfig_checkbox_factory dev_vsync("Nocturne 開發版：VU 跟著螢幕刷新畫（每秒格數見下一項）",
+    {0xa1682165, 0x6485, 0x4d5f, {0xb9, 0xab, 0x6e, 0x64, 0xed, 0xcc, 0x34, 0x92}}, cui::config::advconfig_branch_columns_ui_id,
+    101, true);
+// 2026-11-30 使用者比過 120 與 90 格，90 就夠（預設 90）
+advconfig_integer_factory dev_vsync_fps("Nocturne 開發版：VU 跟著螢幕刷新時每秒幾格（30～240）",
+    {0x3c1e6f52, 0x9a7d, 0x4b18, {0x8e, 0x21, 0x5f, 0xd0, 0x7a, 0x43, 0xc9, 0x6b}}, cui::config::advconfig_branch_columns_ui_id,
+    101.5, 90, 30, 240);
+// 量測用：profile 裡有 nocturne_vu_fps 檔時，開啟時讀一次裡面的數字，蓋過上面兩項（0＝舊的計時器，約每秒 64 格）。
+// 2026-11-30 量測腳本改 config.sqlite 沒用：進階設定的值也存在 foo_ui_columns.dll.cfg，fb2k 開啟時會從那裡匯入蓋掉，
+// .cfg 又有完整性雜湊不能改。沒有這個檔時傳回 −1
+int dev_fps_override()
+{
+    static const int value = [] {
+        pfc::string8 profile;
+        if (!filesystem::g_get_native_path(core_api::get_profile_path(), profile))
+            return -1;
+        FILE* file{};
+        if (_wfopen_s(&file, (mmh::to_utf16(profile.c_str()) + L"\\nocturne_vu_fps").c_str(), L"rb") != 0 || !file)
+            return -1;
+        int fps = -1;
+        if (fscanf_s(file, "%d", &fps) != 1)
+            fps = -1;
+        fclose(file);
+        return fps < 0 ? -1 : std::min(fps, 240);
+    }();
+    return value;
+}
+#endif
+bool vsync_wanted()
+{
+#if defined(NOCTURNE_BUILD_DEV)
+    if (const auto fps = dev_fps_override(); fps >= 0)
+        return fps > 0;
+    return dev_vsync.get();
+#else
+    return false;
+#endif
+}
+double vsync_target_fps()
+{
+#if defined(NOCTURNE_BUILD_DEV)
+    if (const auto fps = dev_fps_override(); fps > 0)
+        return std::max(30, fps);
+    return static_cast<double>(std::clamp<uint64_t>(dev_vsync_fps.get(), 30, 240));
+#else
+    return 90.0;
+#endif
+}
+UINT frame_interval() { return vsync_wanted() ? vsync_backup_interval_ms : frame_interval_ms; }
+double frame_clock_every()
+{
+    DWM_TIMING_INFO info{};
+    info.cbSize = sizeof(info);
+    if (FAILED(DwmGetCompositionTimingInfo(nullptr, &info)) || info.rateRefresh.uiDenominator == 0)
+        return 1.0;
+    const auto refresh = static_cast<double>(info.rateRefresh.uiNumerator) / info.rateRefresh.uiDenominator;
+    return std::max(1.0, refresh / vsync_target_fps());
+}
+double seconds_now()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 // 主視窗最小化時：不算指針、不畫，只隔這麼久看一下還原了沒（2026-11-30，219 VU 模式最小化時主執行緒每秒還花 177 ms）
 constexpr UINT minimized_interval_ms = 100;
 // 換歌後背景（封面虛化）會換，過一下再重截兩次：ESLyric 換圖要一點時間
@@ -89,13 +159,14 @@ constexpr double auto_warm_seconds = 3.0;
 // 發現那版燈幾乎都亮在前奏轉折、副歌反而不亮，改成現在這樣：整首播 40 首中位每分鐘 2.1 次、最多 4.1 次，
 // 副歌組 60 首中位 3.2 次、最多 7.6 次，燈亮在整首最大聲段落的比例 25% → 66%
 constexpr double auto_lamp_vu = 1.5;
-constexpr int auto_lamp_frames = 8;
+// 1/8 秒原本寫成 8 格（每秒約 64 格時）；2026-11-30 起改用秒數換算格數，每秒 120 格時一樣是 1/8 秒
+constexpr double auto_lamp_window_s = 8 / 64.0;
 constexpr double auto_lamp_cooldown_db = 1.5;
 constexpr double auto_lamp_recover_db_per_second = 0.1;
 // 指針吃的音量：最近 needle_frames 格（約 50 毫秒）的平均功率。單格（16 毫秒）對低音太短，指針會細細抖動；
-// 55 首實錄比較：3 格時細抖少約兩成，其他表現幾乎不變
-constexpr int needle_frames = 3;
-constexpr int power_history = 8; // 留幾格的功率（取上面兩個的大者）
+// 55 首實錄比較：3 格時細抖少約兩成，其他表現幾乎不變。2026-11-30 起改用秒數（3 格 × 1/64 秒），格數照實際每格時間換算
+constexpr double needle_window_s = 3 / 64.0;
+constexpr int power_history = 32; // 留幾格的功率（每秒 256 格時峰值燈的 1/8 秒也裝得下）
 // 沒訊號（暫停、停止）時的回落：阻尼比 0.8、自然頻率 3.4。2026-11-12 實測（從 −11 VU 暫停）：約 0.35 秒落到一半、1.1 秒回到左邊停住、不反彈。
 // 第一版用「1.1 秒停穩」算，但大部分路程在前 0.3 秒就走完，看起來還是一下就掉回去（2026-11-11 實測）
 constexpr double rest_damping_ratio = 0.8;
@@ -323,7 +394,11 @@ struct State {
     bool dsd_candidate{};
     double dsd_silent_for{};
     bool dsd_active{};
-    ULONGLONG last_tick{};
+    // 上一格的時間（steady_clock 秒；2026-11-30 前用 GetTickCount64，只有 16 ms 解析度）與每格時間的平均（換算平均格數用）
+    double last_tick{};
+    double frame_dt{1 / 64.0};
+    // 跟著螢幕刷新畫的時脈（見 vsync_wanted）
+    nocturne_segment::FrameClock clock;
     ULONGLONG shown_at{};
     bool fading{};
     bool needs_present{true};
@@ -2532,13 +2607,25 @@ void log_needles(const State& state, double dt, const double* rms, double refere
     if (!log.checked) {
         log.checked = true;
         wchar_t path[MAX_PATH]{};
-        if (!GetEnvironmentVariable(L"NOCTURNE_VU_LOG", path, MAX_PATH)) {
-            log.disabled = true;
-            return;
+        if (GetEnvironmentVariable(L"NOCTURNE_VU_LOG", path, MAX_PATH)) {
+            log.prefix = path;
+            if (log.prefix.size() > 4 && _wcsicmp(log.prefix.c_str() + log.prefix.size() - 4, L".csv") == 0)
+                log.prefix.resize(log.prefix.size() - 4);
+        } else {
+            // 2026-11-30：219 只能經 explorer.exe 開（帶不進環境變數），改成 profile 裡有 nocturne_vu_log 資料夾就記在裡面，每段 10 秒
+            pfc::string8 profile;
+            if (filesystem::g_get_native_path(core_api::get_profile_path(), profile)) {
+                const auto dir = mmh::to_utf16(profile.c_str()) + L"\\nocturne_vu_log";
+                if (GetFileAttributes(dir.c_str()) & FILE_ATTRIBUTE_DIRECTORY && GetFileAttributes(dir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    log.prefix = dir + L"\\vu";
+                    log.max_ms = 10000.0;
+                }
+            }
+            if (log.prefix.empty()) {
+                log.disabled = true;
+                return;
+            }
         }
-        log.prefix = path;
-        if (log.prefix.size() > 4 && _wcsicmp(log.prefix.c_str() + log.prefix.size() - 4, L".csv") == 0)
-            log.prefix.resize(log.prefix.size() - 4);
         QueryPerformanceFrequency(&log.frequency);
         wchar_t seconds[32]{};
         if (GetEnvironmentVariable(L"NOCTURNE_VU_LOG_SECONDS", seconds, 32) && _wtof(seconds) > 0)
@@ -2714,7 +2801,8 @@ bool update_needles(State& state, double dt)
         }
         double now{};
         audio_chunk_impl chunk;
-        const auto window = std::clamp(dt, 0.016, 0.05);
+        // 每秒 120 格時一格約 8 ms：下限 16 ms 會讓相鄰兩格的音訊重疊一半，改成 8 ms
+        const auto window = std::clamp(dt, 0.008, 0.05);
         bool measured = state.stream && state.stream->get_absolute_time(now)
             && state.stream->get_chunk_absolute(chunk, now - window, window) && measure_chunk(chunk, rms, peaks);
 
@@ -2741,7 +2829,10 @@ bool update_needles(State& state, double dt)
 
     const auto reference = tuning.automatic ? state.auto_reference : tuning.reference_dbfs;
     const auto gain = std::pow(10.0, -reference / 20.0) / std::pow(10.0, scale_top_vu / 20.0);
-    // 這一格的功率放進環狀紀錄，指針用最近 needle_frames 格、峰值燈用最近 auto_lamp_frames 格的平均
+    // 這一格的功率放進環狀紀錄，指針用最近 needle_window_s 秒、峰值燈用最近 auto_lamp_window_s 秒的平均（照每格平均時間換算成格數）
+    const auto frames_for = [&](double seconds) {
+        return std::clamp(static_cast<int>(std::lround(seconds / state.frame_dt)), 1, power_history);
+    };
     state.power_index = (state.power_index + 1) % power_history;
     double lamp_rms[2]{};
     for (int side = 0; side < 2; ++side) {
@@ -2752,8 +2843,8 @@ bool update_needles(State& state, double dt)
                 sum += state.power_history_[side][(state.power_index - k + power_history) % power_history];
             return std::sqrt(sum / frames);
         };
-        targets[side] = mean_of(needle_frames) * gain;
-        lamp_rms[side] = mean_of(auto_lamp_frames);
+        targets[side] = mean_of(frames_for(needle_window_s)) * gain;
+        lamp_rms[side] = mean_of(frames_for(auto_lamp_window_s));
     }
 
     const auto lamp_threshold = std::pow(10.0, peak_lamp_dbfs / 20.0);
@@ -3088,8 +3179,8 @@ void debug_dump(HWND wnd)
     RECT stage_screen{};
     const auto ok = read_stage_pixels(stage, stage_w, stage_h, stage_screen);
     ShowWindow(wnd, SW_SHOWNA);
-    // 藏起來時 WM_SHOWWINDOW 會把指針的計時器關掉，要開回來（2026-11-12 第一次測時指針因此停住）
-    SetTimer(wnd, frame_timer_id, frame_interval_ms, nullptr);
+    // 藏起來時 WM_SHOWWINDOW 會把指針的計時器關掉（時脈也停了，下一格計時器會再開），要開回來（2026-11-12 第一次測時指針因此停住）
+    SetTimer(wnd, frame_timer_id, frame_interval(), nullptr);
     if (!ok)
         return;
 
@@ -4056,10 +4147,13 @@ void apply_layout(HWND wnd, bool instant = false)
             capture_backdrop(wnd, *state);
         state->shown_at = GetTickCount64();
         state->fading = !visible && !instant;
-        state->last_tick = GetTickCount64();
+        state->last_tick = seconds_now();
         present(wnd, *state);
         SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        SetTimer(wnd, frame_timer_id, frame_interval_ms, nullptr);
+        SetTimer(wnd, frame_timer_id, frame_interval(), nullptr);
+        // 時脈在 WM_SHOWWINDOW 藏起來時停了，直接開回來，不等放慢的計時器
+        if (vsync_wanted() && !IsIconic(GetAncestor(wnd, GA_ROOT)))
+            state->clock.ensure(wnd, frame_clock_every());
         // 剛切到 VU 模式時，背景可能還在交叉淡化、或封面虛化圖還沒換好，過一下再截兩次
         schedule_recapture(wnd);
         return;
@@ -4097,8 +4191,68 @@ std::vector<HWND>& live_windows()
     return windows;
 }
 
+// 一格：計時器（from_clock＝false）或跟著螢幕刷新的時脈都走這裡
+void on_frame(HWND wnd, State& state, bool from_clock)
+{
+    if (!IsWindowVisible(wnd)) {
+        KillTimer(wnd, frame_timer_id);
+        state.clock.stop();
+        return;
+    }
+    // 最小化時看不到：時脈停掉、計時器放慢、不算也不畫（別處重設成 frame_interval() 的話這裡會再放慢）。
+    // 還原後第一格回到 frame_interval()；指針的 dt 最多算 0.1 秒，不會一下甩太遠
+    if (IsIconic(GetAncestor(wnd, GA_ROOT))) {
+        state.clock.stop();
+        SetTimer(wnd, frame_timer_id, minimized_interval_ms, nullptr);
+        state.minimized_slow = true;
+        return;
+    }
+    if (std::exchange(state.minimized_slow, false))
+        SetTimer(wnd, frame_timer_id, frame_interval(), nullptr);
+    // 開發版的「跟著螢幕刷新畫」開關可以隨時切：時脈跟著開關起停，計時器改成對應的間隔
+    if (const auto want = vsync_wanted(); want != state.clock.active()) {
+        if (want)
+            state.clock.ensure(wnd, frame_clock_every());
+        else
+            state.clock.stop();
+        SetTimer(wnd, frame_timer_id, frame_interval(), nullptr);
+    } else if (want && !from_clock) {
+        // 每秒格數改了：計時器那一格（約 0.1 秒一次）看到就重開時脈
+        if (const auto every = frame_clock_every(); std::abs(every - state.clock.every()) > 1e-3) {
+            state.clock.stop();
+            state.clock.ensure(wnd, every);
+        }
+    }
+    const auto now = seconds_now();
+    // 時脈在跑時，計時器那一格只做上面的檢查，不多畫一格
+    if (!from_clock && state.clock.active() && now - state.last_tick < 0.05)
+        return;
+    // 最小化期間排到的重截：還原後第一格補截
+    if (state.recapture_pending)
+        recapture(wnd);
+    const auto dt = std::clamp(now - state.last_tick, 0.001, 0.1);
+    state.last_tick = now;
+    state.frame_dt += (dt - state.frame_dt) * 0.1;
+    const auto changed = state.spectrum ? update_spectrum(state, dt) : update_needles(state, dt);
+    if (changed || state.fading || state.needs_present) {
+        LARGE_INTEGER start{}, end{}, frequency{};
+        QueryPerformanceCounter(&start);
+        present(wnd, state, changed || state.needs_present);
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&frequency);
+        state.last_frame_ms = (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
+    }
+}
+
 LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == nocturne_segment::FrameClock::message()) {
+        if (auto* state = state_of(wnd)) {
+            state->clock.frame_done();
+            on_frame(wnd, *state, true);
+        }
+        return 0;
+    }
     switch (msg) {
     case WM_NCCREATE:
         live_windows().push_back(wnd);
@@ -4151,34 +4305,7 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!state)
             break;
         if (wp == frame_timer_id) {
-            if (!IsWindowVisible(wnd)) {
-                KillTimer(wnd, frame_timer_id);
-                return 0;
-            }
-            // 最小化時看不到：計時器放慢、不算也不畫（別處重設成 15 ms 的話這裡會再放慢）。
-            // 還原後第一格回到 15 ms；指針的 dt 最多算 0.1 秒，不會一下甩太遠
-            if (IsIconic(GetAncestor(wnd, GA_ROOT))) {
-                SetTimer(wnd, frame_timer_id, minimized_interval_ms, nullptr);
-                state->minimized_slow = true;
-                return 0;
-            }
-            if (std::exchange(state->minimized_slow, false))
-                SetTimer(wnd, frame_timer_id, frame_interval_ms, nullptr);
-            // 最小化期間排到的重截：還原後第一格補截
-            if (state->recapture_pending)
-                recapture(wnd);
-            const auto now = GetTickCount64();
-            const auto dt = std::clamp((now - state->last_tick) / 1000.0, 0.001, 0.1);
-            state->last_tick = now;
-            const auto changed = state->spectrum ? update_spectrum(*state, dt) : update_needles(*state, dt);
-            if (changed || state->fading || state->needs_present) {
-                LARGE_INTEGER start{}, end{}, frequency{};
-                QueryPerformanceCounter(&start);
-                present(wnd, *state, changed || state->needs_present);
-                QueryPerformanceCounter(&end);
-                QueryPerformanceFrequency(&frequency);
-                state->last_frame_ms = (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
-            }
+            on_frame(wnd, *state, false);
             return 0;
         }
         if (wp == recapture_timer_id || wp == recapture_late_timer_id || wp == recapture_early_timer_id) {
@@ -4193,8 +4320,11 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
     }
     case WM_SHOWWINDOW:
-        if (!wp)
+        if (!wp) {
             KillTimer(wnd, frame_timer_id);
+            if (auto* state = state_of(wnd))
+                state->clock.stop();
+        }
         break;
     }
     return DefWindowProc(wnd, msg, wp, lp);
