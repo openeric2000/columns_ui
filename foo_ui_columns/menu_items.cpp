@@ -306,7 +306,11 @@ const MainMenuCommand stop_or_collapse{stop_or_collapse_id, nocturne_text::stop_
 
 // 自編版新增：展開頁右上角的「下一首」提示開關（View/Layout/下一首提示），設定在設定頁也看得到，是同一個設定
 const MainMenuCommand next_track_toast_toggle{next_track_toast_toggle_id, nocturne_text::next_track_toggle_name,
-    nocturne_text::next_track_toggle_description, [] { next_track_toast::enabled = !next_track_toast::enabled.get(); },
+    nocturne_text::next_track_toggle_description,
+    [] {
+        next_track_toast::enabled = !next_track_toast::enabled.get();
+        next_track_toast::wake();
+    },
     [] { return next_track_toast::enabled.get(); }};
 
 // 自編版新增（2026-11-22）：播放列時間文字用 mm://View/Layout/切換剩餘時間，後半段在曲長與剩餘時間之間切換。
