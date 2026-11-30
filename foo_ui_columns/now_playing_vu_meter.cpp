@@ -418,11 +418,8 @@ struct State {
     // 展開動畫開始時已經照最後的位置排好、背景也取好了（draw_into_slide）：動畫結束顯示時不用再截一次背景
     bool slide_ready{};
 
-    wil::unique_hdc memory_dc;
-    wil::unique_hbitmap dib;
-    uint32_t* dib_bits{};
-    int dib_w{};
-    int dib_h{};
+    // 分層視窗緩衝用 nocturne_layered.h 那份（2026-12-01 抽共用）
+    nocturne_layered::Buffer dib;
 };
 
 std::unordered_map<HWND, std::unique_ptr<State>>& states()
@@ -2716,31 +2713,11 @@ void compose(State& state, uint32_t* out)
 
 bool ensure_dib(State& state)
 {
-    if (state.dib && state.dib_w == state.width && state.dib_h == state.height)
+    if (state.dib.valid() && state.dib.width() == state.width && state.dib.height() == state.height)
         return true;
-    state.dib.reset();
-    state.memory_dc.reset();
-    state.dib_bits = nullptr;
+    // 重建（大小變了）：整張重畫。原本換大小時先刪還選在 DC 裡的 bitmap（刪不掉、漏一個 GDI 物件），共用那份會先換出來再刪
     state.full_redraw = true;
-
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = state.width;
-    info.bmiHeader.biHeight = -state.height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    const auto screen_dc = wil::GetDC(nullptr);
-    void* bits{};
-    state.dib.reset(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!state.dib || !bits)
-        return false;
-    state.memory_dc.reset(CreateCompatibleDC(screen_dc.get()));
-    SelectObject(state.memory_dc.get(), state.dib.get());
-    state.dib_bits = static_cast<uint32_t*>(bits);
-    state.dib_w = state.width;
-    state.dib_h = state.height;
-    return true;
+    return state.dib.ensure(state.width, state.height);
 }
 
 // 重畫有變的地方，傳回要更新的範圍。content_changed＝指針或燈動了（只是淡入的話不用重新合成）。
@@ -2807,7 +2784,7 @@ void present(HWND wnd, State& state, bool content_changed = true)
 {
     if (state.width <= 0 || state.height <= 0 || !ensure_dib(state))
         return;
-    auto dirty = redraw(state, state.dib_bits, content_changed);
+    auto dirty = redraw(state, state.dib.pixels(), content_changed);
 
     BYTE opacity = 255;
     if (state.fading) {
@@ -2828,7 +2805,7 @@ void present(HWND wnd, State& state, bool content_changed = true)
     info.cbSize = sizeof(info);
     info.hdcDst = screen_dc.get();
     info.psize = &size;
-    info.hdcSrc = state.memory_dc.get();
+    info.hdcSrc = state.dib.dc();
     info.pptSrc = &source;
     info.pblend = &blend;
     info.dwFlags = ULW_ALPHA;
@@ -4885,14 +4862,14 @@ void draw_into_slide(HWND wnd, const RECT& bar_rect, HBITMAP stage, const RECT& 
     if (!ensure_dib(*state))
         return;
     state->full_redraw = true;
-    redraw(*state, state->dib_bits, true);
+    redraw(*state, state->dib.pixels(), true);
 
     // 畫好的那一格是預乘透明度的（跟分層視窗用的同一張），照樣疊上去
     const BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     const auto screen_dc = wil::GetDC(nullptr);
     const wil::unique_hdc stage_dc(CreateCompatibleDC(screen_dc.get()));
     const auto _select_stage = wil::SelectObject(stage_dc.get(), stage);
-    GdiAlphaBlend(stage_dc.get(), ox, oy, state->width, state->height, state->memory_dc.get(), 0, 0, state->width,
+    GdiAlphaBlend(stage_dc.get(), ox, oy, state->width, state->height, state->dib.dc(), 0, 0, state->width,
         state->height, blend);
     state->slide_ready = true;
 }
