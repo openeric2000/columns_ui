@@ -11,6 +11,7 @@
 #include "font_utils.h"
 #include "next_track_toast.h"
 #include "nocturne_dcomp.h"
+#include "nocturne_common.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "volume_chip.h"
@@ -136,15 +137,8 @@ Gdiplus::Color tone_border_colour(Tone tone)
                                                                          : Gdiplus::Color(102, 241, 241, 241);
 }
 
-int dip(int value)
-{
-    return uih::scale_dpi_value(value);
-}
-
-float dip_f(float value)
-{
-    return value * static_cast<float>(uih::scale_dpi_value(1000)) / 1000.0f;
-}
+using nocturne_common::dip;
+using nocturne_common::dip_f;
 
 int tag_gap_px()
 {

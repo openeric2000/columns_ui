@@ -4,6 +4,7 @@
 #include "font_utils.h"
 #include "menu_items.h"
 #include "next_track_toast.h"
+#include "nocturne_common.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "output_chip.h"
@@ -69,15 +70,8 @@ const Gdiplus::Color bright_colour(255, 241, 241, 241);
 const Gdiplus::Color muted_grey_colour(255, 138, 138, 138);
 const Gdiplus::Color bubble_text_colour(255, 224, 224, 224);
 
-int dip(int value)
-{
-    return uih::scale_dpi_value(value);
-}
-
-float dip_f(float value)
-{
-    return value * static_cast<float>(uih::scale_dpi_value(1000)) / 1000.0f;
-}
+using nocturne_common::dip;
+using nocturne_common::dip_f;
 
 using nocturne_surface::add_rounded;
 

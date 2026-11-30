@@ -5,6 +5,18 @@
 
 namespace cui::nocturne_common {
 
+// ---- DIP 換成目前 DPI 的像素（原本封面放大鈕、輸出裝置、音量滑桿各一份）----
+
+inline int dip(int value)
+{
+    return uih::scale_dpi_value(value);
+}
+
+inline float dip_f(float value)
+{
+    return value * static_cast<float>(uih::scale_dpi_value(1000)) / 1000.0f;
+}
+
 // ---- 緩動曲線 ----
 
 // 跟 CSS 的 cubic-bezier(x1, y1, x2, y2) 相同，給時間比例 x 求進度（原本 splitter_window.cpp、now_playing_style_transition.cpp 各一份）
