@@ -129,6 +129,35 @@ inline HWND overlay_insert_after(HWND owner, HWND overlay)
     return above;
 }
 
+// 蓋層視窗（2026-12-01，效能盤點 Step 14 抽共用：展開頁切換、展開頁滑動、輸出裝置滑動原本各寫一份）：
+// 沒有重新導向點陣圖，畫面完全由 DirectComposition 提供、沒放內容的地方是透明的；關掉 Windows 開視窗時的淡入動畫，
+// 一出現就跟底下原本的畫面一模一樣。視窗類別由呼叫端註冊；extra_ex_style 例如 WS_EX_TRANSPARENT（滑鼠穿過去）
+inline HWND create_overlay_window(const wchar_t* class_name, HWND owner, const RECT& screen, DWORD extra_ex_style = 0)
+{
+    const auto wnd = CreateWindowEx(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | extra_ex_style,
+        class_name, L"", WS_POPUP, screen.left, screen.top, wil::rect_width(screen), wil::rect_height(screen), owner,
+        nullptr, core_api::get_my_instance(), nullptr);
+    if (wnd) {
+        BOOL disable_transitions = TRUE;
+        DwmSetWindowAttribute(wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
+    }
+    return wnd;
+}
+
+// 蓋層視窗掛上 DirectComposition：建 target 與根圖層並設成根。失敗傳回 false（已建好的留在參數裡，呼叫端照常釋放）
+inline bool attach_root(Graphics& g, HWND wnd, wil::com_ptr<IDCompositionTarget>& target, wil::com_ptr<IDCompositionVisual>& root)
+{
+    return SUCCEEDED(g.dcomp->CreateTargetForHwnd(wnd, TRUE, target.put())) && SUCCEEDED(g.dcomp->CreateVisual(root.put()))
+        && SUCCEEDED(target->SetRoot(root.get()));
+}
+
+// 顯示蓋層並緊貼在主視窗正上方。不用 ShowWindow：它會把蓋層排到整個桌面最上面（見 overlay_insert_after）
+inline void show_above_owner(HWND owner, HWND wnd)
+{
+    SetWindowPos(wnd, overlay_insert_after(owner, wnd), 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+}
+
 // from → to、照 ease（時間比例 0～1 → 進度 0～1）與它的導數 slope 走 length_ms 的動畫。
 // DirectComposition 只吃分段三次多項式，所以切 segments 段，每段用兩端的值與斜率做 Hermite 內插：
 // 曲線本身是三次（例如 1-(1-t)^3）時一段就完全一樣；五次的 smootherstep 切 12 段，差距遠小於 0.01 px
