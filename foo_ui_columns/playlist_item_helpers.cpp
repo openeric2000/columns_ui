@@ -12,7 +12,7 @@ fbh::ConfigBool allow_duplicate_queue(
 namespace {
 
 template <typename RunDefaultAction>
-void run_keeping_queue(RunDefaultAction&& run_default_action)
+void run_keeping_queue(const metadb_handle_ptr& played, RunDefaultAction&& run_default_action)
 {
     const auto api = playlist_manager::get();
 
@@ -30,8 +30,16 @@ void run_keeping_queue(RunDefaultAction&& run_default_action)
     if (api->queue_get_count() != 0)
         return;
 
+    // 雙擊的就是佇列裡的歌（例如在佇列清單裡雙擊）時，它已經在播了，補回時跳過第一筆同一首，
+    // 不然播完會再播一次（2026-12-01）。同一首排了兩次時只跳過一次。
+    bool skipped_played = false;
     for (size_t index = 0; index < saved.get_count(); index++) {
         const auto& entry = saved[index];
+
+        if (!skipped_played && played.is_valid() && entry.m_handle == played) {
+            skipped_played = true;
+            continue;
+        }
 
         if (entry.m_playlist != pfc_infinite)
             api->queue_add_item_playlist(entry.m_playlist, entry.m_item);
@@ -44,12 +52,16 @@ void run_keeping_queue(RunDefaultAction&& run_default_action)
 
 void play_item_keeping_queue(size_t playlist, size_t item)
 {
-    run_keeping_queue([&] { playlist_manager::get()->playlist_execute_default_action(playlist, item); });
+    metadb_handle_ptr played;
+    playlist_manager::get()->playlist_get_item_handle(played, playlist, item);
+    run_keeping_queue(played, [&] { playlist_manager::get()->playlist_execute_default_action(playlist, item); });
 }
 
 void play_active_item_keeping_queue(size_t item)
 {
-    run_keeping_queue([&] { playlist_manager::get()->activeplaylist_execute_default_action(item); });
+    metadb_handle_ptr played;
+    playlist_manager::get()->activeplaylist_get_item_handle(played, item);
+    run_keeping_queue(played, [&] { playlist_manager::get()->activeplaylist_execute_default_action(item); });
 }
 
 void action_remove_track(bool on_item, size_t idx)
