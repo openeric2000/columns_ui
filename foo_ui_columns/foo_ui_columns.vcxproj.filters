@@ -1148,6 +1148,9 @@
     <ClInclude Include="nocturne_layered.h">
       <Filter>Utilities</Filter>
     </ClInclude>
+    <ClInclude Include="nocturne_bar_child.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="nocturne_dcomp.h">
       <Filter>Utilities</Filter>
     </ClInclude>

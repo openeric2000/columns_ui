@@ -10,6 +10,7 @@
 #include "fb2k_misc.h"
 #include "font_utils.h"
 #include "next_track_toast.h"
+#include "nocturne_bar_child.h"
 #include "nocturne_dcomp.h"
 #include "nocturne_common.h"
 #include "nocturne_layered.h"
@@ -978,14 +979,8 @@ private:
 
 // ---------------------------------------------------------------------------------------------------------------
 // 裝置顯示本體：分割面板的子視窗
+// 視窗外殼（建立、銷毀、貼圖、排版批次）在 nocturne_bar_child.h，跟音量圖示共用
 // ---------------------------------------------------------------------------------------------------------------
-class Chip;
-std::vector<Chip*>& live_chips()
-{
-    static std::vector<Chip*> chips;
-    return chips;
-}
-
 cui::fb2k_utils::LeakyServicePtr<> g_callback_handle;
 
 // 目前是否在播放（含暫停）：由播放回呼在事件當下更新。on_playback_stop 當下 playback_control::is_playing() 不一定已經是 false，
@@ -1004,10 +999,11 @@ bool g_long_track{};
 // 位置又照時間算，所以會一次跳一大段；10 ms 跟螢幕 16.7 ms 不同步、位置取整數像素也讓步距忽大忽小。
 // 現在滑動時把裝置顯示畫成一張圖、放進一個蓋在上面的 DirectComposition 視窗，位移交給 DWM 照螢幕更新跑（子像素、主執行緒卡住也照跑），
 // 底下的分層視窗這段期間清空；滑完再畫回分層視窗、拿掉蓋層。建不起 DirectComposition 時照舊用計時器
-class Chip {
+class Chip : public nocturne_bar_child::LayeredChild<Chip> {
+    friend LayeredChild;
+
 public:
-    static LRESULT CALLBACK s_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp);
-    static Chip* from(HWND wnd) { return reinterpret_cast<Chip*>(GetWindowLongPtr(wnd, GWLP_USERDATA)); }
+    static constexpr const wchar_t* window_class = chip_class_name;
 
     void set_bar_rect(const RECT& rect)
     {
@@ -1081,8 +1077,6 @@ public:
         apply_layout();
     }
 
-    // 給排版批次（defer_layout）用：視窗該放的位置，空矩形＝要藏起來
-    RECT target_rect() { return compute_layout(); }
     void apply_layout();
     // 輸出裝置變了：重量文字、重排、重畫
     void on_state_changed()
@@ -1135,11 +1129,18 @@ private:
     void end_slide();
 
     LRESULT on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp);
+    void on_destroy();
+    static void on_last_destroyed();
     void ensure_measure();
     void ensure_time_measure();
     // 算視窗該放的位置（分割面板座標）與裝置顯示在視窗裡的位置；放不下或沒有輸出資訊時傳回空矩形
     RECT compute_layout();
-    void render();
+    // 滑動蓋層在的時候，裝置顯示由蓋層畫，分層視窗整片透明（不然會疊兩份）
+    void draw(Gdiplus::Graphics& g, int /*width*/, int height) const
+    {
+        if (!m_overlay)
+            draw_chip(g, height);
+    }
     void draw_chip(Gdiplus::Graphics& g, int height) const;
     void show_menu();
     void show_panel();
@@ -1162,12 +1163,7 @@ private:
         m_timer_resolution.request(false);
     }
 
-    HWND m_wnd{};
-    RECT m_bar_rect{};
-    bool m_hot{};
-    // 是否已要求 WM_MOUSELEAVE（要求一次只送一次；清單開著時送來的那次被略過，關掉後要重新要求，否則反白會卡住不退）
-    bool m_tracking{};
-    bool m_pressed{};
+    // m_tracking（基底）：清單開著時送來的那次 WM_MOUSELEAVE 被略過，關掉後要重新要求，否則反白會卡住不退
     bool m_menu_open{};
     // 時間文字兩種版本量好的寬度（像素），縮放變了才重量：不到一小時「59:59 / 59:59」、一小時以上「11:52:32 / 11:52:32」
     int m_time_dpi{};
@@ -1311,23 +1307,6 @@ void Chip::apply_layout()
 
     // 分層視窗的內容要自己貼上去：位置、大小、裝置顯示在視窗裡的位置、反白狀態變了都靠這裡重畫
     render();
-}
-
-void Chip::render()
-{
-    if (!m_wnd || !IsWindowVisible(m_wnd))
-        return;
-
-    RECT client{};
-    GetClientRect(m_wnd, &client);
-    if (client.right <= 0 || client.bottom <= 0)
-        return;
-
-    // 滑動蓋層在的時候，裝置顯示由蓋層畫，這裡整片透明（不然會疊兩份）
-    present_layered(m_wnd, nullptr, client.right, client.bottom, [&](Gdiplus::Graphics& g) {
-        if (!m_overlay)
-            draw_chip(g, client.bottom);
-    });
 }
 
 LRESULT CALLBACK slide_overlay_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1687,48 +1666,31 @@ void Chip::on_menu_closed()
     render();
 }
 
+// 視窗被摧毀（移出存活清單之前）：清單開著就關掉、把計時精度還回去、拿掉滑動蓋層
+void Chip::on_destroy()
+{
+    if (m_menu_open)
+        DeviceMenu::close(false);
+    release_timer_resolution();
+}
+
+// 最後一個裝置顯示關掉：滑過面板、裝置清單、輸出設定的回呼一起放掉
+void Chip::on_last_destroyed()
+{
+    Panel::destroy();
+    DeviceMenu::destroy();
+    g_callback_handle.reset();
+}
+
 LRESULT Chip::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
-    case WM_NCCREATE:
-        m_wnd = wnd;
-        SetWindowLongPtr(wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-        live_chips().push_back(this);
-        break;
-    case WM_NCDESTROY: {
-        auto& chips = live_chips();
-        if (m_menu_open)
-            DeviceMenu::close(false);
-        release_timer_resolution();
-        chips.erase(std::remove(chips.begin(), chips.end(), this), chips.end());
-        if (chips.empty()) {
-            Panel::destroy();
-            DeviceMenu::destroy();
-            g_callback_handle.reset();
-        }
-        SetWindowLongPtr(wnd, GWLP_USERDATA, 0);
-        delete this;
-        return DefWindowProc(wnd, msg, wp, lp);
-    }
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_PAINT: {
-        // 分層視窗的畫面由 render() 貼上去，這裡只要把更新區域標成已處理
-        PAINTSTRUCT ps{};
-        BeginPaint(wnd, &ps);
-        EndPaint(wnd, &ps);
-        return 0;
-    }
     case WM_SHOWWINDOW:
         if (!wp)
             Panel::hide();
         break;
     case WM_MOUSEMOVE:
-        if (!m_tracking) {
-            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, wnd, 0};
-            if (TrackMouseEvent(&tme))
-                m_tracking = true;
-        }
+        track_mouse_leave();
         if (!m_hot) {
             m_hot = true;
             SetTimer(wnd, hover_timer_id, hover_delay_ms, nullptr);
@@ -1780,12 +1742,6 @@ LRESULT Chip::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             render();
         return 0;
     }
-    case WM_CAPTURECHANGED:
-        if (m_pressed) {
-            m_pressed = false;
-            render();
-        }
-        break;
     case WM_SETCURSOR:
         SetCursor(LoadCursor(nullptr, click_to_switch.get() ? IDC_HAND : IDC_ARROW));
         return TRUE;
@@ -1794,25 +1750,10 @@ LRESULT Chip::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProc(wnd, msg, wp, lp);
 }
 
-LRESULT CALLBACK Chip::s_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    Chip* chip = from(wnd);
-
-    if (msg == WM_NCCREATE) {
-        chip = new Chip();
-        return chip->on_message(wnd, msg, wp, lp);
-    }
-
-    if (!chip)
-        return DefWindowProc(wnd, msg, wp, lp);
-
-    return chip->on_message(wnd, msg, wp, lp);
-}
-
 void refresh_all()
 {
     refresh_state();
-    for (const auto chip : live_chips())
+    for (const auto chip : Chip::live())
         chip->on_state_changed();
 }
 
@@ -1884,7 +1825,7 @@ private:
 
     static void relayout()
     {
-        for (const auto chip : live_chips())
+        for (const auto chip : Chip::live())
             chip->refresh_layout();
     }
 };
@@ -1895,26 +1836,14 @@ play_callback_static_factory_t<ChipPlayCallback> chip_play_callback;
 
 HWND create(HWND parent)
 {
-    static const auto class_registered = [] {
-        WNDCLASSEX window_class{};
-        window_class.cbSize = sizeof(window_class);
-        window_class.style = CS_HREDRAW | CS_VREDRAW;
-        window_class.lpfnWndProc = Chip::s_wndproc;
-        window_class.hInstance = core_api::get_my_instance();
-        window_class.hCursor = LoadCursor(nullptr, IDC_HAND);
-        window_class.lpszClassName = chip_class_name;
-        return RegisterClassEx(&window_class) != 0;
-    }();
-
-    if (!class_registered)
+    if (!Chip::register_class())
         return nullptr;
 
     refresh_state();
     g_playing = playback_control::get()->is_playing();
     g_long_track = g_playing && playback_control::get()->playback_get_length() >= 3600.0;
 
-    const auto wnd = CreateWindowEx(WS_EX_LAYERED, chip_class_name, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, parent,
-        nullptr, core_api::get_my_instance(), nullptr);
+    const auto wnd = Chip::create_window(parent);
 
     // 輸出設定一變就更新（回呼可能在別的執行緒，轉回主執行緒）；最後一個視窗關掉時放掉
     if (wnd && g_callback_handle.get().is_empty() && api_available()) {
@@ -1936,30 +1865,12 @@ HWND create(HWND parent)
 
 void layout(HWND wnd, const RECT& bar_rect)
 {
-    if (const auto chip = Chip::from(wnd)) {
-        chip->set_bar_rect(bar_rect);
-        chip->apply_layout();
-    }
+    Chip::layout(wnd, bar_rect);
 }
 
 HDWP defer_layout(HDWP dwp, HWND wnd, const RECT& bar_rect)
 {
-    const auto chip = Chip::from(wnd);
-    if (!chip)
-        return dwp;
-
-    chip->set_bar_rect(bar_rect);
-    const auto target = chip->target_rect();
-
-    if (IsRectEmpty(&target)) {
-        if (IsWindowVisible(wnd))
-            return DeferWindowPos(dwp, wnd, nullptr, 0, 0, 0, 0,
-                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        return dwp;
-    }
-
-    return DeferWindowPos(dwp, wnd, HWND_TOP, target.left, target.top, target.right - target.left,
-        target.bottom - target.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    return Chip::defer_layout(dwp, wnd, bar_rect);
 }
 
 // 排版常數變了（例如 volume_chip 的開關改了右邊那串的寬度）：重排所有裝置顯示
