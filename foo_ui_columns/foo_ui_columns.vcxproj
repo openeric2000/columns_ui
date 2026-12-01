@@ -516,6 +516,7 @@
     <ClInclude Include="nocturne_common.h" />
     <ClInclude Include="nocturne_eslyric_overlay.h" />
     <ClInclude Include="nocturne_layered.h" />
+    <ClInclude Include="nocturne_bar_child.h" />
     <ClInclude Include="nocturne_dcomp.h" />
     <ClCompile Include="nocturne_tooltip.cpp" />
     <ClInclude Include="nocturne_tooltip.h" />
