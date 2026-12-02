@@ -47,6 +47,11 @@ std::optional<double> listened_seconds(metadb_handle*)
     return {};
 }
 
+bool counts_ready()
+{
+    return false;
+}
+
 } // namespace cui::listening_log
 
 #else
@@ -2435,6 +2440,12 @@ std::optional<double> listened_seconds(metadb_handle* handle)
     if (!handle || !lookup(handle, found))
         return {};
     return seconds_of(found, handle);
+}
+
+bool counts_ready()
+{
+    std::shared_lock lock(counts_mutex);
+    return counts_loaded;
 }
 
 } // namespace cui::listening_log
