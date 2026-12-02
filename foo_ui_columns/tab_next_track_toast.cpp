@@ -1013,13 +1013,10 @@ private:
         SetDlgItemText(wnd, IDC_TITLE1, nocturne_text::about_tab_title);
         SetDlgItemText(wnd, IDC_ABOUT_NAME, nocturne_text::about_product_name);
         std::wstring version = std::wstring(nocturne_text::about_version_prefix) + nocturne_text::nocturne_version;
-        // 開發版（219、169）與個人版（主環境）後面加上種類與建置日期；公開版與朋友版只顯示版本號
-#if defined(NOCTURNE_BUILD_DEV) || defined(NOCTURNE_BUILD_PERSONAL)
-#if defined(NOCTURNE_BUILD_DEV)
-        version += nocturne_text::about_edition_dev;
-#else
-        version += nocturne_text::about_edition_personal;
-#endif
+        // 版本號後面接建置腳本給的環境字樣與建置日期（開發版 219／開發版 169／筆電版／個人版／朋友版第幾版，
+        // 見 build_columns_ui.ps1 -Install）；公開版沒有字樣，只顯示版本號
+#if defined(NOCTURNE_BUILD_LABEL)
+        version += NOCTURNE_BUILD_LABEL;
         version += L" · " NOCTURNE_BUILD_DATE;
 #endif
         SetDlgItemText(wnd, IDC_ABOUT_VERSION, version.c_str());
