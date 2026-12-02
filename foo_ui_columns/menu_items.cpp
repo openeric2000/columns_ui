@@ -984,7 +984,7 @@ public:
     // 公開版沒有聆聽紀錄（listening_log.cpp），最後三個新播放次數欄位（%cui_play_count% 等，Step 8）不提供
     t_uint32 get_field_count() override { return 22; }
 #else
-    t_uint32 get_field_count() override { return 25; }
+    t_uint32 get_field_count() override { return 26; }
 #endif
     void get_field_name(t_uint32 index, pfc::string_base& out) override
     {
@@ -993,12 +993,21 @@ public:
             "cui_now_playing_mode", "cui_now_playing_mode_toast", "cui_queue_allow_duplicates", "cui_expanded_compact",
             "cui_cover_line", "cui_next_title", "cui_next_artist", "cui_last_played_ago", "cui_repeat_streak",
             "cui_play_rank", "cui_list_marquee", "cui_time_remaining", "cui_time_left", "cui_quality_tier",
-            "cui_play_count", "cui_last_played", "cui_listened_seconds"};
+            "cui_play_count", "cui_last_played", "cui_listened_seconds", "cui_counts_ready"};
         out = names[index];
     }
 
     bool process_field(t_uint32 index, metadb_handle* handle, titleformat_text_out* out) override
     {
+        // %cui_counts_ready%：新播放次數的次數表載入完為 1、還沒為 0（2026-12-02）。
+        // 開機時標頭先用 foo_playcount 的舊值算「共播放 N 次」，載入完要重取；標頭網頁每秒讀一次這個欄位，變成 1 才重取。
+        // 跟歌無關，沒有 handle 也回答。公開版沒有聆聽紀錄，欄位數只到 22，不會走到這裡
+        if (index == 25) {
+            const bool ready = cui::listening_log::counts_ready();
+            out->write(titleformat_inputtypes::meta, ready ? "1" : "0");
+            return ready;
+        }
+
         // 新的播放次數（2026-11-23，聆聽紀錄 Step 8；見 listening_log.h）：版面、播放清單、標頭用它們取代 foo_playcount 的欄位。
         // %cui_play_count%：新的播放次數
         // %cui_last_played%：新的最後播放（YYYY-MM-DD HH:MM:SS）
