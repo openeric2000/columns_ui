@@ -340,7 +340,11 @@ std::optional<JsMirror> js_mirror(const std::wstring& jsonl_path)
         return {};
     const auto stem = path.stem().wstring();
     // laptop-plays-年：筆電的播放（下面「筆電的聆聽紀錄」），格式跟 plays-年 一樣，網頁用同一個函式收
-    std::string callback = stem == L"history" ? "NS_HISTORY" : is_plays_file(stem) ? "NS_PLAY" : "";
+    // thumbs-latest：後補的封面（下面「後補的封面」），NS_THUMB(…)
+    std::string callback = stem == L"history" ? "NS_HISTORY"
+        : is_plays_file(stem)                 ? "NS_PLAY"
+        : stem == L"thumbs-latest"            ? "NS_THUMB"
+                                              : "";
     if (callback.empty())
         return {};
     path.replace_extension(L".js");
@@ -739,6 +743,17 @@ std::mutex relink_mutex;
 std::unordered_map<std::string, RecordInfo> recorded;   // 有任何紀錄的歌，鍵：路徑|子音軌（受 relink_mutex 保護）
 std::atomic<bool> relink_ready{};                       // 啟動時的比對做完才開始收媒體庫通知
 
+// 後補的封面（2026-12-08，見下面「後補的封面」一節）：路徑 → 最新的封面縮圖。搬檔接回時跟著換路徑，所以宣告在這裡
+struct LatestThumb {
+    std::string img;       // 縮圖檔名；"" 表示這次看還是沒封面
+    int64_t subsong{};
+    int64_t modified_ms{};  // 做縮圖時音樂檔的修改時間（UTC 毫秒），沒變就不再讀檔
+};
+std::mutex latest_mutex;                                      // 保護下面兩個，也讓補做一次只跑一批
+std::unordered_map<std::string, LatestThumb> latest_thumbs;   // 鍵：路徑（原字）
+bool latest_loaded{};
+void save_latest_locked();
+
 void remember_recorded(const std::string& key, const std::string& title, const std::string& artist, double length)
 {
     std::scoped_lock lock(relink_mutex);
@@ -762,7 +777,7 @@ bool is_record_file(const std::wstring& name)
 {
     return is_record_source(name) || (is_plays_file(name) && name.ends_with(L".js"))
         || name == L"history.js" || name == L"history-lastfm.js" || name == L"history-thumbs.json"
-        || name == L"history-thumbs.js";
+        || name == L"history-thumbs.js" || name == L"thumbs-latest.jsonl" || name == L"thumbs-latest.js";
 }
 
 // 字串欄位：DLL 寫的是 "p":"…"，Python 工具寫的 history-lastfm 是 "p": "…"
@@ -1041,6 +1056,22 @@ void apply_relinks(const std::vector<Relink>& relinks, const char* when)
         }
     }
     {
+        // 後補封面的對照：檔案上面已經跟著換了，記憶體裡讀過的也換，再存一次（補做剛好在跑時存回去的是舊路徑）
+        std::scoped_lock lock(latest_mutex);
+        if (latest_loaded) {
+            bool moved = false;
+            for (const auto& relink : relinks) {
+                if (auto node = latest_thumbs.extract(relink.from); !node.empty()) {
+                    node.key() = relink.to;
+                    latest_thumbs.insert(std::move(node));
+                    moved = true;
+                }
+            }
+            if (moved)
+                save_latest_locked();
+        }
+    }
+    {
         CountsWriteLock lock;
         if (counts_loaded) {
             for (const auto& relink : relinks) {
@@ -1133,6 +1164,180 @@ void schedule_live_relink()
     }).detach();
 }
 
+// ---------- 後補的封面（2026-12-08，docs\計畫書\聆聽紀錄與紀錄頁\紀錄頁回來時補捲數字與後補封面計畫書.md Step 4） ----------
+// 播放紀錄的 img 是播的當下寫死的：那時還沒封面、之後才補嵌封面的歌，紀錄頁一直是空的，要再聽一次才換上（使用者 2026-12-08）；
+// 換過更大張封面的也一直是舊的。所以另外記一份「路徑 → 最新的封面縮圖」，紀錄頁有就用它，播放紀錄本身不動：
+//   thumbs-latest.jsonl  {"p":路徑,"s":子音軌,"img":縮圖檔名（"" 表示還是沒封面）,"m":音樂檔修改時間（UTC 毫秒）}
+//   旁邊同樣有給瀏覽器讀的 thumbs-latest.js（NS_THUMB(…)）；搬檔接回時路徑跟著換（is_record_file、apply_relinks）。
+// 什麼時候補：
+// - 啟動時（背景，接回搬走的檔之後）：自記的播放裡沒封面的、舊紀錄對照（history-thumbs.json）裡沒封面的、這份裡已經有的，
+//   音樂檔修改時間跟上次記的不一樣才重做（沒變的只看一下檔案時間，不讀檔）
+// - 執行中：媒體庫通知有紀錄的歌改了，而且音樂檔是最近 10 分鐘內改的（補封面是嵌進檔案存檔；
+//   播放次數這類不寫檔的變動也會通知，看修改時間擋掉），修改時間跟上次記的不一樣就重做
+
+constexpr int64_t latest_recent_ms = 10 * 60 * 1000;
+
+std::wstring latest_path()
+{
+    return stats_dir() + L"\\thumbs-latest.jsonl";
+}
+
+std::optional<int64_t> file_modified_ms(const std::string& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(widen(path.c_str()).c_str(), GetFileExInfoStandard, &data))
+        return {};
+    const auto ticks = (static_cast<int64_t>(data.ftLastWriteTime.dwHighDateTime) << 32)
+        | data.ftLastWriteTime.dwLowDateTime;
+    // FILETIME 是 1601 年起的 100 奈秒；換成 UNIX 毫秒（JSON 數字放得下，FILETIME 本身超過 double 的精確範圍）
+    return (ticks - 116444736000000000ll) / 10000;
+}
+
+// 呼叫端持有 latest_mutex
+void load_latest_locked()
+{
+    if (latest_loaded)
+        return;
+    latest_loaded = true;
+    for_each_line(read_file(latest_path()), [](std::string_view line) {
+        auto path = json_string(line, "\"p\":");
+        if (!path || path->empty())
+            return;
+        auto& entry = latest_thumbs[std::move(*path)];
+        entry.img = json_string(line, "\"img\":").value_or("");
+        entry.subsong = static_cast<int64_t>(json_number(line, "\"s\":").value_or(0));
+        entry.modified_ms = static_cast<int64_t>(json_number(line, "\"m\":").value_or(0));
+    });
+}
+
+// 呼叫端持有 latest_mutex。整份重寫（幾百到一兩千行），照路徑排序，內容沒變就不寫
+void save_latest_locked()
+{
+    std::vector<const std::pair<const std::string, LatestThumb>*> rows;
+    rows.reserve(latest_thumbs.size());
+    for (const auto& row : latest_thumbs)
+        rows.push_back(&row);
+    std::ranges::sort(rows, {}, [](const auto* row) -> const std::string& { return row->first; });
+    std::string text;
+    for (const auto* row : rows) {
+        text += "{\"p\":";
+        append_json_string(text, row->first);
+        text += fmt::format(",\"s\":{},\"img\":", row->second.subsong);
+        append_json_string(text, row->second.img);
+        text += fmt::format(",\"m\":{}}}\n", row->second.modified_ms);
+    }
+    {
+        std::scoped_lock lock(file_mutex);
+        if (read_file(latest_path()) == text || !write_file_atomic(latest_path(), text))
+            return;
+    }
+    rebuild_js_mirror(latest_path());
+}
+
+std::string make_thumb_for_path(const std::string& path, int64_t subsong)
+{
+    pfc::string8 canonical;
+    ::filesystem::g_get_canonical_path(path.c_str(), canonical);
+    return make_thumb(metadb::get()->handle_create(canonical, static_cast<t_uint32>(subsong)));
+}
+
+// 補做一批（背景執行緒）。recent_only：執行中的通知，只看最近改過的檔
+void refresh_latest(const std::vector<std::pair<std::string, int64_t>>& targets, bool recent_only)
+{
+    std::scoped_lock lock(latest_mutex);
+    load_latest_locked();
+    const auto now = now_unix_ms();
+    size_t made = 0;
+    size_t found = 0;
+    bool changed = false;
+    for (const auto& [path, subsong] : targets) {
+        if (core_api::is_shutting_down())
+            return;
+        const auto modified = file_modified_ms(path);
+        if (!modified || (recent_only && now - *modified > latest_recent_ms))
+            continue;
+        const auto it = latest_thumbs.find(path);
+        if (it != latest_thumbs.end() && it->second.modified_ms == *modified)
+            continue;
+        auto img = make_thumb_for_path(path, subsong);
+        ++made;
+        if (!img.empty())
+            ++found;
+        auto& entry = latest_thumbs[path];
+        if (entry.img != img || entry.modified_ms != *modified || entry.subsong != subsong)
+            changed = true;
+        entry.img = std::move(img);
+        entry.subsong = subsong;
+        entry.modified_ms = *modified;
+    }
+    if (changed)
+        save_latest_locked();
+    if (made)
+        fb2k::inMainThread([made, found, recent_only] {
+            console::print(fmt::format("Nocturne: re-read cover art of {} track(s) in listening history, {} with art ({})",
+                made, found, recent_only ? "live" : "startup").c_str());
+        });
+}
+
+// history-thumbs.json（listening_thumbs.py 寫的單一 JSON 物件：{"路徑":"縮圖檔名",…}）裡值是空字串的路徑
+std::vector<std::string> history_paths_without_art()
+{
+    std::vector<std::string> out;
+    const auto data = read_file(stats_dir() + L"\\history-thumbs.json");
+    // 鍵和值都是 "…"；照順序一個字串一個字串讀，鍵後面接的是空字串就收
+    std::optional<std::string> key;
+    for (size_t i = 0; i < data.size(); ++i) {
+        if (data[i] != '"')
+            continue;
+        auto value = json_string(std::string_view(data).substr(i), "");
+        if (!value)
+            break;
+        // 跳過這個字串（含跳脫）：從開頭引號找下一個沒被跳脫的引號
+        size_t end = i + 1;
+        while (end < data.size() && data[end] != '"')
+            end += data[end] == '\\' ? 2 : 1;
+        i = end;
+        if (!key) {
+            key = std::move(value);
+            continue;
+        }
+        if (value->empty() && !key->empty())
+            out.push_back(std::move(*key));
+        key.reset();
+    }
+    return out;
+}
+
+void refresh_latest_at_startup()
+{
+    std::vector<std::pair<std::string, int64_t>> targets;
+    std::unordered_set<std::string> seen;
+    const auto add = [&](std::string path, int64_t subsong) {
+        if (!path.empty() && seen.insert(path).second)
+            targets.emplace_back(std::move(path), subsong);
+    };
+    std::error_code error;
+    for (const auto& file : std::filesystem::directory_iterator(stats_dir(), error)) {
+        if (!is_own_plays_file(file.path().filename().wstring()) || file.path().extension() != L".jsonl")
+            continue;
+        for_each_line(read_file(file.path().wstring()), [&](std::string_view line) {
+            if (!json_string(line, "\"img\":").value_or("").empty())
+                return;
+            if (auto path = json_string(line, "\"p\":"))
+                add(std::move(*path), static_cast<int64_t>(json_number(line, "\"s\":").value_or(0)));
+        });
+    }
+    for (auto& path : history_paths_without_art())
+        add(std::move(path), 0);
+    {
+        std::scoped_lock lock(latest_mutex);
+        load_latest_locked();
+        for (const auto& [path, entry] : latest_thumbs)
+            add(path, entry.subsong);
+    }
+    refresh_latest(targets, false);
+}
+
 class ListeningRelinkCallback : public library_callback {
 public:
     void on_items_added(metadb_handle_list_cref items) override
@@ -1171,7 +1376,24 @@ public:
             schedule_live_relink();
     }
 
-    void on_items_modified(metadb_handle_list_cref items) override {}
+    // 有紀錄的歌改了（例如補嵌封面）：背景看檔案是不是最近改的，是就重做封面縮圖（後補的封面）
+    void on_items_modified(metadb_handle_list_cref items) override
+    {
+        if (!relink_ready || items.get_count() == 0)
+            return;
+        std::vector<std::pair<std::string, int64_t>> targets;
+        {
+            std::scoped_lock lock(relink_mutex);
+            for (size_t index = 0; index < items.get_count(); ++index) {
+                auto path = native_path(items[index]);
+                const auto subsong = static_cast<int64_t>(items[index]->get_subsong_index());
+                if (recorded.contains(count_key(path, subsong)))
+                    targets.emplace_back(std::move(path), subsong);
+            }
+        }
+        if (!targets.empty())
+            std::thread([targets = std::move(targets)] { refresh_latest(targets, true); }).detach();
+    }
 };
 
 library_callback_factory_t<ListeningRelinkCallback> listening_relink_callback;
@@ -2294,6 +2516,7 @@ void save_baseline_and_load()
             merge_laptop();
             load_counts();
             start_laptop_watch();
+            refresh_latest_at_startup();
         }).detach();
         return;
     }
@@ -2334,6 +2557,7 @@ void save_baseline_and_load()
         merge_laptop();
         load_counts();
         start_laptop_watch();
+        refresh_latest_at_startup();
     }).detach();
 }
 
