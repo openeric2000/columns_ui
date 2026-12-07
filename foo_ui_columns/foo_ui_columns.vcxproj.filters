@@ -1112,6 +1112,9 @@
     <ClInclude Include="next_track_toast.h">
       <Filter>Utilities</Filter>
     </ClInclude>
+    <ClInclude Include="orphan_playback.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="now_playing_progress.h">
       <Filter>Utilities</Filter>
     </ClInclude>
