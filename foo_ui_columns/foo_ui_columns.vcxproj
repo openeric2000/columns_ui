@@ -506,6 +506,7 @@
     <ClInclude Include="format_code_generator.h" />
     <ClInclude Include="theme_font.h" />
     <ClInclude Include="next_track_toast.h" />
+    <ClInclude Include="orphan_playback.h" />
     <ClInclude Include="now_playing_progress.h" />
     <ClInclude Include="output_chip.h" />
     <ClInclude Include="volume_chip.h" />

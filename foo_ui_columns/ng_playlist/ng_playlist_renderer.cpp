@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "ng_playlist.h"
+#include "../orphan_playback.h"
 
 namespace cui::panels::playlist_view {
 
@@ -189,6 +190,10 @@ void PlaylistViewRenderer::render_item(const uih::lv::RendererContext& context, 
             DeleteObject(pen);
         }
     }
+    // 自編版（2026-12-08）：換資料夾後的歌尾，焦點是孤立播放處理替核心移到下一列的（orphan_playback.h），
+    // 換歌之前不畫，免得看起來像已經點到下一首
+    if (is_item_focused && cui::orphan_playback::is_stand_in_focus(playlist_manager::get()->get_active_playlist(), index))
+        is_item_focused = false;
     if (is_item_focused) {
         // 自編版（2026-11-12）：不再畫舊式的點點虛線焦點框。
         // - 焦點列有選取：選取底色就看得出來，什麼都不畫

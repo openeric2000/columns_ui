@@ -1,5 +1,10 @@
 #include "pch.h"
 
+#include <atomic>
+
+#include "orphan_playback.h"
+#include "ng_playlist/ng_playlist.h"
+
 // 自編版新增（2026-11-14）：換資料夾後，正在播的那首播完要接它原本的下一首。
 //
 // Album list 換資料夾會把「目前選取資料夾」清空重建，正在播的那首因此脫離清單（「孤立」：核心不再知道它是第幾項）。
@@ -12,6 +17,8 @@
 // - 歌尾已經處理過，使用者又點回正在播那首：再處理一次
 // - 只在依序與重複清單兩種播放順序、而且跟隨游標開著時處理
 // 副作用：最後幾秒焦點框與標頭封面（跟著焦點）會先換成下一首。
+// 2026-12-08 把副作用藏起來（使用者嫌不直覺）：記下「代移」的那一列，到換歌之前清單不畫它的焦點框，
+// 標頭讀 %cui_focus_stand_in% 照正在播的那首顯示（orphan_playback.h）。接歌的做法不變。
 // 2026-11-14 在 219 比較過五種做法：重建時就移焦點（單擊正在播那首還是會重播）、單擊時移焦點（一點封面就跳成下一首的）、
 // 重新開始播放再跳回原時間（每次切回都會斷一下、重觸發換曲事件）、塞進佇列（會跟佇列清單功能互相干擾），這個副作用最小
 
@@ -77,6 +84,23 @@ State& state()
     return instance;
 }
 
+// 代移中的清單、代移的那列、正在播那首在清單裡的位置（沒有代移時都是 none，＝pfc_infinite 轉成 size_t）。
+// 清單畫列、標頭欄位都只讀；標題格式可能在別的執行緒算，用 atomic 免得讀到一半
+constexpr size_t none = SIZE_MAX;
+std::atomic<size_t> stand_in_playlist{none};
+std::atomic<size_t> stand_in_item{none};
+std::atomic<size_t> stand_in_playing{none};
+
+// 不再代移（換歌、使用者自己動焦點、清單重建、停止）：清單重畫，那列的焦點框照常畫出來
+void clear_stand_in()
+{
+    if (stand_in_item.exchange(none) == none)
+        return;
+    stand_in_playlist = none;
+    stand_in_playing = none;
+    panels::playlist_view::PlaylistView::s_redraw_all();
+}
+
 void check_boundary(double position)
 {
     auto& st = state();
@@ -121,6 +145,10 @@ void check_boundary(double position)
         next = 0;
     }
 
+    // 先記下代移，再移焦點：移焦點時清單重畫那兩列，畫的時候就已經知道新的那列不畫焦點框
+    stand_in_playlist = playlist;
+    stand_in_playing = item;
+    stand_in_item = next;
     st.adjusting_focus = true;
     api->playlist_set_focus_item(playlist, next);
     st.adjusting_focus = false;
@@ -131,6 +159,8 @@ void on_focus_moved(size_t playlist, size_t item)
 {
     auto& st = state();
     const auto api = playlist_manager::get();
+    // 使用者自己動了焦點（含點正在播那首）：焦點框照常跟著他
+    clear_stand_in();
     if (playlist != api->get_playing_playlist())
         return;
 
@@ -161,6 +191,7 @@ public:
             return;
 
         // Album list 是先清空再加入、核心接著動焦點，都在同一段裡；等整段做完才把焦點的狀態歸零
+        clear_stand_in();
         st.rebuild_pending = true;
         fb2k::inMainThread([] {
             auto& st = state();
@@ -182,11 +213,22 @@ public:
 class PlayCallback : public play_callback_impl_base {
 public:
     PlayCallback()
-        : play_callback_impl_base(flag_on_playback_new_track | flag_on_playback_time | flag_on_playback_seek)
+        : play_callback_impl_base(
+              flag_on_playback_new_track | flag_on_playback_time | flag_on_playback_seek | flag_on_playback_stop)
     {
     }
 
-    void on_playback_new_track(metadb_handle_ptr) override { state().boundary_done = false; }
+    void on_playback_new_track(metadb_handle_ptr) override
+    {
+        state().boundary_done = false;
+        clear_stand_in();
+    }
+    void on_playback_stop(play_control::t_stop_reason reason) override
+    {
+        // 換歌時核心也會先送一次「停止」（starting_another）：那時還沒換，不清；真的換了由 on_playback_new_track 清
+        if (reason != play_control::stop_reason_starting_another)
+            clear_stand_in();
+    }
     void on_playback_time(double time) override { check_boundary(time); }
     void on_playback_seek(double time) override { check_boundary(time); }
 };
@@ -211,5 +253,18 @@ public:
 initquit_factory_t<OrphanPlaybackInitQuit> orphan_playback_initquit;
 
 } // namespace
+
+bool is_stand_in_focus(size_t playlist, size_t item)
+{
+    return item != none && item == stand_in_item.load() && playlist == stand_in_playlist.load();
+}
+
+std::optional<std::string> stand_in_text()
+{
+    const auto item = stand_in_item.load();
+    if (item == none)
+        return {};
+    return fmt::format("{}|{}|{}", stand_in_playlist.load(), item, stand_in_playing.load());
+}
 
 } // namespace cui::orphan_playback

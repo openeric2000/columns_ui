@@ -17,6 +17,7 @@
 #include "config.h"
 #include "nocturne_text.h"
 #include "next_track_toast.h"
+#include "orphan_playback.h"
 #include "volume_chip.h"
 #include "expanded_cover_bg.h"
 #include "now_playing_cover_zoom.h"
@@ -984,7 +985,7 @@ public:
     // 公開版沒有聆聽紀錄（listening_log.cpp），最後三個新播放次數欄位（%cui_play_count% 等，Step 8）不提供
     t_uint32 get_field_count() override { return 22; }
 #else
-    t_uint32 get_field_count() override { return 26; }
+    t_uint32 get_field_count() override { return 27; }
 #endif
     void get_field_name(t_uint32 index, pfc::string_base& out) override
     {
@@ -993,12 +994,22 @@ public:
             "cui_now_playing_mode", "cui_now_playing_mode_toast", "cui_queue_allow_duplicates", "cui_expanded_compact",
             "cui_cover_line", "cui_next_title", "cui_next_artist", "cui_last_played_ago", "cui_repeat_streak",
             "cui_play_rank", "cui_list_marquee", "cui_time_remaining", "cui_time_left", "cui_quality_tier",
-            "cui_play_count", "cui_last_played", "cui_listened_seconds", "cui_counts_ready"};
+            "cui_play_count", "cui_last_played", "cui_listened_seconds", "cui_counts_ready", "cui_focus_stand_in"};
         out = names[index];
     }
 
     bool process_field(t_uint32 index, metadb_handle* handle, titleformat_text_out* out) override
     {
+        // %cui_focus_stand_in%（2026-12-08）：換資料夾後的歌尾，孤立播放處理替核心把焦點移到下一列（orphan_playback.h）時，
+        // 寫「清單|代移的那列|正在播那首」（從 0 起算），標頭的封面照正在播那首；沒有代移時不存在。跟歌無關，沒有 handle 也回答
+        if (index == 26) {
+            const auto text = cui::orphan_playback::stand_in_text();
+            if (!text)
+                return false;
+            out->write(titleformat_inputtypes::meta, text->c_str());
+            return true;
+        }
+
         // %cui_counts_ready%：新播放次數的次數表載入完為 1、還沒為 0（2026-12-02）。
         // 開機時標頭先用 foo_playcount 的舊值算「共播放 N 次」，載入完要重取；標頭網頁每秒讀一次這個欄位，變成 1 才重取。
         // 跟歌無關，沒有 handle 也回答。公開版沒有聆聽紀錄，欄位數只到 22，不會走到這裡
