@@ -4,6 +4,7 @@
 
 #include "font_utils.h"
 #include "nocturne_layered.h"
+#include "nocturne_popup_motion.h"
 #include "nocturne_surface.h"
 
 // 自編版新增（2026-11-12）：ESLyric 播放列與展開頁上的滑鼠提示改成自己畫（跟其他浮動元件同一套外觀，nocturne_surface.h）
@@ -13,6 +14,8 @@
 // - 所有原生提示視窗的擁有者都是 fb2k 主視窗，分不出是誰的，只能在要顯示時看「目前的工具」屬於哪個視窗
 // - 其他元件（Columns UI 自己的播放清單、工具列等）的提示不動
 // - 文字用 Columns UI「Common (labels)」字型
+// - 2026-12-08 起進出場走 nocturne_popup_motion.h（原本淡入 0.12 秒、離開直接消失）：提示在游標或元件下方，
+//   出現時從上方往下浮、離開時淡出＋浮回去；換成另一個提示（字或位置不同）就從頭淡入
 
 namespace cui::nocturne_tooltip {
 
@@ -22,7 +25,6 @@ constexpr wchar_t window_class_name[] = L"columns_ui_nocturne_tooltip";
 constexpr wchar_t native_class_name[] = L"tooltips_class32";
 constexpr wchar_t eslyric_class_name[] = L"uie_eslyric_wnd_class";
 constexpr UINT_PTR subclass_id = 0x4e7c;
-constexpr UINT_PTR fade_timer_id = 1;
 // 網頁提示的保險：每 150 ms 看一次游標還在不在元件上，離開就收（網頁的「滑鼠離開」萬一沒送到也不會殘留）
 constexpr UINT_PTR watch_timer_id = 2;
 constexpr UINT watch_interval_ms = 150;
@@ -30,8 +32,6 @@ constexpr UINT watch_interval_ms = 150;
 constexpr float below_gap_dip = 6.f;
 // 網頁提示用的「擁有者」記號（不是真的視窗）
 const auto web_owner = reinterpret_cast<HWND>(static_cast<intptr_t>(-1));
-constexpr UINT fade_frame_ms = 16;
-constexpr double fade_in_ms = 120;
 constexpr float pad_x_dip = 10.f;
 constexpr float pad_y_dip = 4.f;
 constexpr float font_dip = 13.f;
@@ -89,23 +89,28 @@ public:
     void hide(HWND owner);
     void destroy();
     void on_timer(UINT_PTR id);
+    bool on_frame(UINT msg) { return m_motion.on_message(msg); }
 
 private:
     bool ensure_window();
     bool render(const std::wstring& text, UINT dpi);
     void appear(HWND owner, POINT body_origin);
-    void present(BYTE alpha, bool with_content);
 
     HWND m_wnd{};
     HWND m_native{};
+    // 上一次顯示的是誰的、什麼字：淡出中又叫出同一個提示就接著浮回來，不同的就從頭淡入
+    HWND m_last_owner{};
+    std::wstring m_text;
+    std::wstring m_last_text;
     // 分層視窗緩衝用 nocturne_layered.h 那份（2026-12-01 抽共用）
     nocturne_layered::Buffer m_buffer;
     SIZE m_size{};
     SIZE m_body{};
     int m_shadow{};
+    int m_shift{};
     POINT m_origin{};
     RECT m_anchor{};
-    std::chrono::steady_clock::time_point m_shown_at;
+    nocturne_popup_motion::Motion m_motion;
 };
 
 TipWindow& tip()
@@ -121,6 +126,10 @@ LRESULT CALLBACK tip_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         return HTTRANSPARENT;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
+    }
+    if (g_alive && tip().on_frame(msg))
+        return 0;
+    switch (msg) {
     case WM_TIMER:
         if (g_alive)
             tip().on_timer(wp);
@@ -151,8 +160,11 @@ bool TipWindow::ensure_window()
     if (!m_wnd)
         return false;
 
-    BOOL disable_transitions = TRUE;
-    DwmSetWindowAttribute(m_wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
+    nocturne_popup_motion::disable_system_transitions(m_wnd);
+    m_motion.attach(m_wnd, [this](int dy, BYTE alpha) {
+        POINT origin{m_origin.x, m_origin.y + dy};
+        m_buffer.present(m_wnd, nullptr, &origin, alpha);
+    });
     return true;
 }
 
@@ -179,13 +191,18 @@ void TipWindow::show_below(const RECT& anchor, const std::wstring& text, UINT dp
 void TipWindow::appear(HWND owner, POINT body_origin)
 {
     KillTimer(m_wnd, watch_timer_id);
+    const auto previous_origin = m_origin;
     m_native = owner;
     move(owner, body_origin);
-    m_shown_at = std::chrono::steady_clock::now();
-    present(0, true);
+    // 淡出中又叫出同一個提示（同一個擁有者、同樣的字、同一個位置）就接著浮回來，其他情況從頭淡入
+    const auto same_tip = IsWindowVisible(m_wnd) && owner == m_last_owner && m_text == m_last_text
+        && previous_origin.x == m_origin.x && previous_origin.y == m_origin.y;
+    m_last_owner = owner;
+    m_last_text = m_text;
+    // 提示在游標或元件下方：收起時的位置在定位上方，出現時往下浮
+    m_motion.open(-m_shift, !same_tip);
     ShowWindow(m_wnd, SW_SHOWNOACTIVATE);
     SetWindowPos(m_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetTimer(m_wnd, fade_timer_id, fade_frame_ms, nullptr);
 }
 
 // 量字、建好畫面（還沒顯示）
@@ -213,6 +230,8 @@ bool TipWindow::render(const std::wstring& text, UINT dpi)
     const auto pad_x = pad_x_dip * k;
     const auto pad_y = pad_y_dip * k;
     m_shadow = static_cast<int>(std::lround(shadow_dip * k));
+    m_shift = static_cast<int>(std::lround(nocturne_popup_motion::shift_dip * k));
+    m_text = text;
     const auto body_w = static_cast<int>(std::ceil(measured.Width + 2 * pad_x));
     const auto body_h = static_cast<int>(std::ceil(measured.Height + 2 * pad_y));
     m_body = {body_w, body_h};
@@ -250,18 +269,9 @@ void TipWindow::move(HWND owner, POINT body_origin)
         origin.y = std::clamp(origin.y, area.top - m_shadow, std::max(area.top - m_shadow, area.bottom + m_shadow - m_size.cy));
     }
     m_origin = origin;
-    if (IsWindowVisible(m_wnd))
-        SetWindowPos(m_wnd, nullptr, origin.x, origin.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-void TipWindow::present(BYTE alpha, bool with_content)
-{
-    if (with_content) {
-        m_buffer.present(m_wnd, nullptr, &m_origin, alpha);
-    } else {
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
-        UpdateLayeredWindow(m_wnd, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &blend, ULW_ALPHA);
-    }
+    // 顯示中跟著原生提示移動：照目前的位移與不透明度貼到新位置（動畫中下一格也會用新位置）
+    if (IsWindowVisible(m_wnd) && !m_motion.closing())
+        m_motion.repaint();
 }
 
 void TipWindow::on_timer(UINT_PTR id)
@@ -276,24 +286,19 @@ void TipWindow::on_timer(UINT_PTR id)
             hide(web_owner);
         return;
     }
-    if (id != fade_timer_id)
-        return;
-
-    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_shown_at).count();
-    const auto progress = std::clamp(elapsed / fade_in_ms, 0.0, 1.0);
-    present(static_cast<BYTE>(std::lround(progress * 255)), false);
-    if (progress >= 1.0)
-        KillTimer(m_wnd, fade_timer_id);
 }
 
+// owner＝nullptr：立刻收（關閉 fb2k 時）；其他：淡出＋浮回去
 void TipWindow::hide(HWND owner)
 {
     if (!m_wnd || (owner && owner != m_native))
         return;
-    KillTimer(m_wnd, fade_timer_id);
     KillTimer(m_wnd, watch_timer_id);
-    ShowWindow(m_wnd, SW_HIDE);
     m_native = nullptr;
+    if (owner)
+        m_motion.close();
+    else
+        m_motion.hide_now();
 }
 
 void TipWindow::destroy()
