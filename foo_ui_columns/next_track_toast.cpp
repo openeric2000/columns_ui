@@ -3,6 +3,7 @@
 #include <shlwapi.h>
 #include <timeapi.h>
 #include <thread>
+#include <unordered_map>
 
 #include "next_track_toast.h"
 #include "font_utils.h"
@@ -155,6 +156,65 @@ OrderKind get_order_kind(const service_ptr_t<playlist_manager>& playlists)
     }
 }
 
+// 每份清單上次播到哪一列（清單索引 → 那一列與那首歌）。核心自己有記但沒有 API 可讀，所以換歌時自己記；
+// 清單新增、刪除、重排時索引會錯位，整個清掉。只在主執行緒讀寫（清單與播放回呼、計時器）
+struct LastPlayed {
+    size_t item{};
+    metadb_handle_ptr handle;
+};
+std::unordered_map<size_t, LastPlayed> g_last_played;
+
+// 那份清單上次播到的是現在的第幾列（清單內容變過就用那首歌找）；沒記錄或找不到傳回 pfc_infinite
+size_t last_played_item(const service_ptr_t<playlist_manager>& playlists, size_t playlist)
+{
+    const auto found = g_last_played.find(playlist);
+    if (found == g_last_played.end())
+        return pfc_infinite;
+
+    metadb_handle_ptr handle;
+    if (playlists->playlist_get_item_handle(handle, playlist, found->second.item) && handle == found->second.handle)
+        return found->second.item;
+
+    pfc::list_t<metadb_handle_ptr> items;
+    playlists->playlist_get_all_items(playlist, items);
+    return items.find_item(found->second.handle);
+}
+
+// 播放跟隨游標、而且目前顯示的清單不是播放中那份時，核心播完看的是目前顯示那份清單的游標。
+// 2026-12-08 使用者錄了三支影片，再用開發版的自我測試（Help/NocturneSelfTestNextTrack）逐項證實：
+// - 游標停在那份清單上次播到的那首：接它的下一列（切過去沒點、反白是上次播的那首）
+// - 游標停在別首：接游標那首（不管是播放中點的，還是更早就停在那裡）
+// - 沒有游標：接上次播到那首的下一列；那份清單沒播過時接第一列（推測，自我測試裡核心一定有播放紀錄）
+// 限制：fb2k 剛開起來時還沒有記錄，游標停在上次播的那首會被當成「別首」（推測）
+std::optional<NextTrack> resolve_in_active_playlist(
+    const service_ptr_t<playlist_manager>& playlists, size_t playlist, OrderKind order)
+{
+    const auto count = playlists->playlist_get_item_count(playlist);
+    auto focus = playlists->playlist_get_focus_item(playlist);
+    if (focus >= count)
+        focus = pfc_infinite;
+    const auto last = last_played_item(playlists, playlist);
+
+    size_t next = 0;
+    if (focus != pfc_infinite && focus != last) {
+        next = focus;
+    } else {
+        const auto base = focus != pfc_infinite ? focus : last;
+        next = base == pfc_infinite ? 0 : base + 1;
+        if (next >= count) {
+            if (order != OrderKind::repeat_playlist || count == 0)
+                return {};
+            next = 0;
+        }
+    }
+
+    metadb_handle_ptr handle;
+    if (!playlists->playlist_get_item_handle(handle, playlist, next))
+        return {};
+
+    return NextTrack{std::move(handle), false};
+}
+
 // 決定下一首（行為邊界 B，見 docs 預覽頁）；沒有下一首或猜不準（隨機、單曲循環）傳回空
 // now_playing 為空表示沒在播放，只認佇列
 std::optional<NextTrack> resolve_next(const metadb_handle_ptr& now_playing)
@@ -175,6 +235,16 @@ std::optional<NextTrack> resolve_next(const metadb_handle_ptr& now_playing)
     if (order == OrderKind::random || order == OrderKind::repeat_track)
         return {};
 
+    const bool follows_cursor
+        = config_object::g_get_data_bool_simple(standard_config_objects::bool_playback_follows_cursor, false);
+
+    // 播放中切到別份清單：照那份清單的游標算（見 resolve_in_active_playlist）
+    if (follows_cursor) {
+        const auto active = playlists->get_active_playlist();
+        if (active != pfc_infinite && active != playlists->get_playing_playlist())
+            return resolve_in_active_playlist(playlists, active, order);
+    }
+
     size_t playlist = pfc_infinite;
     size_t index = pfc_infinite;
 
@@ -192,7 +262,7 @@ std::optional<NextTrack> resolve_next(const metadb_handle_ptr& now_playing)
 
     // 播放跟隨游標：游標（反白）停在別的項目時，下一首就是它（2026-11-03 錄影證實：Album list 換了資料夾、
     // 正在播的那首已不在清單裡，核心播完仍接新清單反白的那首，所以這裡不能要求找得到正在播的那首）
-    if (config_object::g_get_data_bool_simple(standard_config_objects::bool_playback_follows_cursor, false)) {
+    if (follows_cursor) {
         const auto focus = playlists->playlist_get_focus_item(playlist);
         if (focus != pfc_infinite && focus != index) {
             metadb_handle_ptr handle;
@@ -1292,11 +1362,42 @@ void Controller::tick()
         m_last_tick = Clock::now();
 }
 
+// 游標移動、切換清單：馬上重算下一首（不等每秒一次的重算）。清單新增、刪除、重排：清單索引錯位，「上次播到哪」整個清掉
+class CursorCallback : public playlist_callback_impl_base {
+public:
+    CursorCallback()
+        : playlist_callback_impl_base(flag_on_item_focus_change | flag_on_playlist_activate | flag_on_playlist_created
+              | flag_on_playlists_removed | flag_on_playlists_reorder)
+    {
+    }
+
+    void on_item_focus_change(size_t, size_t, size_t) override { invalidate(); }
+    void on_playlist_activate(size_t, size_t) override { invalidate(); }
+    void on_playlist_created(size_t, const char*, size_t) override { forget(); }
+    void on_playlists_removed(const bit_array&, size_t, size_t) override { forget(); }
+    void on_playlists_reorder(const size_t*, size_t) override { forget(); }
+
+private:
+    static void invalidate()
+    {
+        if (g_alive)
+            controller().invalidate_next();
+    }
+    static void forget()
+    {
+        g_last_played.clear();
+        invalidate();
+    }
+};
+
+std::unique_ptr<CursorCallback> g_cursor_callback;
+
 class NextTrackToastInitQuit : public initquit {
 public:
     void on_init() override
     {
         g_alive = true;
+        g_cursor_callback = std::make_unique<CursorCallback>();
         controller().start();
         font_warm_up::start();
     }
@@ -1304,6 +1405,7 @@ public:
     void on_quit() override
     {
         g_alive = false;
+        g_cursor_callback.reset();
         font_warm_up::stop();
         controller().stop();
     }
@@ -1326,6 +1428,26 @@ public:
 
     void on_playback_new_track(metadb_handle_ptr track) override
     {
+        // 記下「這份清單上次播到哪」。換歌回呼當下核心可能還沒更新正在播的位置，排到主執行緒稍後再讀；
+        // 讀不到（正在播的那首不在清單裡）就在播放中那份清單用歌找
+        fb2k::inMainThread([track] {
+            const auto api = playlist_manager::get();
+            size_t playlist{};
+            size_t item{};
+            if (!api->get_playing_item_location(&playlist, &item)) {
+                playlist = api->get_playing_playlist();
+                if (playlist == pfc_infinite)
+                    return;
+                pfc::list_t<metadb_handle_ptr> items;
+                api->playlist_get_all_items(playlist, items);
+                item = items.find_item(track);
+                if (item == pfc_infinite)
+                    return;
+            }
+            g_last_played[playlist] = LastPlayed{item, track};
+            if (g_alive)
+                controller().invalidate_next();
+        });
         if (g_alive)
             controller().on_new_track();
     }
