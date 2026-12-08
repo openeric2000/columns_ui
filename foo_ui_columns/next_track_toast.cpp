@@ -440,6 +440,40 @@ OrderKind get_order_kind(const service_ptr_t<playlist_manager>& playlists)
     }
 }
 
+// 播放跟隨游標：這首歌播放期間，使用者在哪份（不是播放中的）清單移過游標；換歌時清掉，pfc_infinite＝沒移過。
+// 只在主執行緒讀寫（清單回呼、計時器）
+size_t g_cursor_moved_playlist = pfc_infinite;
+
+// 播放跟隨游標、而且目前顯示的清單不是播放中那份時，核心播完看的是目前顯示那份清單的游標
+// （2026-12-08 使用者錄了三支影片證實）：
+// - 這首播放期間在那份清單點過某首：接那首
+// - 沒點過，只是切過去（反白是更早留下的）：接游標的下一列
+// 沒有游標時接第一列（推測，比照 2026-11-05 同一份清單沒反白時核心接第一首）
+std::optional<NextTrack> resolve_in_active_playlist(
+    const service_ptr_t<playlist_manager>& playlists, size_t playlist, OrderKind order)
+{
+    const auto count = playlists->playlist_get_item_count(playlist);
+    const auto focus = playlists->playlist_get_focus_item(playlist);
+
+    size_t next = 0;
+    if (focus != pfc_infinite && focus < count && g_cursor_moved_playlist == playlist) {
+        next = focus;
+    } else {
+        next = focus == pfc_infinite ? 0 : focus + 1;
+        if (next >= count) {
+            if (order != OrderKind::repeat_playlist || count == 0)
+                return {};
+            next = 0;
+        }
+    }
+
+    metadb_handle_ptr handle;
+    if (!playlists->playlist_get_item_handle(handle, playlist, next))
+        return {};
+
+    return NextTrack{std::move(handle), false};
+}
+
 // 決定下一首（行為邊界 B，見 docs 預覽頁）；沒有下一首或猜不準（隨機、單曲循環）傳回空
 // now_playing 為空表示沒在播放，只認佇列
 std::optional<NextTrack> resolve_next(const metadb_handle_ptr& now_playing)
@@ -460,6 +494,16 @@ std::optional<NextTrack> resolve_next(const metadb_handle_ptr& now_playing)
     if (order == OrderKind::random || order == OrderKind::repeat_track)
         return {};
 
+    const bool follows_cursor
+        = config_object::g_get_data_bool_simple(standard_config_objects::bool_playback_follows_cursor, false);
+
+    // 播放中切到別份清單：照那份清單的游標算（見 resolve_in_active_playlist）
+    if (follows_cursor) {
+        const auto active = playlists->get_active_playlist();
+        if (active != pfc_infinite && active != playlists->get_playing_playlist())
+            return resolve_in_active_playlist(playlists, active, order);
+    }
+
     size_t playlist = pfc_infinite;
     size_t index = pfc_infinite;
 
@@ -477,7 +521,7 @@ std::optional<NextTrack> resolve_next(const metadb_handle_ptr& now_playing)
 
     // 播放跟隨游標：游標（反白）停在別的項目時，下一首就是它（2026-11-03 錄影證實：Album list 換了資料夾、
     // 正在播的那首已不在清單裡，核心播完仍接新清單反白的那首，所以這裡不能要求找得到正在播的那首）
-    if (config_object::g_get_data_bool_simple(standard_config_objects::bool_playback_follows_cursor, false)) {
+    if (follows_cursor) {
         const auto focus = playlists->playlist_get_focus_item(playlist);
         if (focus != pfc_infinite && focus != index) {
             metadb_handle_ptr handle;
@@ -1614,11 +1658,35 @@ void Controller::tick()
     }
 }
 
+// 游標移動、切換清單：記下「這首播放期間在哪份清單移過游標」，並馬上重算下一首（不等每秒一次的重算）
+class CursorCallback : public playlist_callback_impl_base {
+public:
+    CursorCallback() : playlist_callback_impl_base(flag_on_item_focus_change | flag_on_playlist_activate) {}
+
+    void on_item_focus_change(size_t playlist, size_t, size_t to) override
+    {
+        // 播放中那份清單的游標移動（Cursor follows playback 換歌時跟過去、orphan_playback 代移）不算
+        if (to != pfc_infinite && playlist != playlist_manager::get()->get_playing_playlist())
+            g_cursor_moved_playlist = playlist;
+        if (g_alive)
+            controller().invalidate_next();
+    }
+
+    void on_playlist_activate(size_t, size_t) override
+    {
+        if (g_alive)
+            controller().invalidate_next();
+    }
+};
+
+std::unique_ptr<CursorCallback> g_cursor_callback;
+
 class NextTrackToastInitQuit : public initquit {
 public:
     void on_init() override
     {
         g_alive = true;
+        g_cursor_callback = std::make_unique<CursorCallback>();
         controller().start();
         font_warm_up::start();
     }
@@ -1626,6 +1694,7 @@ public:
     void on_quit() override
     {
         g_alive = false;
+        g_cursor_callback.reset();
         font_warm_up::stop();
         controller().stop();
     }
@@ -1648,6 +1717,7 @@ public:
 
     void on_playback_new_track(metadb_handle_ptr track) override
     {
+        g_cursor_moved_playlist = pfc_infinite;
         if (g_alive)
             controller().on_new_track();
     }
