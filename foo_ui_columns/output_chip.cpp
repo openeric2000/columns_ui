@@ -14,6 +14,7 @@
 #include "nocturne_dcomp.h"
 #include "nocturne_common.h"
 #include "nocturne_layered.h"
+#include "nocturne_popup_motion.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "nocturne_timing.h"
@@ -435,6 +436,7 @@ using nocturne_surface::add_rounded;
 
 // ---------------------------------------------------------------------------------------------------------------
 // 滑過面板：浮在裝置顯示正上方的圓角面板（分層視窗，不吃滑鼠）
+// 2026-12-08 起進出場走 nocturne_popup_motion.h：淡入＋從下方往上浮，離開時淡出＋沉回裝置顯示
 // ---------------------------------------------------------------------------------------------------------------
 class Panel {
 public:
@@ -449,15 +451,17 @@ public:
     static void hide()
     {
         auto& self = instance();
-        if (self.m_wnd && IsWindowVisible(self.m_wnd))
-            ShowWindow(self.m_wnd, SW_HIDE);
+        if (self.m_wnd)
+            self.m_motion.close();
     }
 
     static void destroy()
     {
         auto& self = instance();
-        if (self.m_wnd)
+        if (self.m_wnd) {
+            self.m_motion.hide_now();
             DestroyWindow(std::exchange(self.m_wnd, nullptr));
+        }
     }
 
 private:
@@ -465,6 +469,13 @@ private:
     {
         static Panel panel;
         return panel;
+    }
+
+    static LRESULT CALLBACK s_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        if (instance().m_motion.on_message(msg))
+            return 0;
+        return DefWindowProc(wnd, msg, wp, lp);
     }
 
     bool ensure_window(HWND chip)
@@ -480,7 +491,7 @@ private:
         static const auto class_registered = [] {
             WNDCLASSEX window_class{};
             window_class.cbSize = sizeof(window_class);
-            window_class.lpfnWndProc = DefWindowProc;
+            window_class.lpfnWndProc = &Panel::s_wndproc;
             window_class.hInstance = core_api::get_my_instance();
             window_class.lpszClassName = panel_class_name;
             return RegisterClassEx(&window_class) != 0;
@@ -492,7 +503,16 @@ private:
         m_wnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             panel_class_name, L"", WS_POPUP, 0, 0, 1, 1, owner, nullptr, core_api::get_my_instance(), nullptr);
         m_owner = owner;
-        return m_wnd != nullptr;
+        if (!m_wnd)
+            return false;
+        nocturne_popup_motion::disable_system_transitions(m_wnd);
+        m_motion.attach(m_wnd, [this](int dy, BYTE alpha) {
+            POINT origin{m_origin.x, m_origin.y + dy};
+            m_buffer.present(m_wnd, nullptr, &origin, alpha);
+        });
+        // 離開時收慢一點（使用者 2026-12-08：原本 0.16 秒先快後慢「離開時有點快」）
+        m_motion.set_close(nocturne_popup_motion::gentle_close_ms, nocturne_popup_motion::Curve::in_out);
+        return true;
     }
 
     void render_and_present(const RECT& chip_rect, const DeviceView& view)
@@ -522,11 +542,10 @@ private:
         const auto width = body_width + 2 * shadow;
         const auto height = body_height + 2 * shadow;
 
-        nocturne_layered::Buffer buffer;
-        if (!buffer.ensure(width, height))
+        if (!m_buffer.ensure(width, height))
             return;
 
-        nocturne_layered::paint(buffer, [&](Gdiplus::Graphics& g) {
+        nocturne_layered::paint(m_buffer, [&](Gdiplus::Graphics& g) {
             const Gdiplus::RectF body(static_cast<float>(shadow), static_cast<float>(shadow),
                 static_cast<float>(body_width), static_cast<float>(body_height));
             // 統一外觀（nocturne_surface.h）：柔和陰影＋實心底＋細邊
@@ -561,14 +580,17 @@ private:
         x = std::clamp<LONG>(x, monitor_info.rcWork.left - shadow, monitor_info.rcWork.right - width + shadow);
         y = std::max<LONG>(y, monitor_info.rcWork.top - shadow);
 
-        POINT origin{x, y};
-        const auto screen_dc = wil::GetDC(nullptr);
-        buffer.present(m_wnd, screen_dc.get(), &origin, 255);
+        // 面板在裝置顯示上方：收起時的位置在定位下方，出現時往上浮
+        m_origin = {x, y};
+        m_motion.open(dip(nocturne_popup_motion::shift_dip));
         ShowWindow(m_wnd, SW_SHOWNOACTIVATE);
     }
 
     HWND m_wnd{};
     HWND m_owner{};
+    POINT m_origin{};
+    nocturne_layered::Buffer m_buffer;
+    nocturne_popup_motion::Motion m_motion;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -587,12 +609,6 @@ struct MenuItem {
     int rank{};
 };
 
-// 把 draw 畫好的內容用 UpdateLayeredWindow 貼到 wnd（32 位元預乘 alpha 的 DIB；2026-12-01 起用 nocturne_layered.h 那份）
-void present_layered(HWND wnd, const POINT* origin, int width, int height, const std::function<void(Gdiplus::Graphics&)>& draw)
-{
-    nocturne_layered::present_drawn(wnd, origin, width, height, 255, draw);
-}
-
 // 面板底：柔和陰影＋圓角底＋細框（滑過面板與清單共用的樣子，外觀統一在 nocturne_surface.h）
 void draw_panel_body(Gdiplus::Graphics& g, const Gdiplus::RectF& body, int shadow)
 {
@@ -601,10 +617,11 @@ void draw_panel_body(Gdiplus::Graphics& g, const Gdiplus::RectF& body, int shado
 
 class DeviceMenu {
 public:
+    // 淡出中不算開著（清單已經關了，只是還在消失）
     static bool is_open()
     {
         auto& self = instance();
-        return self.m_wnd && IsWindowVisible(self.m_wnd);
+        return self.m_wnd && IsWindowVisible(self.m_wnd) && !self.m_motion.closing();
     }
 
     // chip_rect：裝置顯示的螢幕座標。on_choose(第幾項)、on_closed() 都在主執行緒呼叫
@@ -625,6 +642,9 @@ public:
         self.layout(chip_rect);
         self.render();
 
+        // 清單在裝置顯示上方：從下方往上浮出（淡出到一半又被點開就接著浮回來）
+        self.set_click_through(false);
+        self.m_motion.open(dip(nocturne_popup_motion::shift_dip));
         ShowWindow(self.m_wnd, SW_SHOW);
         SetForegroundWindow(self.m_wnd);
         SetFocus(self.m_wnd);
@@ -637,6 +657,7 @@ public:
     {
         auto& self = instance();
         self.hide(false);
+        self.m_motion.hide_now();
         if (self.m_wnd)
             DestroyWindow(std::exchange(self.m_wnd, nullptr));
     }
@@ -682,7 +703,23 @@ private:
         m_wnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TOOLWINDOW, menu_class_name, L"", WS_POPUP, 0, 0, 1, 1, owner,
             nullptr, core_api::get_my_instance(), nullptr);
         m_owner = owner;
-        return m_wnd != nullptr;
+        if (!m_wnd)
+            return false;
+        nocturne_popup_motion::disable_system_transitions(m_wnd);
+        m_motion.attach(m_wnd, [this](int dy, BYTE alpha) {
+            POINT origin{m_origin.x, m_origin.y + dy};
+            m_buffer.present(m_wnd, nullptr, &origin, alpha);
+        });
+        return true;
+    }
+
+    // 淡出那段時間滑鼠穿過去（點得到底下的裝置顯示，可以馬上再打開）
+    void set_click_through(bool on)
+    {
+        const auto style = GetWindowLongPtr(m_wnd, GWL_EXSTYLE);
+        const auto wanted = on ? (style | WS_EX_TRANSPARENT) : (style & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT));
+        if (wanted != style)
+            SetWindowLongPtr(m_wnd, GWL_EXSTYLE, wanted);
     }
 
     // 排版：算每一列的位置與整個視窗的位置、大小
@@ -760,7 +797,9 @@ private:
         const Gdiplus::FontFamily icon_family(L"Segoe MDL2 Assets");
         const Gdiplus::Font icon_font(&icon_family, dip_f(12), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
-        present_layered(m_wnd, &m_origin, m_width, m_height, [&](Gdiplus::Graphics& g) {
+        if (!m_buffer.ensure(m_width, m_height))
+            return;
+        nocturne_layered::paint(m_buffer, [&](Gdiplus::Graphics& g) {
             const auto shadow = static_cast<float>(m_shadow);
             draw_panel_body(g,
                 Gdiplus::RectF(shadow, shadow, static_cast<float>(m_body_w), static_cast<float>(m_body_h)), m_shadow);
@@ -825,6 +864,7 @@ private:
                 g.DrawString(item.name.c_str(), -1, &name_font, name_rect, &left, &name_brush);
             }
         });
+        m_motion.repaint();
     }
 
     // 視窗座標（用了滑鼠捕捉，點到視窗外面時座標可能是負的）→ 第幾列；不在任何一列上傳回 npos
@@ -857,12 +897,22 @@ private:
 
     void hide(bool notify)
     {
-        if (!m_wnd || !IsWindowVisible(m_wnd))
+        if (!m_wnd || !IsWindowVisible(m_wnd) || m_motion.closing())
             return;
 
         if (GetCapture() == m_wnd)
             ReleaseCapture();
-        ShowWindow(m_wnd, SW_HIDE);
+        m_dismiss_pending = false;
+        m_pressed = npos;
+        // 淡出＋沉回裝置顯示，跑完才真的藏起來（Windows 動畫效果關掉時這裡就藏了）
+        m_motion.close();
+        if (IsWindowVisible(m_wnd)) {
+            // 原本一藏起來，系統就把「使用中」還給主視窗；現在視窗還要淡一下，先自己還，
+            // 淡出這段時間的按鍵才會送到主視窗。是切到別的程式才關的（清單已經不是前景）就不搶回來
+            set_click_through(true);
+            if (GetForegroundWindow() == m_wnd && m_owner)
+                SetForegroundWindow(m_owner);
+        }
 
         m_items.clear();
         m_on_choose = nullptr;
@@ -884,6 +934,26 @@ private:
 
     LRESULT on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     {
+        if (m_motion.on_message(msg))
+            return 0;
+
+        // 淡出中：清單已經關了，滑鼠、鍵盤都不理（m_items 也清掉了）
+        if (m_motion.closing()) {
+            switch (msg) {
+            case WM_MOUSEMOVE:
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONUP:
+            case WM_RBUTTONDOWN:
+            case WM_RBUTTONUP:
+            case WM_MBUTTONDOWN:
+            case WM_MBUTTONUP:
+            case WM_KEYDOWN:
+                return 0;
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
+            }
+        }
+
         switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_ACTIVATE;
@@ -975,6 +1045,8 @@ private:
     int m_width{};
     int m_height{};
     POINT m_origin{};
+    nocturne_layered::Buffer m_buffer;
+    nocturne_popup_motion::Motion m_motion;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
