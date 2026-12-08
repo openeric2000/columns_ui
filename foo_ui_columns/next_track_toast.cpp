@@ -8,8 +8,12 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 #include "next_track_toast.h"
+#if __has_include("nocturne_build_info.h")
+#include "nocturne_build_info.h"
+#endif
 #include "font_utils.h"
 #include "menu_items.h"
 #include "nocturne_segment.h"
@@ -440,26 +444,51 @@ OrderKind get_order_kind(const service_ptr_t<playlist_manager>& playlists)
     }
 }
 
-// 播放跟隨游標：這首歌播放期間，使用者在哪份（不是播放中的）清單移過游標；換歌時清掉，pfc_infinite＝沒移過。
-// 只在主執行緒讀寫（清單回呼、計時器）
-size_t g_cursor_moved_playlist = pfc_infinite;
+// 每份清單上次播到哪一列（清單索引 → 那一列與那首歌）。核心自己有記但沒有 API 可讀，所以換歌時自己記；
+// 清單新增、刪除、重排時索引會錯位，整個清掉。只在主執行緒讀寫（清單與播放回呼、計時器）
+struct LastPlayed {
+    size_t item{};
+    metadb_handle_ptr handle;
+};
+std::unordered_map<size_t, LastPlayed> g_last_played;
 
-// 播放跟隨游標、而且目前顯示的清單不是播放中那份時，核心播完看的是目前顯示那份清單的游標
-// （2026-12-08 使用者錄了三支影片證實）：
-// - 這首播放期間在那份清單點過某首：接那首
-// - 沒點過，只是切過去（反白是更早留下的）：接游標的下一列
-// 沒有游標時接第一列（推測，比照 2026-11-05 同一份清單沒反白時核心接第一首）
+// 那份清單上次播到的是現在的第幾列（清單內容變過就用那首歌找）；沒記錄或找不到傳回 pfc_infinite
+size_t last_played_item(const service_ptr_t<playlist_manager>& playlists, size_t playlist)
+{
+    const auto found = g_last_played.find(playlist);
+    if (found == g_last_played.end())
+        return pfc_infinite;
+
+    metadb_handle_ptr handle;
+    if (playlists->playlist_get_item_handle(handle, playlist, found->second.item) && handle == found->second.handle)
+        return found->second.item;
+
+    pfc::list_t<metadb_handle_ptr> items;
+    playlists->playlist_get_all_items(playlist, items);
+    return items.find_item(found->second.handle);
+}
+
+// 播放跟隨游標、而且目前顯示的清單不是播放中那份時，核心播完看的是目前顯示那份清單的游標。
+// 2026-12-08 使用者錄了三支影片，再用開發版的自我測試（Help/NocturneSelfTestNextTrack）逐項證實：
+// - 游標停在那份清單上次播到的那首：接它的下一列（切過去沒點、反白是上次播的那首）
+// - 游標停在別首：接游標那首（不管是播放中點的，還是更早就停在那裡）
+// - 沒有游標：接上次播到那首的下一列；那份清單沒播過時接第一列（推測，自我測試裡核心一定有播放紀錄）
+// 限制：fb2k 剛開起來時還沒有記錄，游標停在上次播的那首會被當成「別首」（推測）
 std::optional<NextTrack> resolve_in_active_playlist(
     const service_ptr_t<playlist_manager>& playlists, size_t playlist, OrderKind order)
 {
     const auto count = playlists->playlist_get_item_count(playlist);
-    const auto focus = playlists->playlist_get_focus_item(playlist);
+    auto focus = playlists->playlist_get_focus_item(playlist);
+    if (focus >= count)
+        focus = pfc_infinite;
+    const auto last = last_played_item(playlists, playlist);
 
     size_t next = 0;
-    if (focus != pfc_infinite && focus < count && g_cursor_moved_playlist == playlist) {
+    if (focus != pfc_infinite && focus != last) {
         next = focus;
     } else {
-        next = focus == pfc_infinite ? 0 : focus + 1;
+        const auto base = focus != pfc_infinite ? focus : last;
+        next = base == pfc_infinite ? 0 : base + 1;
         if (next >= count) {
             if (order != OrderKind::repeat_playlist || count == 0)
                 return {};
@@ -1658,24 +1687,31 @@ void Controller::tick()
     }
 }
 
-// 游標移動、切換清單：記下「這首播放期間在哪份清單移過游標」，並馬上重算下一首（不等每秒一次的重算）
+// 游標移動、切換清單：馬上重算下一首（不等每秒一次的重算）。清單新增、刪除、重排：清單索引錯位，「上次播到哪」整個清掉
 class CursorCallback : public playlist_callback_impl_base {
 public:
-    CursorCallback() : playlist_callback_impl_base(flag_on_item_focus_change | flag_on_playlist_activate) {}
-
-    void on_item_focus_change(size_t playlist, size_t, size_t to) override
+    CursorCallback()
+        : playlist_callback_impl_base(flag_on_item_focus_change | flag_on_playlist_activate | flag_on_playlist_created
+              | flag_on_playlists_removed | flag_on_playlists_reorder)
     {
-        // 播放中那份清單的游標移動（Cursor follows playback 換歌時跟過去、orphan_playback 代移）不算
-        if (to != pfc_infinite && playlist != playlist_manager::get()->get_playing_playlist())
-            g_cursor_moved_playlist = playlist;
+    }
+
+    void on_item_focus_change(size_t, size_t, size_t) override { invalidate(); }
+    void on_playlist_activate(size_t, size_t) override { invalidate(); }
+    void on_playlist_created(size_t, const char*, size_t) override { forget(); }
+    void on_playlists_removed(const bit_array&, size_t, size_t) override { forget(); }
+    void on_playlists_reorder(const size_t*, size_t) override { forget(); }
+
+private:
+    static void invalidate()
+    {
         if (g_alive)
             controller().invalidate_next();
     }
-
-    void on_playlist_activate(size_t, size_t) override
+    static void forget()
     {
-        if (g_alive)
-            controller().invalidate_next();
+        g_last_played.clear();
+        invalidate();
     }
 };
 
@@ -1717,7 +1753,26 @@ public:
 
     void on_playback_new_track(metadb_handle_ptr track) override
     {
-        g_cursor_moved_playlist = pfc_infinite;
+        // 記下「這份清單上次播到哪」。換歌回呼當下核心可能還沒更新正在播的位置，排到主執行緒稍後再讀；
+        // 讀不到（正在播的那首不在清單裡）就在播放中那份清單用歌找
+        fb2k::inMainThread([track] {
+            const auto api = playlist_manager::get();
+            size_t playlist{};
+            size_t item{};
+            if (!api->get_playing_item_location(&playlist, &item)) {
+                playlist = api->get_playing_playlist();
+                if (playlist == pfc_infinite)
+                    return;
+                pfc::list_t<metadb_handle_ptr> items;
+                api->playlist_get_all_items(playlist, items);
+                item = items.find_item(track);
+                if (item == pfc_infinite)
+                    return;
+            }
+            g_last_played[playlist] = LastPlayed{item, track};
+            if (g_alive)
+                controller().invalidate_next();
+        });
         if (g_alive)
             controller().on_new_track();
     }
@@ -1755,5 +1810,401 @@ void when_gdiplus_fonts_ready(std::function<void()> callback)
     else
         font_warm_up::callbacks.push_back(std::move(callback));
 }
+
+#ifdef NOCTURNE_BUILD_DEV
+// ===== 自我測試（只在開發版，2026-12-08）：下一首預告 vs 核心實際接的歌 =====
+// 觸發：主選單 Help/NocturneSelfTestNextTrack（命令列 /command:NocturneSelfTestNextTrack）。
+// 拿 <profile>\nocturne-selftest\A、B 兩個資料夾裡的 .wav 建兩份暫時清單，每個情境：
+// 從 A 第 1 首開始播 → 照情境切清單／移游標 → 記下預告（predict_next_track）→ 跳到曲末前 2 秒 →
+// 換歌時記下核心實際接的那首，兩者相同才算過。結果寫到 <profile>\nocturne_selftest_next.txt（ASCII），
+// 跑完刪掉暫時清單、切回原本的清單。只用 API 操作，不動滑鼠；測試腳本 tools\pb_test\next_track_selftest.ps1
+namespace {
+namespace selftest {
+
+constexpr double tail_seconds = 2.0;
+constexpr double timeout_seconds = 10.0;
+constexpr char playlist_a_name[] = "~selftest A";
+constexpr char playlist_b_name[] = "~selftest B";
+
+// 幾秒後在主執行緒做（SDK 的 fb2k::callLater 要 FOOBAR2020，這裡沒開）
+void call_later(double seconds, std::function<void()> func)
+{
+    std::thread([seconds, func = std::move(func)]() mutable {
+        std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+        fb2k::inMainThread(std::move(func));
+    }).detach();
+}
+
+// 情境：run_scenario 在開始播之前擺好 B 的游標，act 在播放中做；model 是推出來的核心行為（只當參考，判定看預告＝實際）。
+// 情境依序跑，B「上次播到哪」接著上一個情境的結果，所以順序不能換。
+// 2026-12-08 前兩輪：沒有游標時核心接 B 上次播到那首（B4）的下一首（B5）；游標 B2、上次播到 B5 時接 B2 本身，
+// 推翻了「這首播放期間有沒有點過」的說法，改成「游標是不是停在上次播到的那首」
+struct Scenario {
+    const char* name;
+    const char* model;
+};
+
+constexpr Scenario scenarios[] = {
+    {"stay_in_playing_list", "A2"}, // B 沒播過
+    {"click_in_other_list", "B3"}, // 點 B3（B 沒播過）→ 接 B3
+    {"switch_without_click", "B4"}, // 游標 B3＝上次播到 B3 → 接 B4
+    {"click_then_switch_back", "A2"}, // 點 B3 又切回 A → 照 A
+    {"switch_to_list_without_focus", "B5"}, // 沒有游標、上次播到 B4 → 接 B5
+    {"switch_focus_not_last_played", "B2"}, // 游標 B2、上次播到 B5 → 接 B2
+    {"click_last_played_in_other_list", "B3"}, // 點 B2＝上次播到 B2 → 接 B3（使用者第一次截圖：點 Loop 卻接 Present Day）
+};
+
+struct Run {
+    metadb_handle_list a_items;
+    metadb_handle_list b_items;
+    std::string original_active_name;
+    size_t scenario{};
+    std::string predicted;
+    std::string state;
+    std::string report;
+    int passed{};
+    int failed{};
+    unsigned generation{};
+    bool waiting{};
+};
+
+std::unique_ptr<Run> g_run;
+
+std::wstring profile_native()
+{
+    const pfc::string8 native = ::filesystem::g_get_native_path(core_api::get_profile_path());
+    return pfc::stringcvt::string_wide_from_utf8(native.c_str()).get_ptr();
+}
+
+void add_line(const std::string& text)
+{
+    if (g_run)
+        g_run->report += text + "\r\n";
+}
+
+void write_report(const std::string& text)
+{
+    const auto path = profile_native() + L"\\nocturne_selftest_next.txt";
+    wil::unique_hfile file(
+        CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!file)
+        return;
+    DWORD written{};
+    WriteFile(file.get(), text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+}
+
+metadb_handle_list load_folder(const std::wstring& folder)
+{
+    std::vector<std::wstring> names;
+    WIN32_FIND_DATAW data{};
+    const auto find = FindFirstFileW((folder + L"\\*.wav").c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            names.emplace_back(data.cFileName);
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    std::sort(names.begin(), names.end());
+
+    metadb_handle_list items;
+    for (const auto& name : names) {
+        const pfc::stringcvt::string_utf8_from_wide path((folder + L"\\" + name).c_str());
+        pfc::string8 location = "file://";
+        location << path.get_ptr();
+        metadb_handle_ptr handle;
+        metadb::get()->handle_create(handle, make_playable_location(location.c_str(), 0));
+        items.add_item(handle);
+    }
+    return items;
+}
+
+size_t find_playlist(const char* name)
+{
+    return playlist_manager::get()->find_playlist(name, pfc_infinite);
+}
+
+std::string label_of(const metadb_handle_ptr& handle)
+{
+    if (!g_run || handle.is_empty())
+        return "none";
+    if (const auto index = g_run->a_items.find_item(handle); index != pfc_infinite)
+        return fmt::format("A{}", index + 1);
+    if (const auto index = g_run->b_items.find_item(handle); index != pfc_infinite)
+        return fmt::format("B{}", index + 1);
+    return "other";
+}
+
+void focus_single(size_t playlist, size_t item)
+{
+    const auto api = playlist_manager::get();
+    api->playlist_clear_selection(playlist);
+    if (item != pfc_infinite)
+        api->playlist_set_selection_single(playlist, item, true);
+    api->playlist_set_focus_item(playlist, item);
+}
+
+void run_scenario();
+void next_scenario();
+
+// 換歌了：記下核心實際接的那首
+class SelfTestPlayCallback : public play_callback_impl_base {
+public:
+    SelfTestPlayCallback() : play_callback_impl_base(flag_on_playback_new_track) {}
+
+    void on_playback_new_track(metadb_handle_ptr track) override
+    {
+        if (!g_run || !g_run->waiting)
+            return;
+        g_run->waiting = false;
+
+        const auto& scenario = scenarios[g_run->scenario];
+        const auto actual = label_of(track);
+        const bool pass = actual == g_run->predicted;
+        (pass ? g_run->passed : g_run->failed)++;
+        add_line(fmt::format("{:<30} predicted={:<5} actual={:<5} model={:<4} {:<4}  {}", scenario.name,
+            g_run->predicted, actual, scenario.model, pass ? "PASS" : "FAIL", g_run->state));
+        call_later(0.3, next_scenario);
+    }
+};
+
+std::unique_ptr<SelfTestPlayCallback> g_play_callback;
+
+void finish()
+{
+    if (!g_run)
+        return;
+
+    playback_control::get()->stop();
+    const auto api = playlist_manager::get();
+    for (const auto* name : {playlist_b_name, playlist_a_name}) {
+        if (const auto index = find_playlist(name); index != pfc_infinite)
+            api->remove_playlist(index);
+    }
+    if (const auto index = find_playlist(g_run->original_active_name.c_str()); index != pfc_infinite)
+        api->set_active_playlist(index);
+
+    add_line(fmt::format("DONE passed={} failed={}", g_run->passed, g_run->failed));
+    write_report(g_run->report);
+    g_run.reset();
+    g_play_callback.reset();
+}
+
+void next_scenario()
+{
+    if (!g_run)
+        return;
+    ++g_run->scenario;
+    playback_control::get()->stop();
+    call_later(0.8, run_scenario);
+}
+
+void seek_to_tail()
+{
+    if (!g_run)
+        return;
+
+    const auto playback = playback_control::get();
+    metadb_handle_ptr now_playing;
+    if (!playback->get_now_playing(now_playing)) {
+        add_line(fmt::format("{:<30} SETUP FAIL (not playing)", scenarios[g_run->scenario].name));
+        ++g_run->failed;
+        next_scenario();
+        return;
+    }
+
+    g_run->predicted = label_of(predict_next_track(now_playing));
+    {
+        // 記錄當下的狀態：目前顯示哪份清單、B 的游標在哪
+        const auto api = playlist_manager::get();
+        const auto b = find_playlist(playlist_b_name);
+        const auto focus = b == pfc_infinite ? pfc_infinite : api->playlist_get_focus_item(b);
+        const auto last = b == pfc_infinite ? pfc_infinite : last_played_item(api, b);
+        g_run->state = fmt::format("active={} focusB={} lastB={}", api->get_active_playlist() == b ? "B" : "A",
+            focus == pfc_infinite ? std::string("none") : fmt::format("B{}", focus + 1),
+            last == pfc_infinite ? std::string("none") : fmt::format("B{}", last + 1));
+    }
+    g_run->waiting = true;
+    const auto generation = ++g_run->generation;
+    playback->playback_seek(std::max(0.0, playback->playback_get_length() - tail_seconds));
+
+    call_later(timeout_seconds, [generation] {
+        if (!g_run || !g_run->waiting || g_run->generation != generation)
+            return;
+        g_run->waiting = false;
+        ++g_run->failed;
+        add_line(fmt::format("{:<30} predicted={:<5} TIMEOUT (no new track)", scenarios[g_run->scenario].name,
+            g_run->predicted));
+        next_scenario();
+    });
+}
+
+// 播放中的操作（模擬使用者切分頁、點歌）
+void act()
+{
+    if (!g_run)
+        return;
+
+    const auto api = playlist_manager::get();
+    const auto a = find_playlist(playlist_a_name);
+    const auto b = find_playlist(playlist_b_name);
+
+    metadb_handle_ptr now_playing;
+    if (!playback_control::get()->get_now_playing(now_playing) || label_of(now_playing) != "A1") {
+        add_line(fmt::format("{:<30} SETUP FAIL (playing {})", scenarios[g_run->scenario].name, label_of(now_playing)));
+        ++g_run->failed;
+        next_scenario();
+        return;
+    }
+
+    switch (g_run->scenario) {
+    case 0:
+        break;
+    case 1:
+        api->set_active_playlist(b);
+        focus_single(b, 2);
+        break;
+    case 6:
+        api->set_active_playlist(b);
+        focus_single(b, 1);
+        break;
+    case 2:
+    case 4:
+    case 5:
+        api->set_active_playlist(b);
+        break;
+    case 3:
+        api->set_active_playlist(b);
+        focus_single(b, 2);
+        api->set_active_playlist(a);
+        break;
+    default:
+        break;
+    }
+
+    // 讓清單回呼、預告重算跑完再記
+    call_later(0.6, seek_to_tail);
+}
+
+void run_scenario()
+{
+    if (!g_run)
+        return;
+    if (g_run->scenario >= std::size(scenarios)) {
+        finish();
+        return;
+    }
+
+    const auto api = playlist_manager::get();
+    const auto a = find_playlist(playlist_a_name);
+    const auto b = find_playlist(playlist_b_name);
+    if (a == pfc_infinite || b == pfc_infinite) {
+        add_line("ABORT: test playlists are gone");
+        finish();
+        return;
+    }
+
+    // 開始播之前：B 的游標先放第 1 首；「沒點就切過去」放第 3 首（更早留下的反白）；「沒有游標」拿掉
+    switch (g_run->scenario) {
+    case 2:
+        focus_single(b, 2);
+        break;
+    case 4:
+        focus_single(b, pfc_infinite);
+        break;
+    case 5:
+        focus_single(b, 1);
+        break;
+    default:
+        focus_single(b, 0);
+        break;
+    }
+
+    api->set_active_playlist(a);
+    focus_single(a, 0);
+    api->playlist_execute_default_action(a, 0);
+    call_later(1.2, act);
+}
+
+void start()
+{
+    if (g_run)
+        return;
+
+    const auto api = playlist_manager::get();
+    const auto root = profile_native() + L"\\nocturne-selftest";
+
+    g_run = std::make_unique<Run>();
+    g_run->a_items = load_folder(root + L"\\A");
+    g_run->b_items = load_folder(root + L"\\B");
+    add_line(fmt::format("next track self-test  A={} B={} follows_cursor={} order={}", g_run->a_items.get_count(),
+        g_run->b_items.get_count(),
+        config_object::g_get_data_bool_simple(standard_config_objects::bool_playback_follows_cursor, false) ? 1 : 0,
+        api->playback_order_get_name(api->playback_order_get_active())));
+
+    if (g_run->a_items.get_count() < 2 || g_run->b_items.get_count() < 5) {
+        add_line("ABORT: need at least 2 wav files in A and 5 in B");
+        add_line("DONE passed=0 failed=1");
+        write_report(g_run->report);
+        g_run.reset();
+        return;
+    }
+
+    if (const auto active = api->get_active_playlist(); active != pfc_infinite) {
+        pfc::string8 name;
+        api->playlist_get_name(active, name);
+        g_run->original_active_name = name.c_str();
+    }
+
+    playback_control::get()->stop();
+    for (const auto* name : {playlist_b_name, playlist_a_name}) {
+        if (const auto index = find_playlist(name); index != pfc_infinite)
+            api->remove_playlist(index);
+    }
+    const auto a = api->create_playlist(playlist_a_name, pfc_infinite, pfc_infinite);
+    api->playlist_add_items(a, g_run->a_items, bit_array_false());
+    const auto b = api->create_playlist(playlist_b_name, pfc_infinite, pfc_infinite);
+    api->playlist_add_items(b, g_run->b_items, bit_array_false());
+
+    g_play_callback = std::make_unique<SelfTestPlayCallback>();
+    call_later(0.5, run_scenario);
+}
+
+class SelfTestCommand : public mainmenu_commands {
+public:
+    uint32_t get_command_count() override { return 1; }
+    GUID get_command(uint32_t) override
+    {
+        return GUID{0x6b0e3f52, 0x91c4, 0x4d7a, {0x8e, 0x26, 0x3f, 0xa1, 0x57, 0xc9, 0x0d, 0x84}};
+    }
+    void get_name(uint32_t, pfc::string_base& out) override { out = "NocturneSelfTestNextTrack"; }
+    bool get_description(uint32_t, pfc::string_base& out) override
+    {
+        out = "Development build only: checks the up-next prediction against the track the core actually plays.";
+        return true;
+    }
+    GUID get_parent() override { return mainmenu_groups::help; }
+    uint32_t get_sort_priority() override { return sort_priority_last; }
+    void execute(uint32_t, service_ptr_t<service_base>) override
+    {
+        fb2k::inMainThread([] { start(); });
+    }
+};
+
+mainmenu_commands_factory_t<SelfTestCommand> self_test_command;
+
+class SelfTestInitQuit : public initquit {
+public:
+    void on_quit() override
+    {
+        g_play_callback.reset();
+        g_run.reset();
+    }
+};
+
+initquit_factory_t<SelfTestInitQuit> self_test_initquit;
+
+} // namespace selftest
+} // namespace
+#endif
 
 } // namespace cui::next_track_toast
