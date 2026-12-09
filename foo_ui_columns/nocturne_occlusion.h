@@ -16,6 +16,10 @@ namespace cui::nocturne_occlusion {
 // root（面板所在的最上層視窗）現在是不是看不到：縮到最小，或是主視窗被完全蓋住、已經進入暫停
 bool is_unseen(HWND root);
 
+// 有沒有靜態頁面墊著（暫停中，或剛恢復、還在等面板畫第一格）：放大圖片按鈕與 VU 錶／頻譜這時要藏起來，
+// 不然會壓在靜態頁面上（見 nocturne_static_page.h）
+bool hides_overlays();
+
 // 主視窗被啟用（點工作列、Alt+Tab 切回來）：暫停中就立刻恢復，不等下一次檢查
 void on_main_window_activated();
 

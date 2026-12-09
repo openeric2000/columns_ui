@@ -9,7 +9,10 @@
 #include "config_vars.h"
 #include "main_window.h"
 #include "nocturne_eslyric_overlay.h"
+#include "nocturne_static_page.h"
 #include "nocturne_text.h"
+#include "now_playing_cover_zoom.h"
+#include "now_playing_vu_meter.h"
 
 // 說明見 nocturne_occlusion.h
 
@@ -23,6 +26,10 @@ constexpr UINT check_interval_ms = 500;
 constexpr UINT paused_check_interval_ms = 100;
 // 連續蓋住這麼久才暫停：拖別的視窗經過 fb2k 上面不會觸發
 constexpr ULONGLONG cover_hold_ms = 2000;
+// 恢復時面板顯示回來之後，等這麼久才拿掉靜態頁面：讓 ESLyric 先畫好第一格（每秒 120 格，約 2～3 格的時間），切回來才不會先看到空白
+constexpr UINT page_remove_delay_ms = 40;
+// 然後靜態頁面用這麼久淡出（2026-12-10 使用者在預覽頁選的「封面對齊＋淡出 250 ms」）
+constexpr UINT page_fade_ms = 250;
 
 // 這一項每個版本都有（不是開發版專用）：判斷靠自己算，碰到沒看過的視窗類型誤判時可以關掉
 advconfig_checkbox_factory pause_when_covered(nocturne_text::occlusion_pause_name,
@@ -36,6 +43,10 @@ bool g_paused{};
 std::optional<ULONGLONG> g_covered_since;
 // 暫停時由這裡藏起來的 ESLyric 面板；恢復時只顯示這些，原本就藏著的不動
 std::vector<HWND> g_hidden;
+// 墊在藏起來的面板原位的靜態頁面（nocturne_static_page）：面板 → 頁面
+std::vector<std::pair<HWND, HWND>> g_pages;
+// 恢復後等著拿掉靜態頁面的計時器（見 page_remove_delay_ms）
+UINT_PTR g_remove_timer{};
 
 // fb2k 是「系統 DPI 感知」：別台螢幕上的視窗，GetWindowRect 給的是換算過的座標，DWM 給的外框卻是實際像素，
 // 兩種混著算會錯。檢查的這一小段把這條執行緒切成「每台螢幕各自感知」，所有座標都變成實際像素
@@ -198,7 +209,27 @@ bool is_eslyric_panel(HWND wnd)
     return strcmp(name, nocturne_eslyric_overlay::eslyric_window_class) == 0;
 }
 
-// 把主視窗裡還顯示著的 ESLyric 面板藏起來，記下是自己藏的
+// 這個面板有沒有墊著靜態頁面
+bool has_page(HWND panel)
+{
+    return std::ranges::find(g_pages, panel, &std::pair<HWND, HWND>::first) != g_pages.end();
+}
+
+// 靜態頁面全部拿掉
+void destroy_pages()
+{
+    if (g_remove_timer) {
+        KillTimer(nullptr, g_remove_timer);
+        g_remove_timer = 0;
+    }
+    for (const auto& [panel, page] : std::exchange(g_pages, {})) {
+        if (IsWindow(page))
+            DestroyWindow(page);
+    }
+}
+
+// 把主視窗裡還顯示著的 ESLyric 面板藏起來，記下是自己藏的。藏之前先在原位墊一頁靜態頁面，
+// 預覽桌面、工作列縮圖、Alt+Tab 看到的才不是空白（2026-12-09 使用者截圖）
 void hide_eslyric_panels(HWND main)
 {
     EnumChildWindows(
@@ -206,6 +237,10 @@ void hide_eslyric_panels(HWND main)
         [](HWND child, LPARAM) -> BOOL {
             if (!(GetWindowLongPtr(child, GWL_STYLE) & WS_VISIBLE) || !is_eslyric_panel(child))
                 return TRUE;
+            if (!has_page(child)) {
+                if (const auto page = nocturne_static_page::create_over(child))
+                    g_pages.emplace_back(child, page);
+            }
             ShowWindow(child, SW_HIDE);
             if (std::ranges::find(g_hidden, child) == g_hidden.end())
                 g_hidden.push_back(child);
@@ -230,6 +265,17 @@ void keep_eslyric_panels_hidden(HWND main)
             ShowWindow(wnd, SW_HIDE);
     }
 
+    // 靜態頁面：面板不在了就拿掉那一頁（通常已經跟著面板的容器一起被銷毀），還在的跟著面板搬
+    std::erase_if(g_pages, [](const std::pair<HWND, HWND>& entry) {
+        if (IsWindow(entry.first) && IsWindow(entry.second))
+            return false;
+        if (IsWindow(entry.second))
+            DestroyWindow(entry.second);
+        return true;
+    });
+    for (const auto& [panel, page] : g_pages)
+        nocturne_static_page::follow(page, panel);
+
     if (rebuilt)
         hide_eslyric_panels(main);
 }
@@ -244,17 +290,49 @@ void set_interval(UINT interval_ms)
     g_interval = interval_ms;
 }
 
+// 放大圖片按鈕與 VU 錶／頻譜是疊在面板上面的子視窗：有靜態頁面時藏起來（不然會壓在靜態頁面上），拿掉後照原本的規則重排
+void relayout_overlays()
+{
+    cover_zoom::refresh_layouts();
+    vu_meter::refresh_layouts();
+}
+
 void pause(HWND main)
 {
+    // 上一次恢復時還沒拿掉的靜態頁面先拿掉，下面重新墊
+    destroy_pages();
     g_paused = true;
     hide_eslyric_panels(main);
+    relayout_overlays();
     set_interval(paused_check_interval_ms);
 #if defined(NOCTURNE_BUILD_DEV)
     console::print(fmt::format("[Nocturne] occlusion: paused ({} panel(s) hidden)", g_hidden.size()).c_str());
 #endif
 }
 
-void resume()
+// 恢復後拿掉靜態頁面：交給頁面自己淡出、淡完銷毀；這裡馬上把它們從清單拿掉，放大按鈕與 VU 錶照常回來
+void fade_out_pages()
+{
+    if (g_remove_timer) {
+        KillTimer(nullptr, g_remove_timer);
+        g_remove_timer = 0;
+    }
+    for (const auto& [panel, page] : std::exchange(g_pages, {}))
+        nocturne_static_page::fade_out(page, page_fade_ms);
+}
+
+void CALLBACK on_remove_timer(HWND, UINT, UINT_PTR, DWORD) noexcept
+{
+    try {
+        fade_out_pages();
+        if (g_alive)
+            relayout_overlays();
+    } catch (...) {
+    }
+}
+
+// immediate：fb2k 結束時直接拿掉靜態頁面，不等面板畫第一格
+void resume(bool immediate = false)
 {
     if (!g_paused)
         return;
@@ -262,12 +340,20 @@ void resume()
     g_paused = false;
     g_covered_since.reset();
 
-    // 顯示回來但不搶焦點
+    // 顯示回來但不搶焦點。靜態頁面還在最上面，面板在底下畫好第一格之後才拿掉
     for (const auto wnd : g_hidden) {
         if (IsWindow(wnd))
             ShowWindow(wnd, SW_SHOWNA);
     }
     g_hidden.clear();
+
+    if (immediate || g_pages.empty()) {
+        destroy_pages();
+        if (!immediate)
+            relayout_overlays();
+    } else {
+        g_remove_timer = SetTimer(nullptr, g_remove_timer, page_remove_delay_ms, on_remove_timer);
+    }
     set_interval(check_interval_ms);
 #if defined(NOCTURNE_BUILD_DEV)
     console::print("[Nocturne] occlusion: resumed");
@@ -317,7 +403,8 @@ public:
     void on_quit() override
     {
         // 還在暫停就先把面板顯示回來，免得帶著藏起來的狀態收尾
-        resume();
+        resume(true);
+        destroy_pages();
         if (g_timer)
             KillTimer(nullptr, g_timer);
         g_timer = 0;
@@ -332,6 +419,11 @@ initquit_factory_t<OcclusionInitQuit> occlusion_initquit;
 bool is_unseen(HWND root)
 {
     return IsIconic(root) || (g_paused && root == main_window.get_wnd());
+}
+
+bool hides_overlays()
+{
+    return !g_pages.empty();
 }
 
 void on_main_window_activated()

@@ -9,6 +9,7 @@
 #include "nocturne_common.h"
 #include "nocturne_layered.h"
 #include "nocturne_eslyric_overlay.h"
+#include "nocturne_occlusion.h"
 #include "nocturne_text.h"
 #include "splitter.h"
 
@@ -417,6 +418,10 @@ private:
     RECT compute_layout() const
     {
         if (m_bar_rect.right <= m_bar_rect.left)
+            return {};
+
+        // 主視窗被蓋住、墊著靜態頁面時藏起來（2026-12-09，nocturne_occlusion）
+        if (nocturne_occlusion::hides_overlays())
             return {};
 
         // 展開頁完全展開（動畫與截圖都結束）才顯示；收合、動畫中都藏起來

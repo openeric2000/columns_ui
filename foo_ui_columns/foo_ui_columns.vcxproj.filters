@@ -259,6 +259,9 @@
     <ClCompile Include="nocturne_occlusion.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
+    <ClCompile Include="nocturne_static_page.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
     <ClCompile Include="eslyric_context_menu.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
@@ -1152,6 +1155,9 @@
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="nocturne_occlusion.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_static_page.h">
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="nocturne_layered.h">
