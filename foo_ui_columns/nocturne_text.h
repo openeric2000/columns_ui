@@ -248,6 +248,9 @@ inline constexpr char failures_message[] = "\n\nThese files were not updated. Pl
 // ESLyric 右鍵選單：不常用的項目收進這個子選單（eslyric_context_menu.cpp）
 inline constexpr wchar_t eslyric_menu_more[] = L"More";
 
+// 進階設定（Preferences → Advanced → Display → Columns UI）：主視窗被完全蓋住時暫停繪製（nocturne_occlusion.cpp）
+inline constexpr char occlusion_pause_name[] = "Nocturne: pause drawing while the window is completely covered";
+
 #else
 
 // 選單（View/Layout）
@@ -474,6 +477,9 @@ inline constexpr char failures_message[] = "\n\n下面的檔案沒有換到，�
 
 // ESLyric 右鍵選單：不常用的項目收進這個子選單（eslyric_context_menu.cpp）
 inline constexpr wchar_t eslyric_menu_more[] = L"更多";
+
+// 進階設定（Preferences → Advanced → Display → Columns UI）：主視窗被完全蓋住時暫停繪製（nocturne_occlusion.cpp）
+inline constexpr char occlusion_pause_name[] = "Nocturne：視窗被完全蓋住時暫停繪製";
 
 #endif
 

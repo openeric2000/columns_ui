@@ -18,6 +18,7 @@
 #include "now_playing_dsd_source.h"
 #include "menu_items.h"
 #include "next_track_toast.h"
+#include "nocturne_occlusion.h"
 #include "nocturne_segment.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
@@ -4468,7 +4469,7 @@ void apply_layout(HWND wnd, bool instant = false)
         SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetTimer(wnd, frame_timer_id, frame_interval(), nullptr);
         // 時脈在 WM_SHOWWINDOW 藏起來時停了，直接開回來，不等放慢的計時器
-        if (vsync_wanted() && !IsIconic(GetAncestor(wnd, GA_ROOT)))
+        if (vsync_wanted() && !nocturne_occlusion::is_unseen(GetAncestor(wnd, GA_ROOT)))
             state->clock.ensure(wnd, frame_clock_every());
         // 剛切到 VU 模式時，背景可能還在交叉淡化、或封面虛化圖還沒換好，過一下再截兩次
         schedule_recapture(wnd);
@@ -4485,7 +4486,7 @@ void recapture(HWND wnd)
     auto* state = state_of(wnd);
     if (!state || !IsWindowVisible(wnd))
         return;
-    if (IsIconic(GetAncestor(wnd, GA_ROOT))) {
+    if (nocturne_occlusion::is_unseen(GetAncestor(wnd, GA_ROOT))) {
         state->recapture_pending = true;
         return;
     }
@@ -4516,8 +4517,9 @@ void on_frame(HWND wnd, State& state, bool from_clock)
         return;
     }
     // 最小化時看不到：時脈停掉、計時器放慢、不算也不畫（別處重設成 frame_interval() 的話這裡會再放慢）。
-    // 還原後第一格回到 frame_interval()；指針的 dt 最多算 0.1 秒，不會一下甩太遠
-    if (IsIconic(GetAncestor(wnd, GA_ROOT))) {
+    // 還原後第一格回到 frame_interval()；指針的 dt 最多算 0.1 秒，不會一下甩太遠。
+    // 2026-12-09：主視窗被別的視窗完全蓋住時也一樣（nocturne_occlusion）
+    if (nocturne_occlusion::is_unseen(GetAncestor(wnd, GA_ROOT))) {
         state.clock.stop();
         SetTimer(wnd, frame_timer_id, minimized_interval_ms, nullptr);
         state.minimized_slow = true;
