@@ -6,6 +6,7 @@
 #include "get_msg_hook.h"
 #include "main_window.h"
 #include "menu_button.h"
+#include "nocturne_occlusion.h"
 #include "panel_utils.h"
 #include "rebar.h"
 #include "status_bar.h"
@@ -296,6 +297,9 @@ LRESULT cui::MainWindow::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         if (state != WA_INACTIVE) {
+            // 自編版新增：被蓋住而暫停繪製時，切回來要立刻恢復（先把藏起來的面板顯示回來，下面才還原焦點）
+            nocturne_occlusion::on_main_window_activated();
+
             if (!GetFocus() && !IsIconic(wnd))
                 set_or_restore_focus();
             return 0;
