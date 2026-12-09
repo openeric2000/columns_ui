@@ -4436,7 +4436,8 @@ void apply_layout(HWND wnd, bool instant = false)
     const auto style
         = content && content->combined && !content->spectrum && cached_style() == Style::round ? Style::box : cached_style();
     const auto target = compute_window_rect(state->bar_rect, style);
-    if (IsRectEmpty(&target) || !content) {
+    // 主視窗被蓋住、墊著靜態頁面時也藏起來（2026-12-09，nocturne_occlusion）
+    if (IsRectEmpty(&target) || !content || nocturne_occlusion::hides_overlays()) {
         if (const auto& open_picker = picker::current(); open_picker && open_picker->meter == wnd)
             picker::close();
         if (IsWindowVisible(wnd)) {
@@ -4884,7 +4885,7 @@ HDWP defer_layout(HDWP dwp, HWND wnd, const RECT& bar_rect)
     state->bar_rect = bar_rect;
     const auto target = compute_window_rect(bar_rect, cached_style());
 
-    if (IsRectEmpty(&target)) {
+    if (IsRectEmpty(&target) || nocturne_occlusion::hides_overlays()) {
         if (IsWindowVisible(wnd))
             return DeferWindowPos(
                 dwp, wnd, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
