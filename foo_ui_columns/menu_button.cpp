@@ -3,7 +3,11 @@
 #include "fallback_menu.h"
 #include "layout.h"
 #include "menu_button.h"
+#include "nocturne_layered.h"
+#include "nocturne_popup_motion.h"
+#include "nocturne_segment.h"
 #include "nocturne_text.h"
+#include "nocturne_tooltip.h"
 #include "ng_playlist/ng_playlist.h"
 
 // 自編版新增：主選單按鈕（☰）
@@ -17,6 +21,11 @@
 // - 2026-12-09「全部收合」左邊加文字按鈕「正在播放」：執行自編版 Album list 的主選單命令「回到正在播放的資料夾」
 //   樣式跟「全部收合」一樣，多一個滑過提示；沒在播時變淡、不能按（使用者從預覽選的）
 //   Album list 不是自編版（沒有那個命令）或面板窄到放不下時不顯示
+// - 2026-12-10「全部收合」改成「收合」（使用者提議，從預覽頁 mockups\collapse-hold-progress-preview.html 選樣式）：
+//   按一下收起樹最裡面那一層展開的資料夾；按住 0.5 秒全部收合（0.15 秒後按鈕底部出現一條往右長的底線，跑滿就收），
+//   全部收合時收之前的樹畫面蓋在上面 0.18 秒淡掉（E2）；按鈕寬度照舊用「全部收合」量，字置中
+// - 2026-12-10 三顆按鈕的滑過提示從 Windows 原生提示框改成 Nocturne 自己畫的（nocturne_tooltip::show_below），
+//   跟播放頁「隨機一首」「加入佇列」同一個樣子：按鈕正下方置中、圓角陰影、主題字型（使用者覺得原生的跟那邊不一樣很怪）
 
 namespace cui::panels::menu_button {
 
@@ -35,8 +44,9 @@ constexpr GUID playlist_tabs_font_guid{0x942c36a4, 0x4e28, 0x4cea, {0x96, 0x44, 
 
 // Segoe MDL2 Assets 的漢堡圖示（GlobalNavigationButton）
 constexpr wchar_t hamburger_glyph[] = L"\xE700";
-// 按鈕文字「全部收合」（中英兩套在 nocturne_text.h）
+// 按鈕文字「收合」（中英兩套在 nocturne_text.h）；寬度用「全部收合」量
 using nocturne_text::collapse_text;
+using nocturne_text::collapse_width_text;
 // 按鈕文字「正在播放」
 using nocturne_text::go_to_playing_text;
 // 以下尺寸單位是 DIP：☰ 的可點範圍是正方形、圖示置中；「收合」同高、寬度＝字寬＋左右留白；
@@ -50,6 +60,26 @@ constexpr int text_button_padding = 12;
 // 文字按鈕的字色：文字色往背景色混的比例。平常跟未選的分頁一樣；不能按時更淡（預覽定的 rgb(78,78,78)）
 constexpr double text_button_blend = 0.62;
 constexpr double text_button_disabled_blend = 0.21;
+// 滑過、按下的底色（文字色往背景色混的比例）
+constexpr double hot_fill_blend = 0.10;
+constexpr double pressed_fill_blend = 0.18;
+
+// 收合按住的時間（使用者 2026-12-10 從預覽定的，要調改這裡）：
+// 按住滿 hold_full_ms 全部收合；按住滿 hold_bar_delay_ms 才開始畫底線（快速連點時看不到底線），底線在 hold_full_ms 剛好跑滿
+constexpr auto hold_full_ms = 500.f;
+constexpr auto hold_bar_delay_ms = 150.f;
+// 底線：按鈕底部、高 2 DIP、文字亮色 241；放開、取消或全部收合之後 0.2 秒淡掉
+constexpr int hold_bar_height_dip = 2;
+constexpr BYTE hold_bar_grey = 241;
+constexpr auto hold_bar_fade_ms = 200.f;
+// 全部收合時，收之前的樹畫面蓋在上面淡掉多久（E2）
+constexpr auto tree_fade_ms = 180.f;
+// 滑過按鈕停多久出現提示（跟網頁面板的提示一樣）
+constexpr UINT tip_delay_ms = 500;
+
+constexpr UINT_PTR hold_timer_id = 1;
+constexpr UINT hold_timer_interval_ms = 15;
+constexpr UINT_PTR tip_timer_id = 2;
 
 enum class Button {
     none,
@@ -88,29 +118,75 @@ std::vector<HWND>& live_windows()
 // 底部細線：樹的上緣離頂排下緣多遠以內算「緊接在下面」（中間只隔一條分隔器）
 constexpr int divider_adjacent_dip = 12;
 
-// 把 item 和它後面的兄弟節點裡，展開中的都收合（子節點先收，重新展開時底下也是收合的）
+bool is_tree_item_expanded(HWND tree_wnd, HTREEITEM item)
+{
+    return (TreeView_GetItemState(tree_wnd, item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+}
+
+// 收合一個節點
 // Album list（reupen/album_list_panel）的節點展開狀態靠 TVN_ITEMEXPANDED 記錄、關閉時存起來，
 // 但程式送的 TVM_EXPAND 在節點展開過一次後就不會再發這個通知，所以收合後照它自己的格式補送一個；
 // 選取若在被收合的節點底下，會移到該節點，這種選取變更（TVC_UNKNOWN）Album list 不會送歌到播放清單
+void collapse_tree_item(HWND tree_wnd, HTREEITEM item)
+{
+    TreeView_Expand(tree_wnd, item, TVE_COLLAPSE);
+
+    NMTREEVIEW nmtv{};
+    nmtv.hdr.hwndFrom = tree_wnd;
+    nmtv.hdr.idFrom = gsl::narrow_cast<UINT_PTR>(GetDlgCtrlID(tree_wnd));
+    nmtv.hdr.code = TVN_ITEMEXPANDED;
+    nmtv.action = TVE_COLLAPSE;
+    nmtv.itemNew.mask = TVIF_HANDLE | TVIF_PARAM | TVIF_STATE;
+    nmtv.itemNew.hItem = item;
+    nmtv.itemNew.stateMask = TVIS_EXPANDED;
+    if (TreeView_GetItem(tree_wnd, &nmtv.itemNew))
+        SendMessage(GetParent(tree_wnd), WM_NOTIFY, nmtv.hdr.idFrom, reinterpret_cast<LPARAM>(&nmtv));
+}
+
+// 把 item 和它後面的兄弟節點裡，展開中的都收合（子節點先收，重新展開時底下也是收合的）
 void collapse_tree_items(HWND tree_wnd, HTREEITEM item)
 {
     for (; item; item = TreeView_GetNextSibling(tree_wnd, item)) {
-        if (!(TreeView_GetItemState(tree_wnd, item, TVIS_EXPANDED) & TVIS_EXPANDED))
+        if (!is_tree_item_expanded(tree_wnd, item))
             continue;
 
         collapse_tree_items(tree_wnd, TreeView_GetChild(tree_wnd, item));
-        TreeView_Expand(tree_wnd, item, TVE_COLLAPSE);
+        collapse_tree_item(tree_wnd, item);
+    }
+}
 
-        NMTREEVIEW nmtv{};
-        nmtv.hdr.hwndFrom = tree_wnd;
-        nmtv.hdr.idFrom = gsl::narrow_cast<UINT_PTR>(GetDlgCtrlID(tree_wnd));
-        nmtv.hdr.code = TVN_ITEMEXPANDED;
-        nmtv.action = TVE_COLLAPSE;
-        nmtv.itemNew.mask = TVIF_HANDLE | TVIF_PARAM | TVIF_STATE;
-        nmtv.itemNew.hItem = item;
-        nmtv.itemNew.stateMask = TVIS_EXPANDED;
-        if (TreeView_GetItem(tree_wnd, &nmtv.itemNew))
-            SendMessage(GetParent(tree_wnd), WM_NOTIFY, nmtv.hdr.idFrom, reinterpret_cast<LPARAM>(&nmtv));
+// 最上層從哪個節點開始算：最上層只有一個節點時，當成 Album list 的根節點（設定裡開了 show root node），根節點本身不收
+HTREEITEM first_collapsible_item(HWND tree_wnd)
+{
+    const auto root = TreeView_GetRoot(tree_wnd);
+    if (!root || TreeView_GetNextSibling(tree_wnd, root))
+        return root;
+    return TreeView_GetChild(tree_wnd, root);
+}
+
+// 展開中、而且底下真的有子節點（展開旗標掛在沒有子節點的節點上時，收了畫面也不會變，不算）
+bool is_open_with_children(HWND tree_wnd, HTREEITEM item)
+{
+    return is_tree_item_expanded(tree_wnd, item) && TreeView_GetChild(tree_wnd, item) != nullptr;
+}
+
+// 找「最裡面那一層」：自己展開、子節點都沒展開的節點（2026-12-10）
+// 只走進展開中的節點：祖先已經收起、自己還留著展開旗標的節點看不到，不能算，不然按下去畫面沒變
+void collect_innermost_open_items(HWND tree_wnd, HTREEITEM item, std::vector<HTREEITEM>& items)
+{
+    for (; item; item = TreeView_GetNextSibling(tree_wnd, item)) {
+        if (!is_open_with_children(tree_wnd, item))
+            continue;
+
+        const auto first_child = TreeView_GetChild(tree_wnd, item);
+        auto has_open_child = false;
+        for (auto child = first_child; child && !has_open_child; child = TreeView_GetNextSibling(tree_wnd, child))
+            has_open_child = is_open_with_children(tree_wnd, child);
+
+        if (has_open_child)
+            collect_innermost_open_items(tree_wnd, first_child, items);
+        else
+            items.push_back(item);
     }
 }
 
@@ -136,6 +212,168 @@ void collapse_tree_view(HWND tree_wnd)
     RedrawWindow(tree_wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
 }
 
+// 收起樹最裡面那一層展開的資料夾（2026-12-10，收合按一下）。不捲回最上面，捲動位置交給樹自己調
+void collapse_tree_one_level(HWND tree_wnd)
+{
+    std::vector<HTREEITEM> items;
+    collect_innermost_open_items(tree_wnd, first_collapsible_item(tree_wnd), items);
+    if (items.empty())
+        return;
+
+    SetWindowRedraw(tree_wnd, FALSE);
+    for (const auto item : items)
+        collapse_tree_item(tree_wnd, item);
+    SetWindowRedraw(tree_wnd, TRUE);
+    RedrawWindow(tree_wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+}
+
+// 全部收合時的淡出（2026-12-10，使用者從預覽選 E2：原本整棵樹一下就跳掉「太衝」）
+// 收合前把樹在螢幕上的畫面截下來，放進一個蓋在樹上面的分層視窗（不接受滑鼠、不搶焦點），收合後讓它淡掉，
+// 新的樹從底下透出來。Windows「動畫效果」關掉時不蓋，直接收
+class TreeFade {
+public:
+    TreeFade() = default;
+    TreeFade(const TreeFade&) = delete;
+    TreeFade& operator=(const TreeFade&) = delete;
+    ~TreeFade() { destroy(); }
+
+    // 截下樹目前的畫面、不透明地蓋上去；動畫關掉或截不到就回傳 false（呼叫端照樣收合，只是沒有淡出）
+    bool cover(HWND tree_wnd)
+    {
+        hide();
+        nocturne_segment::refresh_settings();
+        if (!nocturne_segment::animations_enabled())
+            return false;
+
+        RECT rect{};
+        GetWindowRect(tree_wnd, &rect);
+        const auto width = wil::rect_width(rect);
+        const auto height = wil::rect_height(rect);
+        if (width <= 0 || height <= 0 || !ensure_window(GetAncestor(tree_wnd, GA_ROOT)) || !m_buffer.ensure(width, height))
+            return false;
+
+        // 從螢幕截：樹上面的細捲軸浮層（Album list 面板的另一個子視窗）也一起截進來
+        {
+            const auto screen_dc = wil::GetDC(nullptr);
+            if (!BitBlt(m_buffer.dc(), 0, 0, width, height, screen_dc.get(), rect.left, rect.top, SRCCOPY))
+                return false;
+        }
+        GdiFlush();
+        // BitBlt 不寫 alpha，整張設成不透明（不透明時預乘 alpha 就是原色）
+        const auto pixels = m_buffer.pixels();
+        for (size_t index = 0, count = static_cast<size_t>(width) * height; index < count; ++index)
+            pixels[index] |= 0xff000000;
+
+        const POINT origin{rect.left, rect.top};
+        m_buffer.present(m_wnd, nullptr, &origin, 255);
+        SetWindowPos(m_wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return true;
+    }
+
+    // 開始淡掉（前後都緩，跟預覽的 cubic-bezier(.4,0,.6,1) 同一類）
+    void start()
+    {
+        if (!m_wnd || !IsWindowVisible(m_wnd))
+            return;
+        m_start = nocturne_segment::Clock::now();
+        m_duration = tree_fade_ms * nocturne_segment::slow_factor();
+        m_clock.ensure(m_wnd);
+    }
+
+    // 立刻拿掉（淡出途中又按了收合、按鈕要關掉）
+    void hide()
+    {
+        m_clock.stop();
+        if (m_wnd && IsWindowVisible(m_wnd))
+            ShowWindow(m_wnd, SW_HIDE);
+        m_buffer.reset();
+    }
+
+    void destroy()
+    {
+        hide();
+        if (m_wnd) {
+            DestroyWindow(m_wnd);
+            m_wnd = nullptr;
+        }
+        m_owner = nullptr;
+    }
+
+private:
+    static constexpr wchar_t class_name[] = L"columns_ui_nocturne_tree_fade";
+
+    static LRESULT CALLBACK s_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        switch (msg) {
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        }
+        if (msg == nocturne_segment::FrameClock::message()) {
+            if (const auto self = reinterpret_cast<TreeFade*>(GetWindowLongPtr(wnd, GWLP_USERDATA)))
+                self->on_frame();
+            return 0;
+        }
+        return DefWindowProc(wnd, msg, wp, lp);
+    }
+
+    // 擁有者是主視窗：蓋在主視窗上面、但不會蓋到別的程式
+    bool ensure_window(HWND owner)
+    {
+        if (m_wnd && m_owner == owner)
+            return true;
+        destroy();
+
+        static const auto registered = [] {
+            WNDCLASSEX wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = s_wndproc;
+            wc.hInstance = core_api::get_my_instance();
+            wc.lpszClassName = class_name;
+            return RegisterClassEx(&wc) != 0;
+        }();
+        if (!registered)
+            return false;
+
+        m_wnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, class_name, L"",
+            WS_POPUP, 0, 0, 0, 0, owner, nullptr, core_api::get_my_instance(), nullptr);
+        if (!m_wnd)
+            return false;
+
+        m_owner = owner;
+        SetWindowLongPtr(m_wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        nocturne_popup_motion::disable_system_transitions(m_wnd);
+        return true;
+    }
+
+    void on_frame()
+    {
+        // 時脈停掉之前已經送出的那一則：不處理
+        if (!m_clock.active())
+            return;
+
+        const auto elapsed = std::chrono::duration<float, std::milli>(nocturne_segment::Clock::now() - m_start).count();
+        const auto t = m_duration > 0.f ? std::clamp(elapsed / m_duration, 0.f, 1.f) : 1.f;
+        const auto opacity = 1.f - nocturne_popup_motion::apply_curve(nocturne_popup_motion::Curve::in_out, t);
+
+        if (t >= 1.f) {
+            hide();
+            return;
+        }
+
+        m_buffer.present(m_wnd, nullptr, nullptr, static_cast<BYTE>(std::lround(opacity * 255.f)));
+        m_clock.frame_done();
+    }
+
+    HWND m_wnd{};
+    HWND m_owner{};
+    nocturne_layered::Buffer m_buffer;
+    nocturne_segment::FrameClock m_clock;
+    nocturne_segment::Clock::time_point m_start{};
+    float m_duration{};
+};
+
 class MenuButton : public uie::container_uie_window_v3 {
 public:
     static constexpr GUID extension_guid{0xf12d4a25, 0x36c8, 0x47b3, {0x86, 0x11, 0x5c, 0x70, 0xc2, 0xab, 0xa1, 0xc8}};
@@ -158,13 +396,20 @@ private:
     void paint(HDC dc) const;
     bool should_draw_divider() const;
     void show_menu();
-    void collapse_album_list() const;
+    HWND find_album_list_tree() const;
+    void collapse_album_list_one_level() const;
+    void collapse_album_list();
     bool is_go_to_playing_shown() const;
-    RECT get_tooltip_rect(Button button) const;
     void set_playing(bool is_playing);
-    void create_tooltip();
-    void update_tooltip_rects() const;
-    void set_tooltip_theme() const;
+    // 收合按住：開始、每一格、結束（放開、滑出按鈕、失去 capture）
+    void start_hold();
+    void on_hold_timer();
+    void end_hold();
+    void start_bar_fade();
+    // 滑過提示（nocturne_tooltip）：停在 button 上 tip_delay_ms 後出現；hide_tip 只收自己叫出來的
+    void arm_tip(Button button);
+    void show_tip();
+    void hide_tip();
 
     std::optional<uih::BufferedPaintInitialiser> m_buffered_paint_initialiser;
     std::unique_ptr<colours::dark_mode_notifier> m_dark_mode_notifier;
@@ -172,15 +417,29 @@ private:
     std::shared_ptr<FallbackMenu> m_menu;
     wil::unique_hfont m_glyph_font;
     wil::unique_hfont m_text_font;
+    // 收合按鈕的寬度用「全部收合」量（按鈕大小不變）
     int m_collapse_text_width{};
     int m_go_to_playing_text_width{};
     // 「正在播放」：Album list 有那個命令才顯示；有在播（暫停也算）才能按
     bool m_has_go_to_playing_command{};
     bool m_is_playing{};
-    HWND m_tooltip_wnd{};
     Button m_hot_button{Button::none};
-    // 收合：按下就執行，按住期間顯示按下的底色
+    // 收合、正在播放：按下就執行，按住期間顯示按下的底色
     Button m_pressed_button{Button::none};
+    // 收合按住中（還沒全部收合、沒滑出按鈕）；從什麼時候開始按
+    bool m_is_holding{};
+    std::chrono::steady_clock::time_point m_hold_start{};
+    // 底線：進度（0～1）與不透明度（0～1）；淡掉時從 m_bar_fade_start 起算
+    float m_bar_progress{};
+    float m_bar_opacity{};
+    bool m_is_bar_fading{};
+    std::chrono::steady_clock::time_point m_bar_fade_start{};
+    TreeFade m_tree_fade;
+    // 提示：等著要出現的是哪顆、目前畫著的是不是自己叫出來的
+    Button m_tip_button{Button::none};
+    bool m_is_tip_shown{};
+    // 剛按過的那顆：滑出去之前不再出提示（跟網頁面板一樣）
+    Button m_tip_blocked_button{Button::none};
     bool m_is_menu_open{};
     // 選單開著時點按鈕會關掉選單，這一下點擊之後還會送到按鈕上，要略過，不然選單又會馬上打開
     bool m_ignore_next_click{};
@@ -242,7 +501,10 @@ void MenuButton::set_playing(bool is_playing)
     if (!is_playing && m_hot_button == Button::go_to_playing)
         m_hot_button = Button::none;
 
-    update_tooltip_rects();
+    // 「正在播放」不能按了：它的提示也收掉
+    if (!is_playing && m_tip_button == Button::go_to_playing)
+        hide_tip();
+
     InvalidateRect(get_wnd(), nullptr, FALSE);
 }
 
@@ -279,9 +541,25 @@ void MenuButton::paint(HDC dc) const
         const auto is_pressed = (button == Button::menu && m_is_menu_open) || m_pressed_button == button;
         const auto is_hot = is_enabled && m_hot_button == button;
 
+        const auto fill_colour
+            = is_pressed ? blend(pressed_fill_blend) : (is_hot ? blend(hot_fill_blend) : background_colour);
         if (is_pressed || is_hot) {
-            const wil::unique_hbrush hot_brush(CreateSolidBrush(blend(is_pressed ? 0.18 : 0.10)));
+            const wil::unique_hbrush hot_brush(CreateSolidBrush(fill_colour));
             FillRect(dc, &button_rect, hot_brush.get());
+        }
+
+        // 收合按住的底線（2026-12-10 使用者從預覽選 A）：按鈕底部從左往右長；淡掉時往底色混
+        if (button == Button::collapse && m_bar_opacity > 0.f && m_bar_progress > 0.f) {
+            const auto mix = [this](int under, int over) {
+                return gsl::narrow_cast<BYTE>(std::lround(under + (over - under) * m_bar_opacity));
+            };
+            const auto bar_colour = RGB(mix(GetRValue(fill_colour), hold_bar_grey),
+                mix(GetGValue(fill_colour), hold_bar_grey), mix(GetBValue(fill_colour), hold_bar_grey));
+            const auto bar_width = static_cast<int>(std::lround(wil::rect_width(button_rect) * m_bar_progress));
+            const RECT bar{button_rect.left, button_rect.bottom - uih::scale_dpi_value(hold_bar_height_dip),
+                button_rect.left + bar_width, button_rect.bottom};
+            const wil::unique_hbrush bar_brush(CreateSolidBrush(bar_colour));
+            FillRect(dc, &bar, bar_brush.get());
         }
 
         if (button == Button::menu) {
@@ -365,7 +643,23 @@ void MenuButton::show_menu()
     InvalidateRect(wnd, nullptr, FALSE);
 }
 
-void MenuButton::collapse_album_list() const
+HWND MenuButton::find_album_list_tree() const
+{
+    const auto album_list = g_layout_window.find_window_by_guid(album_list_panel_guid);
+    if (!album_list.is_valid())
+        return nullptr;
+    return FindWindowEx(album_list->get_wnd(), nullptr, WC_TREEVIEW, nullptr);
+}
+
+// 收合按一下：收最裡面一層。找不到樹狀圖時不動（全部收合的備案是重建整棵樹，不適合拿來收一層）
+void MenuButton::collapse_album_list_one_level() const
+{
+    if (const auto tree_wnd = find_album_list_tree())
+        collapse_tree_one_level(tree_wnd);
+}
+
+// 收合按住：全部收合
+void MenuButton::collapse_album_list()
 {
     const auto album_list = g_layout_window.find_window_by_guid(album_list_panel_guid);
 
@@ -373,8 +667,14 @@ void MenuButton::collapse_album_list() const
         return;
 
     // 直接收合樹狀圖的節點（2026-10-28 實測 4～9ms）。原本「再選一次目前的檢視」會整棵樹重建，曲庫大時要約 670ms
+    // 2026-12-10 起收之前先截圖蓋上去，收完畫好新的樹再讓截圖淡掉（E2）
     if (const auto tree_wnd = FindWindowEx(album_list->get_wnd(), nullptr, WC_TREEVIEW, nullptr)) {
+        const auto is_covered = m_tree_fade.cover(tree_wnd);
         collapse_tree_view(tree_wnd);
+        if (is_covered) {
+            UpdateWindow(tree_wnd);
+            m_tree_fade.start();
+        }
         return;
     }
 
@@ -405,61 +705,124 @@ void MenuButton::collapse_album_list() const
     }
 }
 
-void MenuButton::create_tooltip()
+void MenuButton::start_hold()
 {
-    m_tooltip_wnd = CreateWindowEx(WS_EX_TOPMOST | WS_EX_TRANSPARENT, TOOLTIPS_CLASS, nullptr,
-        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, get_wnd(),
-        nullptr, core_api::get_my_instance(), nullptr);
+    m_is_holding = true;
+    m_hold_start = std::chrono::steady_clock::now();
+    m_bar_progress = 0.f;
+    m_bar_opacity = 0.f;
+    m_is_bar_fading = false;
+    SetTimer(get_wnd(), hold_timer_id, hold_timer_interval_ms, nullptr);
+}
 
-    if (!m_tooltip_wnd)
+// 按住期間：滿 hold_bar_delay_ms 開始畫底線，滿 hold_full_ms 全部收合；之後只剩底線淡掉
+void MenuButton::on_hold_timer()
+{
+    const auto now = std::chrono::steady_clock::now();
+    const auto wnd = get_wnd();
+    const auto collapse_rect = get_button_rect(Button::collapse);
+
+    if (m_is_holding) {
+        const auto elapsed = std::chrono::duration<float, std::milli>(now - m_hold_start).count();
+        if (elapsed >= hold_bar_delay_ms) {
+            m_bar_opacity = 1.f;
+            m_bar_progress = std::clamp((elapsed - hold_bar_delay_ms) / (hold_full_ms - hold_bar_delay_ms), 0.f, 1.f);
+        }
+        if (elapsed >= hold_full_ms) {
+            // 全部收合的那一刻底線跟著淡掉，不留到放開
+            m_is_holding = false;
+            m_bar_progress = 1.f;
+            start_bar_fade();
+            RedrawWindow(wnd, &collapse_rect, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            collapse_album_list();
+            return;
+        }
+    } else if (m_is_bar_fading) {
+        const auto elapsed = std::chrono::duration<float, std::milli>(now - m_bar_fade_start).count();
+        m_bar_opacity = std::clamp(1.f - elapsed / hold_bar_fade_ms, 0.f, 1.f);
+        if (m_bar_opacity <= 0.f)
+            m_is_bar_fading = false;
+    }
+
+    if (!m_is_holding && !m_is_bar_fading)
+        KillTimer(wnd, hold_timer_id);
+
+    InvalidateRect(wnd, &collapse_rect, FALSE);
+}
+
+// 放開、滑出按鈕、失去 capture：不再全部收合；底線畫出來了就淡掉
+void MenuButton::end_hold()
+{
+    if (!m_is_holding)
         return;
 
-    set_tooltip_theme();
+    m_is_holding = false;
+    start_bar_fade();
+    if (!m_is_bar_fading)
+        KillTimer(get_wnd(), hold_timer_id);
 
-    // ☰ 和「正在播放」有提示（「收合」本身的字就夠清楚），範圍在 update_tooltip_rects 跟著按鈕位置更新
-    const std::pair<Button, const wchar_t*> tools[]{
-        {Button::menu, nocturne_text::menu_tooltip}, {Button::go_to_playing, nocturne_text::go_to_playing_tooltip}};
+    const auto collapse_rect = get_button_rect(Button::collapse);
+    InvalidateRect(get_wnd(), &collapse_rect, FALSE);
+}
 
-    for (const auto& [button, text] : tools) {
-        TOOLINFO ti{};
-        ti.cbSize = TTTOOLINFO_V1_SIZE;
-        ti.uFlags = TTF_SUBCLASS;
-        ti.hwnd = get_wnd();
-        ti.uId = static_cast<UINT_PTR>(button);
-        ti.rect = get_tooltip_rect(button);
-        ti.lpszText = const_cast<wchar_t*>(text);
-        SendMessage(m_tooltip_wnd, TTM_ADDTOOL, 0, reinterpret_cast<LPARAM>(&ti));
+// 底線還沒出現（快速連點）就什麼都不做；Windows「動畫效果」關掉時直接消失
+void MenuButton::start_bar_fade()
+{
+    if (m_bar_opacity <= 0.f) {
+        m_is_bar_fading = false;
+        return;
     }
+
+    nocturne_segment::refresh_settings();
+    if (!nocturne_segment::animations_enabled()) {
+        m_bar_opacity = 0.f;
+        m_is_bar_fading = false;
+        return;
+    }
+
+    m_is_bar_fading = true;
+    m_bar_fade_start = std::chrono::steady_clock::now();
+    SetTimer(get_wnd(), hold_timer_id, hold_timer_interval_ms, nullptr);
 }
 
-// 提示的範圍＝按鈕的範圍；「正在播放」沒顯示或沒在播時給空範圍（滑過不出提示）
-RECT MenuButton::get_tooltip_rect(Button button) const
+// 滑到另一顆（或離開）就重新等；同一顆不重來
+void MenuButton::arm_tip(Button button)
 {
-    if (button == Button::go_to_playing && !(m_is_playing && is_go_to_playing_shown()))
-        return {};
-
-    return get_button_rect(button);
-}
-
-void MenuButton::update_tooltip_rects() const
-{
-    if (!m_tooltip_wnd)
+    if (button == m_tip_button)
         return;
 
-    for (const auto button : {Button::menu, Button::go_to_playing}) {
-        TOOLINFO ti{};
-        ti.cbSize = TTTOOLINFO_V1_SIZE;
-        ti.hwnd = get_wnd();
-        ti.uId = static_cast<UINT_PTR>(button);
-        ti.rect = get_tooltip_rect(button);
-        SendMessage(m_tooltip_wnd, TTM_NEWTOOLRECT, 0, reinterpret_cast<LPARAM>(&ti));
-    }
+    hide_tip();
+    m_tip_button = button;
+    if (button != Button::none)
+        SetTimer(get_wnd(), tip_timer_id, tip_delay_ms, nullptr);
 }
 
-void MenuButton::set_tooltip_theme() const
+// 跟播放頁按鈕同一個提示（2026-12-10）：畫在按鈕正下方、水平置中；按著或選單開著時不出
+void MenuButton::show_tip()
 {
-    if (m_tooltip_wnd)
-        SetWindowTheme(m_tooltip_wnd, colours::is_dark_mode_active() ? L"DarkMode_Explorer" : nullptr, nullptr);
+    KillTimer(get_wnd(), tip_timer_id);
+
+    if (m_tip_button == Button::none || m_tip_button != m_hot_button || m_pressed_button != Button::none
+        || m_is_menu_open)
+        return;
+
+    const auto text = m_tip_button == Button::menu ? nocturne_text::menu_tooltip
+        : m_tip_button == Button::go_to_playing    ? nocturne_text::go_to_playing_tooltip
+                                                    : nocturne_text::collapse_tooltip;
+
+    auto anchor = get_button_rect(m_tip_button);
+    MapWindowPoints(get_wnd(), HWND_DESKTOP, reinterpret_cast<LPPOINT>(&anchor), 2);
+    nocturne_tooltip::show_below(anchor, text, GetDpiForWindow(get_wnd()));
+    m_is_tip_shown = true;
+}
+
+// 只收自己叫出來的（hide_below 收的是「元件下方的提示」，網頁面板也用同一個，不能收到它的）
+void MenuButton::hide_tip()
+{
+    KillTimer(get_wnd(), tip_timer_id);
+    m_tip_button = Button::none;
+    if (std::exchange(m_is_tip_shown, false))
+        nocturne_tooltip::hide_below();
 }
 
 LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -481,7 +844,8 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             const auto dc = wil::GetDC(wnd);
             const auto _select_font = wil::SelectObject(dc.get(), m_text_font.get());
             SIZE text_size{};
-            GetTextExtentPoint32(dc.get(), collapse_text, gsl::narrow<int>(wcslen(collapse_text)), &text_size);
+            GetTextExtentPoint32(
+                dc.get(), collapse_width_text, gsl::narrow<int>(wcslen(collapse_width_text)), &text_size);
             m_collapse_text_width = text_size.cx;
             GetTextExtentPoint32(
                 dc.get(), go_to_playing_text, gsl::narrow<int>(wcslen(go_to_playing_text)), &text_size);
@@ -498,12 +862,8 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         m_play_state_callback
             = std::make_unique<PlayStateCallback>([this](bool is_playing) { set_playing(is_playing); });
 
-        create_tooltip();
-
-        m_dark_mode_notifier = std::make_unique<colours::dark_mode_notifier>([this, self = ptr{this}] {
-            set_tooltip_theme();
-            RedrawWindow(get_wnd(), nullptr, nullptr, RDW_INVALIDATE);
-        });
+        m_dark_mode_notifier = std::make_unique<colours::dark_mode_notifier>(
+            [this, self = ptr{this}] { RedrawWindow(get_wnd(), nullptr, nullptr, RDW_INVALIDATE); });
         break;
     }
     case WM_DESTROY: {
@@ -512,10 +872,11 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     }
         m_play_state_callback.reset();
         m_dark_mode_notifier.reset();
-        if (m_tooltip_wnd) {
-            DestroyWindow(m_tooltip_wnd);
-            m_tooltip_wnd = nullptr;
-        }
+        hide_tip();
+        KillTimer(wnd, hold_timer_id);
+        m_is_holding = false;
+        m_is_bar_fading = false;
+        m_tree_fade.destroy();
         m_glyph_font.reset();
         m_text_font.reset();
         m_buffered_paint_initialiser.reset();
@@ -530,10 +891,8 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_WINDOWPOSCHANGED: {
         const auto lpwp = reinterpret_cast<LPWINDOWPOS>(lp);
-        if (!(lpwp->flags & SWP_NOSIZE)) {
-            update_tooltip_rects();
+        if (!(lpwp->flags & SWP_NOSIZE))
             InvalidateRect(wnd, nullptr, FALSE);
-        }
         break;
     }
     case WM_ERASEBKGND:
@@ -553,6 +912,16 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(wnd, nullptr, FALSE);
         }
 
+        // 按住收合時滑出按鈕：取消，不會全部收合（滑回來也不重新計時，要重來就放開再按）
+        if (m_is_holding && hot_button != Button::collapse)
+            end_hold();
+
+        // 提示：沒按著的時候，停在哪顆就等那顆的提示；剛按過的那顆要滑出去再回來才會再出
+        if (hot_button != m_tip_blocked_button)
+            m_tip_blocked_button = Button::none;
+        if (m_pressed_button == Button::none)
+            arm_tip(hot_button == m_tip_blocked_button ? Button::none : hot_button);
+
         if (hot_button != Button::none) {
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, wnd, 0};
             TrackMouseEvent(&tme);
@@ -560,16 +929,22 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
     }
     case WM_MOUSELEAVE:
+        hide_tip();
+        m_tip_blocked_button = Button::none;
         if (m_hot_button != Button::none) {
             m_hot_button = Button::none;
             InvalidateRect(wnd, nullptr, FALSE);
         }
         break;
     case WM_LBUTTONDOWN: {
+        // 按下任何一顆都先收提示（跟網頁面板按下就收一樣），按住收合時提示不會擋著
+        hide_tip();
+
         if (std::exchange(m_ignore_next_click, false))
             return 0;
 
         const auto button = hit_test({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        m_tip_blocked_button = button;
 
         if (button == Button::menu) {
             show_menu();
@@ -581,10 +956,14 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             SetCapture(wnd);
             RedrawWindow(wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
 
-            if (button == Button::collapse)
-                collapse_album_list();
-            else
+            if (button == Button::collapse) {
+                // 收合：按下先收一層，再開始計按住多久（滿 0.5 秒全部收合）；上一次全部收合的淡出還在跑就直接拿掉
+                m_tree_fade.hide();
+                collapse_album_list_one_level();
+                start_hold();
+            } else {
                 mainmenu_commands::g_execute(go_to_playing_folder_command_guid);
+            }
         }
         return 0;
     }
@@ -594,15 +973,29 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         if (m_pressed_button == Button::none)
             break;
 
+        end_hold();
         m_pressed_button = Button::none;
         ReleaseCapture();
         InvalidateRect(wnd, nullptr, FALSE);
         return 0;
     }
     case WM_CAPTURECHANGED:
+        end_hold();
         if (m_pressed_button != Button::none) {
             m_pressed_button = Button::none;
             InvalidateRect(wnd, nullptr, FALSE);
+        }
+        break;
+    case WM_TIMER:
+        if (wp == hold_timer_id) {
+            // 全部收合可能走備案（重建整棵樹），先留住自己
+            ptr self{this};
+            on_hold_timer();
+            return 0;
+        }
+        if (wp == tip_timer_id) {
+            show_tip();
+            return 0;
         }
         break;
     case WM_MENUSELECT:
