@@ -224,7 +224,10 @@ inline constexpr wchar_t spectrum_fall_names[3][16] = {L"Slow", L"Medium", L"Fas
 
 // 主選單按鈕面板
 inline constexpr auto menu_button_panel_name = "Main Menu Button";
-inline constexpr wchar_t collapse_text[] = L"Collapse All";
+// 2026-12-10 起按一下收一層、按住全部收合：按鈕寫 Collapse，寬度照舊用 Collapse All 量（按鈕大小不變）
+inline constexpr wchar_t collapse_text[] = L"Collapse";
+inline constexpr wchar_t collapse_width_text[] = L"Collapse All";
+inline constexpr wchar_t collapse_tooltip[] = L"Hold to collapse all";
 inline constexpr wchar_t menu_tooltip[] = L"Menu";
 // 「全部收合」左邊的按鈕：執行自編版 Album list 的「回到正在播放的資料夾」（2026-12-09）
 // 英文不寫 Now Playing：那是播放頁的名字（Toggle Now Playing）
@@ -459,7 +462,11 @@ inline constexpr wchar_t spectrum_fall_names[3][16] = {L"慢", L"中", L"快"};
 // 主選單按鈕面板
 inline constexpr auto menu_button_panel_name = "主選單按鈕";
 // 2026-10-28 使用者覺得只寫「收合」看不出要收合什麼，改「全部收合」（「收合清單」的「清單」容易被當成播放清單）
-inline constexpr wchar_t collapse_text[] = L"全部收合";
+// 2026-12-10 使用者提議改回「收合」置中：按一下只收一層，按住才全部收合，按住的用法靠滑過提示說明；
+// 寬度照舊用「全部收合」量，按鈕大小、「正在播放」的位置都不變
+inline constexpr wchar_t collapse_text[] = L"收合";
+inline constexpr wchar_t collapse_width_text[] = L"全部收合";
+inline constexpr wchar_t collapse_tooltip[] = L"壓住可全部收合";
 inline constexpr wchar_t menu_tooltip[] = L"選單";
 // 「全部收合」左邊的按鈕：執行自編版 Album list 的「回到正在播放的資料夾」（2026-12-09，使用者從預覽選的文字）
 inline constexpr wchar_t go_to_playing_text[] = L"正在播放";
