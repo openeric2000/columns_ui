@@ -14,6 +14,9 @@
 // - 底色與圖示顏色跟 Playlist view 的配色一致（專輯列表、播放清單、底線式分頁同一套）
 // - 2026-10-28 同一列最右邊加文字按鈕「收合」：讓版面裡的 Album list 回到初始狀態（只展開最上層）
 //   原本用兩個箭頭對指的圖示，使用者回報小尺寸看起來像 X、看不出用途，改成直接寫字
+// - 2026-12-09「全部收合」左邊加文字按鈕「正在播放」：執行自編版 Album list 的主選單命令「回到正在播放的資料夾」
+//   樣式跟「全部收合」一樣，多一個滑過提示；沒在播時變淡、不能按（使用者從預覽選的）
+//   Album list 不是自編版（沒有那個命令）或面板窄到放不下時不顯示
 
 namespace cui::panels::menu_button {
 
@@ -21,6 +24,10 @@ namespace {
 
 // foo_uie_albumlist 的面板 GUID
 constexpr GUID album_list_panel_guid{0x606e9cdd, 0x45ee, 0x4c3b, {0x9f, 0xd5, 0x49, 0x38, 0x1c, 0xeb, 0xe8, 0xae}};
+
+// 自編版 Album list 的主選單命令「回到正在播放的資料夾」（album_list_panel 的 main.cpp，go_to_playing_folder_command_guid）
+constexpr GUID go_to_playing_folder_command_guid{
+    0xed8a7765, 0xddaa, 0x4962, {0xad, 0x64, 0x3f, 0x01, 0x8d, 0x7f, 0x8b, 0x14}};
 
 // 「收合」的字型跟播放清單分頁同一個（Colours and fonts 的 Playlist tabs，playlist_tabs.cpp 的
 // g_guid_playlist_switcher_tabs_font；那邊是檔內常數，這裡照抄 GUID）
@@ -30,18 +37,45 @@ constexpr GUID playlist_tabs_font_guid{0x942c36a4, 0x4e28, 0x4cea, {0x96, 0x44, 
 constexpr wchar_t hamburger_glyph[] = L"\xE700";
 // 按鈕文字「全部收合」（中英兩套在 nocturne_text.h）
 using nocturne_text::collapse_text;
+// 按鈕文字「正在播放」
+using nocturne_text::go_to_playing_text;
 // 以下尺寸單位是 DIP：☰ 的可點範圍是正方形、圖示置中；「收合」同高、寬度＝字寬＋左右留白；
-// 面板高度固定；兩顆按鈕各離左右邊 button_margin
+// 面板高度固定；☰ 和「收合」各離左右邊 button_margin；「正在播放」緊接在「收合」左邊，中間不留空
 constexpr int panel_height = 48;
 constexpr int button_size = 40;
 constexpr int button_margin = 4;
 constexpr int glyph_font_size = 20;
 constexpr int text_button_padding = 12;
 
+// 文字按鈕的字色：文字色往背景色混的比例。平常跟未選的分頁一樣；不能按時更淡（預覽定的 rgb(78,78,78)）
+constexpr double text_button_blend = 0.62;
+constexpr double text_button_disabled_blend = 0.21;
+
 enum class Button {
     none,
     menu,
+    go_to_playing,
     collapse,
+};
+
+// 開始播、停止時通知頂排（「正在播放」按鈕要跟著變淡或恢復）。換下一首中間的那次停止不算停
+class PlayStateCallback : public play_callback_impl_base {
+public:
+    explicit PlayStateCallback(std::function<void(bool)> on_change)
+        : play_callback_impl_base(flag_on_playback_new_track | flag_on_playback_stop)
+        , m_on_change(std::move(on_change))
+    {
+    }
+
+    void on_playback_new_track(metadb_handle_ptr track) override { m_on_change(true); }
+    void on_playback_stop(play_control::t_stop_reason reason) override
+    {
+        if (reason != play_control::stop_reason_starting_another && reason != play_control::stop_reason_shutting_down)
+            m_on_change(false);
+    }
+
+private:
+    std::function<void(bool)> m_on_change;
 };
 
 // 目前存在的頂排視窗（Album list 通知「可不可以捲動」變了時全部重畫，見 menu_button.h）
@@ -125,16 +159,24 @@ private:
     bool should_draw_divider() const;
     void show_menu();
     void collapse_album_list() const;
+    bool is_go_to_playing_shown() const;
+    RECT get_tooltip_rect(Button button) const;
+    void set_playing(bool is_playing);
     void create_tooltip();
     void update_tooltip_rects() const;
     void set_tooltip_theme() const;
 
     std::optional<uih::BufferedPaintInitialiser> m_buffered_paint_initialiser;
     std::unique_ptr<colours::dark_mode_notifier> m_dark_mode_notifier;
+    std::unique_ptr<PlayStateCallback> m_play_state_callback;
     std::shared_ptr<FallbackMenu> m_menu;
     wil::unique_hfont m_glyph_font;
     wil::unique_hfont m_text_font;
     int m_collapse_text_width{};
+    int m_go_to_playing_text_width{};
+    // 「正在播放」：Album list 有那個命令才顯示；有在播（暫停也算）才能按
+    bool m_has_go_to_playing_command{};
+    bool m_is_playing{};
     HWND m_tooltip_wnd{};
     Button m_hot_button{Button::none};
     // 收合：按下就執行，按住期間顯示按下的底色
@@ -153,24 +195,55 @@ RECT MenuButton::get_button_rect(Button button) const
     const auto margin = uih::scale_dpi_value(button_margin);
     const auto top = std::max(0l, (wil::rect_height(client_rect) - size) / 2);
 
-    if (button == Button::collapse) {
-        const auto right = client_rect.right - margin;
-        const auto width = m_collapse_text_width + uih::scale_dpi_value(text_button_padding) * 2;
-        return {right - width, top, right, top + size};
-    }
+    const auto padding = uih::scale_dpi_value(text_button_padding) * 2;
+    const auto collapse_left = client_rect.right - margin - m_collapse_text_width - padding;
+
+    if (button == Button::collapse)
+        return {collapse_left, top, client_rect.right - margin, top + size};
+
+    if (button == Button::go_to_playing)
+        return {collapse_left - m_go_to_playing_text_width - padding, top, collapse_left, top + size};
 
     return {margin, top, margin + size, top + size};
 }
 
+// 「正在播放」要不要畫：Album list 有那個命令，而且它和 ☰ 之間還留得下一個邊距（面板太窄就不畫，不跟 ☰ 疊在一起）
+bool MenuButton::is_go_to_playing_shown() const
+{
+    if (!m_has_go_to_playing_command)
+        return false;
+
+    return get_button_rect(Button::go_to_playing).left
+        >= get_button_rect(Button::menu).right + uih::scale_dpi_value(button_margin);
+}
+
 Button MenuButton::hit_test(POINT pt) const
 {
-    for (const auto button : {Button::menu, Button::collapse}) {
+    for (const auto button : {Button::menu, Button::go_to_playing, Button::collapse}) {
+        // 「正在播放」沒顯示或沒在播時當成不存在：滑過沒反應、按了沒作用
+        if (button == Button::go_to_playing && !(m_is_playing && is_go_to_playing_shown()))
+            continue;
+
         const auto rect = get_button_rect(button);
         if (PtInRect(&rect, pt))
             return button;
     }
 
     return Button::none;
+}
+
+void MenuButton::set_playing(bool is_playing)
+{
+    if (m_is_playing == is_playing)
+        return;
+
+    m_is_playing = is_playing;
+
+    if (!is_playing && m_hot_button == Button::go_to_playing)
+        m_hot_button = Button::none;
+
+    update_tooltip_rects();
+    InvalidateRect(get_wnd(), nullptr, FALSE);
 }
 
 void MenuButton::paint(HDC dc) const
@@ -197,10 +270,14 @@ void MenuButton::paint(HDC dc) const
 
     SetBkMode(dc, TRANSPARENT);
 
-    for (const auto button : {Button::menu, Button::collapse}) {
+    for (const auto button : {Button::menu, Button::go_to_playing, Button::collapse}) {
+        if (button == Button::go_to_playing && !is_go_to_playing_shown())
+            continue;
+
         auto button_rect = get_button_rect(button);
+        const auto is_enabled = button != Button::go_to_playing || m_is_playing;
         const auto is_pressed = (button == Button::menu && m_is_menu_open) || m_pressed_button == button;
-        const auto is_hot = m_hot_button == button;
+        const auto is_hot = is_enabled && m_hot_button == button;
 
         if (is_pressed || is_hot) {
             const wil::unique_hbrush hot_brush(CreateSolidBrush(blend(is_pressed ? 0.18 : 0.10)));
@@ -214,10 +291,15 @@ void MenuButton::paint(HDC dc) const
             continue;
         }
 
-        // 「收合」平常是灰字（跟未選的分頁同一個混色比例），滑過或按下變白
-        SetTextColor(dc, is_pressed || is_hot ? text_colour : blend(0.62));
+        // 文字按鈕平常是灰字（跟未選的分頁同一個混色比例），滑過或按下變白；「正在播放」沒在播時更淡
+        if (!is_enabled)
+            SetTextColor(dc, blend(text_button_disabled_blend));
+        else
+            SetTextColor(dc, is_pressed || is_hot ? text_colour : blend(text_button_blend));
+
         const auto _select_font = wil::SelectObject(dc, m_text_font.get());
-        DrawText(dc, collapse_text, -1, &button_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawText(dc, button == Button::collapse ? collapse_text : go_to_playing_text, -1, &button_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     // 底部一條常駐的 1 px 細線（顏色規則同側欄右緣：底色亮 12；2026-11-14 使用者從「樹可以捲動才畫」改成常駐）
@@ -334,15 +416,29 @@ void MenuButton::create_tooltip()
 
     set_tooltip_theme();
 
-    // 只有 ☰ 需要提示（「收合」本身就是字），範圍在 update_tooltip_rects 跟著按鈕位置更新
-    TOOLINFO ti{};
-    ti.cbSize = TTTOOLINFO_V1_SIZE;
-    ti.uFlags = TTF_SUBCLASS;
-    ti.hwnd = get_wnd();
-    ti.uId = static_cast<UINT_PTR>(Button::menu);
-    ti.rect = get_button_rect(Button::menu);
-    ti.lpszText = const_cast<wchar_t*>(nocturne_text::menu_tooltip);
-    SendMessage(m_tooltip_wnd, TTM_ADDTOOL, 0, reinterpret_cast<LPARAM>(&ti));
+    // ☰ 和「正在播放」有提示（「收合」本身的字就夠清楚），範圍在 update_tooltip_rects 跟著按鈕位置更新
+    const std::pair<Button, const wchar_t*> tools[]{
+        {Button::menu, nocturne_text::menu_tooltip}, {Button::go_to_playing, nocturne_text::go_to_playing_tooltip}};
+
+    for (const auto& [button, text] : tools) {
+        TOOLINFO ti{};
+        ti.cbSize = TTTOOLINFO_V1_SIZE;
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = get_wnd();
+        ti.uId = static_cast<UINT_PTR>(button);
+        ti.rect = get_tooltip_rect(button);
+        ti.lpszText = const_cast<wchar_t*>(text);
+        SendMessage(m_tooltip_wnd, TTM_ADDTOOL, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+}
+
+// 提示的範圍＝按鈕的範圍；「正在播放」沒顯示或沒在播時給空範圍（滑過不出提示）
+RECT MenuButton::get_tooltip_rect(Button button) const
+{
+    if (button == Button::go_to_playing && !(m_is_playing && is_go_to_playing_shown()))
+        return {};
+
+    return get_button_rect(button);
 }
 
 void MenuButton::update_tooltip_rects() const
@@ -350,12 +446,14 @@ void MenuButton::update_tooltip_rects() const
     if (!m_tooltip_wnd)
         return;
 
-    TOOLINFO ti{};
-    ti.cbSize = TTTOOLINFO_V1_SIZE;
-    ti.hwnd = get_wnd();
-    ti.uId = static_cast<UINT_PTR>(Button::menu);
-    ti.rect = get_button_rect(Button::menu);
-    SendMessage(m_tooltip_wnd, TTM_NEWTOOLRECT, 0, reinterpret_cast<LPARAM>(&ti));
+    for (const auto button : {Button::menu, Button::go_to_playing}) {
+        TOOLINFO ti{};
+        ti.cbSize = TTTOOLINFO_V1_SIZE;
+        ti.hwnd = get_wnd();
+        ti.uId = static_cast<UINT_PTR>(button);
+        ti.rect = get_tooltip_rect(button);
+        SendMessage(m_tooltip_wnd, TTM_NEWTOOLRECT, 0, reinterpret_cast<LPARAM>(&ti));
+    }
 }
 
 void MenuButton::set_tooltip_theme() const
@@ -385,7 +483,20 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             SIZE text_size{};
             GetTextExtentPoint32(dc.get(), collapse_text, gsl::narrow<int>(wcslen(collapse_text)), &text_size);
             m_collapse_text_width = text_size.cx;
+            GetTextExtentPoint32(
+                dc.get(), go_to_playing_text, gsl::narrow<int>(wcslen(go_to_playing_text)), &text_size);
+            m_go_to_playing_text_width = text_size.cx;
         }
+
+        {
+            service_ptr_t<mainmenu_commands> command;
+            uint32_t command_index{};
+            m_has_go_to_playing_command
+                = menu_item_resolver::g_resolve_main_command(go_to_playing_folder_command_guid, command, command_index);
+        }
+        m_is_playing = play_control::get()->is_playing();
+        m_play_state_callback
+            = std::make_unique<PlayStateCallback>([this](bool is_playing) { set_playing(is_playing); });
 
         create_tooltip();
 
@@ -399,6 +510,7 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         auto& windows = live_windows();
         windows.erase(std::remove(windows.begin(), windows.end(), wnd), windows.end());
     }
+        m_play_state_callback.reset();
         m_dark_mode_notifier.reset();
         if (m_tooltip_wnd) {
             DestroyWindow(m_tooltip_wnd);
@@ -461,12 +573,18 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 
         if (button == Button::menu) {
             show_menu();
-        } else if (button == Button::collapse) {
+        } else if (button == Button::collapse || button == Button::go_to_playing) {
             // 按下就執行（原本放開才執行，使用者覺得反應慢）；先把按下的底色畫出來再執行，Album list 重建時也看得到有按到
+            // 命令可能會動到版面，先留住自己
+            ptr self{this};
             m_pressed_button = button;
             SetCapture(wnd);
             RedrawWindow(wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-            collapse_album_list();
+
+            if (button == Button::collapse)
+                collapse_album_list();
+            else
+                mainmenu_commands::g_execute(go_to_playing_folder_command_guid);
         }
         return 0;
     }

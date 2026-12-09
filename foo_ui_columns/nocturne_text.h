@@ -226,6 +226,10 @@ inline constexpr wchar_t spectrum_fall_names[3][16] = {L"Slow", L"Medium", L"Fas
 inline constexpr auto menu_button_panel_name = "Main Menu Button";
 inline constexpr wchar_t collapse_text[] = L"Collapse All";
 inline constexpr wchar_t menu_tooltip[] = L"Menu";
+// 「全部收合」左邊的按鈕：執行自編版 Album list 的「回到正在播放的資料夾」（2026-12-09）
+// 英文不寫 Now Playing：那是播放頁的名字（Toggle Now Playing）
+inline constexpr wchar_t go_to_playing_text[] = L"Go to Playing";
+inline constexpr wchar_t go_to_playing_tooltip[] = L"Go to playing folder";
 
 // 字型分頁：套用失敗時訊息框的標題、歌詞字型說明、大小選項（2026-11-12 主題字型對話框退休，只留分頁用得到的）
 inline constexpr auto theme_font_title = "Theme Font";
@@ -457,6 +461,9 @@ inline constexpr auto menu_button_panel_name = "主選單按鈕";
 // 2026-10-28 使用者覺得只寫「收合」看不出要收合什麼，改「全部收合」（「收合清單」的「清單」容易被當成播放清單）
 inline constexpr wchar_t collapse_text[] = L"全部收合";
 inline constexpr wchar_t menu_tooltip[] = L"選單";
+// 「全部收合」左邊的按鈕：執行自編版 Album list 的「回到正在播放的資料夾」（2026-12-09，使用者從預覽選的文字）
+inline constexpr wchar_t go_to_playing_text[] = L"正在播放";
+inline constexpr wchar_t go_to_playing_tooltip[] = L"回到正在播放的資料夾";
 
 // 字型分頁：套用失敗時訊息框的標題、歌詞字型說明、大小選項（2026-11-12 主題字型對話框退休，只留分頁用得到的）
 inline constexpr auto theme_font_title = "主題字型";
