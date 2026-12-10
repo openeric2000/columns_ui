@@ -127,6 +127,13 @@ struct CoverGeometry {
     bool has_compact_vu{};
     Length compact_vu_left;
     Length compact_vu_right;
+    // column／compact-column（2026-12-10，可省略）：歌詞模式左欄（封面那欄）的寬，欄從 left 開始。
+    // 封面照高算、欄照寬算，視窗偏寬時封面會比欄寬；ESLyric 這時把封面放在欄中間，這裡跟著置中。
+    // 精簡沒寫 compact-column 時不借用 column，當作沒寫（照舊從 left 開始）
+    bool has_column{};
+    Length column;
+    bool has_compact_column{};
+    Length compact_column;
 };
 
 std::wstring layout_file_path()
@@ -241,6 +248,12 @@ CoverGeometry parse_geometry(const std::string& text)
         } else if (key == "compact-vu-right") {
             geometry.compact_vu_right = *value;
             has_compact_vu_right = true;
+        } else if (key == "column") {
+            geometry.column = *value;
+            geometry.has_column = value->value > 0;
+        } else if (key == "compact-column") {
+            geometry.compact_column = *value;
+            geometry.has_compact_column = value->value > 0;
         }
     }
 
@@ -258,13 +271,16 @@ struct CoverColumn {
     Length cover;
     Length gap;
     Length info;
+    bool has_width{}; // 有寫這組的欄寬（column 或 compact-column）
+    Length width;
 };
 
 CoverColumn active_cover_column(const CoverGeometry& geometry)
 {
     if (geometry.has_compact && compact_info.get())
-        return {geometry.compact_cover, geometry.compact_gap, geometry.compact_info};
-    return {geometry.cover, geometry.gap, geometry.info};
+        return {geometry.compact_cover, geometry.compact_gap, geometry.compact_info, geometry.has_compact_column,
+            geometry.compact_column};
+    return {geometry.cover, geometry.gap, geometry.info, geometry.has_column, geometry.column};
 }
 
 struct GeometryProbe {
@@ -667,12 +683,21 @@ std::optional<RECT> cover_rect_in_stage(int stage_width, int stage_height)
     // 封面＋gap＋info 這一整組在展開頁垂直置中（main.xml 的 disc 容器 justify=middle）；精簡時是封面＋規格列那組
     const auto column = active_cover_column(geometry);
     const auto cover = resolve(column.cover);
-    const auto cover_left = resolve(geometry.left);
+    auto cover_left = resolve(geometry.left);
     const auto group_height = cover + resolve(column.gap) + resolve(column.info);
     const auto cover_top = (stage_height - group_height) / 2;
 
+    // 封面比欄寬時 ESLyric 把封面放在欄中間（anchor=left 的子元件比容器寬時改成置中；ESLyric 沒有文件，
+    // 2026-12-10 從 169 量到的位移反推：(860−816)÷2＝22 px），這裡跟著往左移；沒比欄寬照舊靠左
+    if (column.has_width) {
+        const auto column_width = resolve(column.width);
+        if (cover > column_width)
+            cover_left += (column_width - cover) / 2;
+    }
+
     // 跑出展開頁（視窗太小）就當作沒有
-    if (cover <= 0 || cover_left + cover > stage_width || cover_top < 0 || cover_top + cover > stage_height)
+    if (cover <= 0 || cover_left < 0 || cover_left + cover > stage_width || cover_top < 0
+        || cover_top + cover > stage_height)
         return {};
 
     return RECT{cover_left, cover_top, cover_left + cover, cover_top + cover};
