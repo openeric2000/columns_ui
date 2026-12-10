@@ -175,6 +175,15 @@ bool is_fully_covered(HWND main)
     return walk.covered;
 }
 
+// Win10 的 Alt+Tab 切換畫面（explorer 畫的，開著時它是最前面的視窗）。
+// 「按下 Alt+Tab」的系統通知（EVENT_SYSTEM_SWITCHSTART）在 explorer 接手 Alt+Tab 之後不會送出，只能看最前面的視窗
+bool is_alt_tab_switcher(HWND wnd)
+{
+    char name[64]{};
+    GetClassNameA(wnd, name, static_cast<int>(std::size(name)));
+    return strcmp(name, "MultitaskingViewFrame") == 0;
+}
+
 // 現在該不該算「被蓋住」。判斷不出來、或這時候不該停的情況都回答否
 bool is_covered_now(HWND main)
 {
@@ -197,6 +206,17 @@ bool is_covered_now(HWND main)
         GetWindowThreadProcessId(foreground, &process);
         if (process == GetCurrentProcessId())
             return false;
+
+        // Alt+Tab 切換畫面開著：使用者可能正要切回 fb2k。先當成沒被蓋住，ESLyric 在靜態頁面底下先畫好、靜態頁面先淡掉，
+        // 放開時看到的就是歌詞，不會再有一段轉場（2026-12-10 使用者錄影）。切換畫面開著時也不會又被暫停；
+        // 快速點一下、切換畫面沒出來的，照舊等 fb2k 被叫到前面才恢復
+        if (is_alt_tab_switcher(foreground)) {
+#if defined(NOCTURNE_BUILD_DEV)
+            if (g_paused)
+                console::print("[Nocturne] occlusion: Alt+Tab switcher open, resume early");
+#endif
+            return false;
+        }
     }
 
     return is_fully_covered(main);
