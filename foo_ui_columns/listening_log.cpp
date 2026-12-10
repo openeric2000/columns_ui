@@ -2328,6 +2328,7 @@ void export_counts()
     append_json_string(text, root_name);
     text += "}\n";
     size_t rows{};
+    size_t via_canonical{};
     for (const auto& [key, entry] : table) {
         if (core_api::is_shutting_down())
             return;
@@ -2338,9 +2339,16 @@ void export_counts()
         if (ascii_lower(std::string_view(path).substr(0, std::min(path.size(), prefix.size()))) != prefix)
             continue;
         const auto subsong = static_cast<t_uint32>(std::strtoul(key.c_str() + bar + 1, nullptr, 10));
-        pfc::string8 canonical;
-        ::filesystem::g_get_canonical_path(path.c_str(), canonical);
-        const auto handle = metadb::get()->handle_create(canonical, subsong);
+        // 2026-12-10：次數表的路徑本來就是 fb2k handle 去掉 file:// 存的，直接接回去拿 handle，不碰磁碟。
+        // 原本每首先轉標準路徑，會從 E: 逐層開資料夾（14,000 多首），電腦重開機後頭兩分鐘拖慢點歌。
+        // 拿到的 handle 沒資訊（筆電紀錄大小寫不同、已移除的檔）才照原本的轉法再拿一次，輸出跟以前一樣
+        auto handle = metadb::get()->handle_create(("file://" + path).c_str(), subsong);
+        if (metadb_info_container::ptr info; !handle->get_info_ref(info)) {
+            pfc::string8 canonical;
+            ::filesystem::g_get_canonical_path(path.c_str(), canonical);
+            handle = metadb::get()->handle_create(canonical, subsong);
+            ++via_canonical;
+        }
         const auto live = key == playing_key && playing_live >= min_listened_seconds ? playing_live : 0.0;
         const auto found = resolve(handle.get_ptr(), path, subsong, entry, live, main);
         const auto n = count_of(found);
@@ -2356,8 +2364,10 @@ void export_counts()
     }
     if (write_file_atomic(config->export_dir + L"\\main-counts.jsonl", text))
         exported_generation = generation;
-    fb2k::inMainThread([rows] {
-        console::print(fmt::format("Nocturne: play counts exported for the laptop ({} tracks)", rows).c_str());
+    fb2k::inMainThread([rows, via_canonical] {
+        console::print(fmt::format("Nocturne: play counts exported for the laptop ({} tracks, {} resolved via canonical path)",
+            rows, via_canonical)
+                .c_str());
     });
 }
 
