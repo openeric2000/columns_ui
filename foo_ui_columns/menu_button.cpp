@@ -250,6 +250,11 @@ public:
         if (!nocturne_segment::animations_enabled())
             return false;
 
+        // 2026-12-10：整段用實體像素座標。fb2k 是系統 DPI 程式，放在縮放比例跟主螢幕不同的螢幕上（169 的副螢幕）時，
+        // GetWindowRect 拿到的是換算過的座標，但從螢幕 BitBlt 不會換算，截到的是別處的畫面（實測截到播放鍵那一塊），
+        // 蓋上去就閃一下。蓋層視窗也在這個模式下建，位置、大小、截圖都是同一套實體像素，一個像素對一個像素
+        const auto physical = uih::dpi::set_thread_per_monitor_dpi_aware();
+
         RECT rect{};
         GetWindowRect(tree_wnd, &rect);
         const auto width = wil::rect_width(rect);
@@ -367,6 +372,8 @@ private:
             return;
         }
 
+        // 蓋層視窗是用實體像素建的，貼圖的大小也照實體像素算（見 cover）
+        const auto physical = uih::dpi::set_thread_per_monitor_dpi_aware();
         m_buffer.present(m_wnd, nullptr, nullptr, static_cast<BYTE>(std::lround(opacity * 255.f)));
         m_clock.frame_done();
     }
