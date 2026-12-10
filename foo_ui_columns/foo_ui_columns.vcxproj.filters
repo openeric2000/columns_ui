@@ -271,6 +271,12 @@
     <ClCompile Include="now_playing_dsd_source.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
+    <ClCompile Include="now_playing_early_switch.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="now_playing_early_cover.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
     <ClCompile Include="nocturne_segment.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
@@ -840,6 +846,12 @@
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="now_playing_dsd_source.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="now_playing_early_switch.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="now_playing_early_cover.h">
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="nocturne_segment.h">

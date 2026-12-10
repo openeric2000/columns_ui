@@ -461,6 +461,8 @@
     <ClCompile Include="eslyric_context_menu.cpp" />
     <ClCompile Include="cover_line.cpp" />
     <ClCompile Include="now_playing_dsd_source.cpp" />
+    <ClCompile Include="now_playing_early_switch.cpp" />
+    <ClCompile Include="now_playing_early_cover.cpp" />
     <ClCompile Include="nocturne_segment.cpp" />
     <ClCompile Include="rebar_band.cpp" />
     <ClCompile Include="replaygain_mode.cpp" />
@@ -614,6 +616,8 @@
     <ClInclude Include="cover_line.h" />
     <ClInclude Include="listening_log.h" />
     <ClInclude Include="now_playing_dsd_source.h" />
+    <ClInclude Include="now_playing_early_switch.h" />
+    <ClInclude Include="now_playing_early_cover.h" />
     <ClInclude Include="nocturne_segment.h" />
     <ClInclude Include="menu_button.h" />
     <ClInclude Include="rebar_band.h" />

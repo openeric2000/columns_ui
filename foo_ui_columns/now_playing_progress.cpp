@@ -8,6 +8,7 @@
 #include "nocturne_occlusion.h"
 #include "nocturne_timing.h"
 #include "now_playing_dsd_source.h"
+#include "now_playing_early_switch.h"
 
 #pragma comment(lib, "winmm.lib")
 
@@ -452,7 +453,8 @@ View ProgressBar::sample_view()
     view.playing = true;
     view.paused = playback->is_paused();
 
-    const auto length = playback->playback_get_length();
+    // 原生 DSD 換歌、畫面已經提早換成下一首時（2026-12-11，見 now_playing_early_switch.h）用那首的長度
+    const auto length = early_switch::shown_length().value_or(playback->playback_get_length());
     if (length <= 0) {
         m_smoother.reset();
         return view;
@@ -550,6 +552,8 @@ void ProgressBar::tick()
         return;
     }
 
+    // 每格先看要不要提早換歌顯示（原生 DSD 時鐘走到舊歌結尾）；看不到進度條時畫面也看不到，不用提早
+    early_switch::poll();
     const auto view = sample_view();
     apply_view(view);
     set_interval(view.playing && !view.paused ? interval_active_ms : interval_idle_ms);

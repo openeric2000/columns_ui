@@ -16,6 +16,7 @@
 #endif
 #include "now_playing_cover_zoom.h"
 #include "now_playing_dsd_source.h"
+#include "now_playing_early_switch.h"
 #include "menu_items.h"
 #include "next_track_toast.h"
 #include "nocturne_occlusion.h"
@@ -2998,7 +2999,9 @@ void set_dsd_takeover_expected(bool value)
 // dsd_takeover_seconds 秒全是 0。同一首接手後就一直自己讀，換歌重新判斷。fb2k_silent＝這一格 fb2k 的資料全是 0（或拿不到）
 bool use_dsd_source(State& state, double dt, bool fb2k_silent, metadb_handle_ptr& track)
 {
-    if (!play_control::get()->get_now_playing(track) || !track.is_valid()) {
+    // 原生 DSD 換歌、畫面已經提早換成下一首時（2026-12-11，見 now_playing_early_switch.h）讀那首；
+    // 不然這段時間讀的是舊歌檔尾之後，什麼都讀不到，指針掉到底約 1 秒
+    if (!early_switch::get_shown_track(track) || !track.is_valid()) {
         state.dsd_track.release();
         state.dsd_active = false;
         return false;
@@ -3127,7 +3130,7 @@ bool update_needles(State& state, double dt)
         metadb_handle_ptr track;
         if (use_dsd_source(state, dt, !measured || (peaks[0] == 0 && peaks[1] == 0), track)) {
             [[maybe_unused]] const double fb2k_rms[2]{rms[0], rms[1]};
-            const auto position = dsd_source::playback_seconds();
+            const auto position = early_switch::elapsed().value_or(dsd_source::playback_seconds());
             audio_chunk_impl own;
             const auto samples = static_cast<size_t>(window * dsd_source::output_rate);
             measured = dsd_source::read(track, position, samples, own) && measure_chunk(own, rms, peaks);
@@ -3386,7 +3389,8 @@ bool update_spectrum(State& state, double dt)
             visualisation_stream_v3::ptr converter;
             audio_chunk_impl own;
             if (state.spectrum_stream.is_valid() && state.spectrum_stream->service_query_t(converter)
-                && dsd_source::read(track, dsd_source::playback_seconds() + half, spec_fft_size, own)) {
+                && dsd_source::read(track, early_switch::elapsed().value_or(dsd_source::playback_seconds()) + half,
+                    spec_fft_size, own)) {
                 converter->chunk_to_spectrum(own, chunk, half);
                 got = true;
             }

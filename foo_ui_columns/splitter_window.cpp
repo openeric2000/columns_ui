@@ -2404,6 +2404,30 @@ bool FlatSplitterPanel::s_get_now_playing_stage(RECT& screen_rect, HWND& owner)
     return false;
 }
 
+bool FlatSplitterPanel::s_get_now_playing_bar(RECT& screen_rect, HWND& owner)
+{
+    for (size_t index = 0; index < g_instances.get_count(); index++) {
+        const auto splitter = g_instances[index];
+
+        if (!splitter->get_now_playing_bar_panel())
+            continue;
+
+        if (splitter->m_now_playing_animating || splitter->m_now_playing_snapshot_wnd || !splitter->m_wnd)
+            return false;
+
+        RECT bar_rect = splitter->m_now_playing_bar_rect;
+        if (bar_rect.right <= bar_rect.left || bar_rect.bottom <= bar_rect.top)
+            return false;
+
+        MapWindowPoints(splitter->m_wnd, HWND_DESKTOP, reinterpret_cast<POINT*>(&bar_rect), 2);
+        screen_rect = bar_rect;
+        owner = GetAncestor(splitter->m_wnd, GA_ROOT);
+        return true;
+    }
+
+    return false;
+}
+
 wil::unique_hbitmap FlatSplitterPanel::s_capture_now_playing_stage(RECT& screen_rect, HWND& owner)
 {
     if (!s_get_now_playing_stage(screen_rect, owner))

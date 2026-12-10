@@ -9,6 +9,7 @@
 #include "now_playing_style_transition.h"
 #include "now_playing_cover_zoom.h"
 #include "menu_items.h"
+#include "now_playing_early_switch.h"
 #include "splitter.h"
 
 // 展開頁封面⇄資訊卡、切換顯示內容的過渡動畫，說明見 now_playing_style_transition.h
@@ -866,9 +867,9 @@ void cover_before_track_change(const char* reason)
 void CALLBACK on_pre_capture_timer(HWND, UINT, UINT_PTR, DWORD)
 {
     cancel_pre_capture();
-    // 計時器排好之後又被拖進度、暫停的話不截
+    // 計時器排好之後又被拖進度、暫停的話不截；畫面已經提早換成下一首了也不截
     const auto playback = play_control::get();
-    if (!playback->is_playing() || playback->is_paused())
+    if (!playback->is_playing() || playback->is_paused() || early_switch::active())
         return;
     cover_before_track_change("track (natural)");
 }
@@ -881,16 +882,29 @@ void schedule_pre_capture()
 
     const auto playback = play_control::get();
     metadb_handle_ptr track;
-    if (playback->is_paused() || !playback->get_now_playing(track) || !track.is_valid())
+    if (playback->is_paused() || early_switch::active() || !playback->get_now_playing(track) || !track.is_valid())
         return;
 
+    // 跟進度條讀同一個位置（2026-12-11）：原生 DSD 時 fb2k 回報的位置比聲音慢約 1 秒，照它排會在新歌已經唱了才截
     const auto length = track->get_length();
-    const auto remaining = length - playback->playback_get_position();
+    const auto remaining = length - main_menu::get_display_position(false).seconds;
     if (length <= 0 || remaining <= pre_capture_lead_s || remaining > pre_capture_window_s)
         return;
 
     const auto delay = static_cast<UINT>((remaining - pre_capture_lead_s) * 1000.0);
     g_pre_capture_timer = SetTimer(nullptr, 0, std::max(delay, 1u), on_pre_capture_timer);
+}
+
+// 換歌了（fb2k 通知，或原生 DSD 畫面提早換成下一首）：還在等換歌的蓋層開始等 ESLyric 畫好、淡出
+void apply_waiting_cover(const char* reason)
+{
+    cancel_pre_capture();
+    if (g_transition && g_transition->waiting_track) {
+        g_transition->waiting_track = false;
+        g_transition->applied_at = GetTickCount64();
+        ANIM_LOG_LINE(fmt::format("{} t={:.1f} (covered {} ms before)", reason, ANIM_LOG_NOW(),
+            g_transition->applied_at - g_transition->shown_at));
+    }
 }
 
 // 還在等換歌的蓋層拿掉（拖進度、暫停、停止）；已經換歌、正在淡出的不動
@@ -918,16 +932,7 @@ public:
             cover_before_track_change("track (manual)");
     }
 
-    void on_playback_new_track(metadb_handle_ptr track) override
-    {
-        cancel_pre_capture();
-        if (g_transition && g_transition->waiting_track) {
-            g_transition->waiting_track = false;
-            g_transition->applied_at = GetTickCount64();
-            ANIM_LOG_LINE(fmt::format("new track t={:.1f} (covered {} ms before)", ANIM_LOG_NOW(),
-                g_transition->applied_at - g_transition->shown_at));
-        }
-    }
+    void on_playback_new_track(metadb_handle_ptr track) override { apply_waiting_cover("new track"); }
 
     void on_playback_stop(play_control::t_stop_reason reason) override
     {
@@ -948,5 +953,15 @@ public:
 play_callback_static_factory_t<TrackTransitionCallback> g_track_transition_callback;
 
 } // namespace
+
+void on_early_switch()
+{
+    apply_waiting_cover("early switch");
+}
+
+HWND covering_window()
+{
+    return g_transition && g_transition->wnd && IsWindow(g_transition->wnd) ? g_transition->wnd : nullptr;
+}
 
 } // namespace cui::style_transition

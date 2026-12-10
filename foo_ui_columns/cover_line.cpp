@@ -9,6 +9,7 @@
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "now_playing_cover_zoom.h"
+#include "now_playing_early_switch.h"
 #include "popup_dismiss.h"
 #include "splitter.h"
 
@@ -74,7 +75,7 @@ void CALLBACK on_next_marquee_retry(HWND, UINT, UINT_PTR, DWORD)
 // xperf 量到框選 8 秒主執行緒忙 1.95 秒、其中 Album list 0.56 秒。所以：
 // - 框選中先不算，每 0.1 秒看一次，放開後只算一次
 // - 封面下那一排沒顯示「下一首」時照樣算好存著（欄位讀的是存好的值），但不廣播；換到「下一首」那一排時 on_style_changed 會重算版面
-void update_next()
+void update_next(bool broadcast = true)
 {
     if (uih::ListView::s_is_marquee_active()) {
         if (!next_marquee_retry_timer)
@@ -85,8 +86,9 @@ void update_next()
     std::string title;
     std::string artist;
     bool valid{};
+    // 原生 DSD 換歌、畫面已經提早換成下一首時（2026-12-11），「下一首」以提早顯示那首為準
     metadb_handle_ptr now_playing;
-    if (play_control::get()->get_now_playing(now_playing)) {
+    if (early_switch::get_shown_track(now_playing)) {
         if (const auto next = next_track_toast::predict_next_track(now_playing); next.is_valid()) {
             title = format_handle(next, "%title%");
             artist = format_handle(next, "[%artist%]");
@@ -102,7 +104,7 @@ void update_next()
         next_title = std::move(title);
         next_artist = std::move(artist);
     }
-    if (changed && style_for_fields() == style_next)
+    if (broadcast && changed && style_for_fields() == style_next)
         main_menu::refresh_layout_fields();
 }
 
@@ -606,6 +608,15 @@ uint32_t style_for_fields()
     if (const auto preview = preview_style.load())
         return preview;
     return clamp_style(style.get());
+}
+
+void on_early_switch_changed()
+{
+    // 框選中先不算（照 update_next 的規則延後）；呼叫端自己會送一次 refresh_layout_fields，這裡不再廣播
+    if (uih::ListView::s_is_marquee_active())
+        schedule_next_update();
+    else
+        update_next(false);
 }
 
 bool next_text_for_fields(bool artist, std::string& out)
