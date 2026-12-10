@@ -1012,9 +1012,15 @@ private:
     {
         SetDlgItemText(wnd, IDC_TITLE1, nocturne_text::about_tab_title);
         SetDlgItemText(wnd, IDC_ABOUT_NAME, nocturne_text::about_product_name);
+        // 個人版、朋友版用建置腳本算的內部版號（2.0.N，N 是版號 commit 之後的 commit 數，對得回是哪個 commit）；
+        // 開發版、公開版照舊用 nocturne_version
+#if defined(NOCTURNE_BUILD_VERSION)
+        std::wstring version = std::wstring(nocturne_text::about_version_prefix) + NOCTURNE_BUILD_VERSION;
+#else
         std::wstring version = std::wstring(nocturne_text::about_version_prefix) + nocturne_text::nocturne_version;
+#endif
         // 版本號後面接建置腳本給的環境字樣與建置日期（開發版 219／開發版 169／筆電版／個人版／朋友版第幾版，
-        // 見 build_columns_ui.ps1 -Install）；公開版沒有字樣，只顯示版本號
+        // 見 build_columns_ui.ps1 -Install；開發版的日期帶到分鐘）；公開版沒有字樣，只顯示版本號
 #if defined(NOCTURNE_BUILD_LABEL)
         version += NOCTURNE_BUILD_LABEL;
         version += L" · " NOCTURNE_BUILD_DATE;
