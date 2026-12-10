@@ -47,6 +47,22 @@ std::vector<HWND> g_hidden;
 std::vector<std::pair<HWND, HWND>> g_pages;
 // 恢復後等著拿掉靜態頁面的計時器（見 page_remove_delay_ms）
 UINT_PTR g_remove_timer{};
+// 計時器到了是淡出（平常切回來）還是直接拿掉（Alt+Tab：這時 fb2k 還在後面，看不到換頁）
+bool g_fade_on_remove{true};
+
+// 暫停中按下 Alt：面板先在靜態頁面底下顯示、開始畫，靜態頁面還蓋著。記下按下的時刻；
+// 這時 fb2k 被叫到前面（Alt+Tab 放開）就直接拿掉靜態頁面、不淡出（面板已經畫好）；放開 Alt 之後 alt_release_grace_ms
+// 內都沒切到 fb2k，就把面板藏回去（2026-12-10 使用者錄影：快速 Alt+Tab 切換畫面只出現不到 50 ms，看切換畫面來不及）。
+// 不看 Tab：Win10 的 Alt+Tab 由 explorer 先攔走，Tab 不會送到 Raw Input（219 實測，Console 只記到 Alt）。
+// 打遊戲按住 Alt（例如 LoL 自我施放）時，只有按著的那段（加放開後那一小段）面板在畫
+std::optional<ULONGLONG> g_primed_since;
+std::optional<ULONGLONG> g_alt_released_at;
+// 放開 Alt 到 fb2k 被叫到前面通常只差幾十 ms，留寬一點
+constexpr ULONGLONG alt_release_grace_ms = 300;
+// 收鍵盤 Raw Input 的訊息視窗：只在暫停中登記，只收不攔（不加 RIDEV_NOLEGACY），不會拖慢別的程式打字
+constexpr wchar_t key_class_name[] = L"columns_ui_nocturne_occlusion_keys";
+HWND g_key_wnd{};
+bool g_listening{};
 
 // fb2k 是「系統 DPI 感知」：別台螢幕上的視窗，GetWindowRect 給的是換算過的座標，DWM 給的外框卻是實際像素，
 // 兩種混著算會錯。檢查的這一小段把這條執行緒切成「每台螢幕各自感知」，所有座標都變成實際像素
@@ -209,7 +225,7 @@ bool is_covered_now(HWND main)
 
         // Alt+Tab 切換畫面開著：使用者可能正要切回 fb2k。先當成沒被蓋住，ESLyric 在靜態頁面底下先畫好、靜態頁面先淡掉，
         // 放開時看到的就是歌詞，不會再有一段轉場（2026-12-10 使用者錄影）。切換畫面開著時也不會又被暫停；
-        // 快速點一下、切換畫面沒出來的，照舊等 fb2k 被叫到前面才恢復
+        // 快速點一下、切換畫面一閃就沒的，靠暫停中收鍵盤（Alt 按下面板就先畫，見 on_raw_key）
         if (is_alt_tab_switcher(foreground)) {
 #if defined(NOCTURNE_BUILD_DEV)
             if (g_paused)
@@ -300,6 +316,101 @@ void keep_eslyric_panels_hidden(HWND main)
         hide_eslyric_panels(main);
 }
 
+// Alt 按下：面板顯示回來（不搶焦點），靜態頁面還在上面蓋著
+void prime()
+{
+    g_alt_released_at.reset();
+    if (!g_paused || g_primed_since)
+        return;
+    for (const auto wnd : g_hidden) {
+        if (IsWindow(wnd))
+            ShowWindow(wnd, SW_SHOWNA);
+    }
+    g_primed_since = GetTickCount64();
+#if defined(NOCTURNE_BUILD_DEV)
+    console::print("[Nocturne] occlusion: Alt down, panels drawing under static page");
+#endif
+}
+
+// Alt 放開、沒切到 fb2k：面板藏回去，回到暫停
+void unprime()
+{
+    if (!g_primed_since)
+        return;
+    g_primed_since.reset();
+    g_alt_released_at.reset();
+    for (const auto wnd : g_hidden) {
+        if (IsWindow(wnd) && (GetWindowLongPtr(wnd, GWL_STYLE) & WS_VISIBLE))
+            ShowWindow(wnd, SW_HIDE);
+    }
+#if defined(NOCTURNE_BUILD_DEV)
+    console::print("[Nocturne] occlusion: Alt up, panels hidden again");
+#endif
+}
+
+void on_raw_key(HRAWINPUT input)
+{
+    RAWINPUT data{};
+    UINT size = sizeof(data);
+    if (GetRawInputData(input, RID_INPUT, &data, &size, sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1))
+        return;
+    if (data.header.dwType != RIM_TYPEKEYBOARD)
+        return;
+
+    const auto& key = data.data.keyboard;
+    if (key.VKey != VK_MENU && key.VKey != VK_LMENU && key.VKey != VK_RMENU)
+        return;
+
+    if ((key.Flags & RI_KEY_BREAK) == 0) {
+        prime();
+    } else if (g_primed_since) {
+        // 放開時先不藏：Alt+Tab 放開後 fb2k 才會被叫到前面，藏回去交給 check() 等 alt_release_grace_ms
+        g_alt_released_at = GetTickCount64();
+    }
+}
+
+LRESULT CALLBACK key_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) noexcept
+{
+    if (msg == WM_INPUT) {
+        try {
+            on_raw_key(reinterpret_cast<HRAWINPUT>(lp));
+        } catch (...) {
+        }
+    }
+    return DefWindowProc(wnd, msg, wp, lp);
+}
+
+// 暫停中才收鍵盤：on = true 登記、false 取消。登記失敗就照舊只靠切換畫面與主視窗被啟用來恢復
+void listen_for_keys(bool on)
+{
+    if (on == g_listening)
+        return;
+
+    if (on && !g_key_wnd) {
+        static const bool registered = [] {
+            WNDCLASSEX wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = key_wndproc;
+            wc.hInstance = core_api::get_my_instance();
+            wc.lpszClassName = key_class_name;
+            return RegisterClassEx(&wc) != 0;
+        }();
+        if (registered)
+            g_key_wnd = CreateWindowEx(
+                0, key_class_name, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, core_api::get_my_instance(), nullptr);
+    }
+    if (!g_key_wnd)
+        return;
+
+    RAWINPUTDEVICE device{};
+    device.usUsagePage = 0x01; // Generic Desktop
+    device.usUsage = 0x06; // Keyboard
+    device.dwFlags = on ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+    device.hwndTarget = on ? g_key_wnd : nullptr;
+    if (RegisterRawInputDevices(&device, 1, sizeof(device)))
+        g_listening = on;
+}
+
 void CALLBACK on_timer(HWND, UINT, UINT_PTR, DWORD) noexcept;
 
 void set_interval(UINT interval_ms)
@@ -325,6 +436,7 @@ void pause(HWND main)
     hide_eslyric_panels(main);
     relayout_overlays();
     set_interval(paused_check_interval_ms);
+    listen_for_keys(true);
 #if defined(NOCTURNE_BUILD_DEV)
     console::print(fmt::format("[Nocturne] occlusion: paused ({} panel(s) hidden)", g_hidden.size()).c_str());
 #endif
@@ -344,7 +456,11 @@ void fade_out_pages()
 void CALLBACK on_remove_timer(HWND, UINT, UINT_PTR, DWORD) noexcept
 {
     try {
-        fade_out_pages();
+        if (g_fade_on_remove) {
+            fade_out_pages();
+        } else {
+            destroy_pages();
+        }
         if (g_alive)
             relayout_overlays();
     } catch (...) {
@@ -359,6 +475,9 @@ void resume(bool immediate = false)
 
     g_paused = false;
     g_covered_since.reset();
+    const auto primed_since = std::exchange(g_primed_since, std::nullopt);
+    g_alt_released_at.reset();
+    listen_for_keys(false);
 
     // 顯示回來但不搶焦點。靜態頁面還在最上面，面板在底下畫好第一格之後才拿掉
     for (const auto wnd : g_hidden) {
@@ -367,12 +486,17 @@ void resume(bool immediate = false)
     }
     g_hidden.clear();
 
-    if (immediate || g_pages.empty()) {
+    // 按 Alt 時面板就開始畫了：只補足畫第一格的時間，到了直接拿掉、不淡出
+    const auto primed_ms = primed_since ? GetTickCount64() - *primed_since : 0;
+
+    if (immediate || g_pages.empty() || (primed_since && primed_ms >= page_remove_delay_ms)) {
         destroy_pages();
         if (!immediate)
             relayout_overlays();
     } else {
-        g_remove_timer = SetTimer(nullptr, g_remove_timer, page_remove_delay_ms, on_remove_timer);
+        g_fade_on_remove = !primed_since;
+        const auto delay = primed_since ? page_remove_delay_ms - static_cast<UINT>(primed_ms) : page_remove_delay_ms;
+        g_remove_timer = SetTimer(nullptr, g_remove_timer, delay, on_remove_timer);
     }
     set_interval(check_interval_ms);
 #if defined(NOCTURNE_BUILD_DEV)
@@ -391,6 +515,18 @@ void check()
     }
 
     if (g_paused) {
+        // Alt 按著、或剛放開還在等 fb2k 被叫到前面：面板正在靜態頁面底下畫，不藏。
+        // 放開的通知漏掉（例如 Ctrl+Alt+Del 換到安全桌面）就從這裡開始算
+        if (g_primed_since) {
+            if (GetAsyncKeyState(VK_MENU) & 0x8000)
+                return;
+            const auto now = GetTickCount64();
+            if (!g_alt_released_at)
+                g_alt_released_at = now;
+            if (now - *g_alt_released_at < alt_release_grace_ms)
+                return;
+            unprime();
+        }
         keep_eslyric_panels_hidden(main);
         return;
     }
@@ -425,6 +561,10 @@ public:
         // 還在暫停就先把面板顯示回來，免得帶著藏起來的狀態收尾
         resume(true);
         destroy_pages();
+        listen_for_keys(false);
+        if (g_key_wnd)
+            DestroyWindow(g_key_wnd);
+        g_key_wnd = nullptr;
         if (g_timer)
             KillTimer(nullptr, g_timer);
         g_timer = 0;
