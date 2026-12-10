@@ -22,6 +22,9 @@ extern fbh::ConfigUint32 style;
 // 標題格式欄位用（任何執行緒都可以呼叫）：目前的樣式（1～3）、下一首的歌名或藝人（沒有下一首時傳回 false）
 uint32_t style_for_fields();
 bool next_text_for_fields(bool artist, std::string& out);
+// 原生 DSD 提早換歌顯示進入、離開時（2026-12-11，見 now_playing_early_switch.h）：「下一首」改以畫面上那首為準重算。
+// 只更新存著的值、不廣播（呼叫端會送一次 refresh_layout_fields）。主執行緒呼叫
+void on_early_switch_changed();
 
 HWND create(HWND parent);
 void layout(HWND wnd, const RECT& bar_rect);

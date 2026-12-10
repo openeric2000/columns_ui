@@ -20,6 +20,7 @@
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "nocturne_timing.h"
+#include "now_playing_early_switch.h"
 #include "splitter.h"
 
 #pragma comment(lib, "shlwapi.lib")
@@ -1338,6 +1339,10 @@ std::optional<Controller::Want> Controller::evaluate()
     if (Clock::now() < m_suppress_until)
         return {};
 
+    // 畫面已經提早換成下一首（2026-12-11）：提示講的那首已經在唱了
+    if (early_switch::active())
+        return {};
+
     Want want;
     {
         diag::Section section("stage");
@@ -1797,6 +1802,11 @@ metadb_handle_ptr predict_next_track(const metadb_handle_ptr& now_playing)
 {
     const auto next = resolve_next(now_playing);
     return next ? next->handle : metadb_handle_ptr{};
+}
+
+void on_early_switch()
+{
+    controller().on_new_track();
 }
 
 bool gdiplus_fonts_ready()

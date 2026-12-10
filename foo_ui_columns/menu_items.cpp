@@ -27,6 +27,7 @@
 #include "cover_line.h"
 #include "listening_log.h"
 #include "now_playing_dsd_source.h"
+#include "now_playing_early_switch.h"
 
 namespace cui::main_menu {
 
@@ -1672,6 +1673,9 @@ DisplayPosition get_display_position(bool paused)
 {
     // 暫停時記下的位置已經是定錨時鐘的值（見 PausedPositionPlayCallback::on_playback_pause），所以暫停中不用再看定錨
     if (!paused) {
+        // 原生 DSD 換歌、畫面已經提早換成下一首（2026-12-11，見 now_playing_early_switch.h）：從提早那一刻起算
+        if (const auto early = early_switch::elapsed())
+            return {*early, true};
         if (const auto anchored = dsd_source::stalled_track_position())
             return {*anchored, true};
     }
@@ -1697,7 +1701,8 @@ void set_seek_preview(std::optional<double> seconds)
     static ULONGLONG last_refresh_tick = 0;
 
     const auto position_ms = seconds ? std::llround(std::max(0.0, *seconds) * 1000.0) : int64_t{-1};
-    const auto length = playback_control::get()->playback_get_length();
+    // 提早換歌顯示期間（2026-12-11）剩餘時間照提早顯示那首的長度算
+    const auto length = early_switch::shown_length().value_or(playback_control::get()->playback_get_length());
     const auto length_ms = length > 0 ? std::llround(length * 1000.0) : int64_t{-1};
     commands::seek_preview_length_ms = length_ms;
     commands::seek_preview_ms = position_ms;

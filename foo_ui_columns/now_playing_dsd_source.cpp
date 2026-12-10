@@ -5,6 +5,7 @@
 #endif
 
 #include "now_playing_dsd_source.h"
+#include "now_playing_early_switch.h"
 #if defined(NOCTURNE_BUILD_DEV)
 #include "config_vars.h"
 #endif
@@ -713,6 +714,13 @@ public:
             m_last_time = 0;
             return {};
         }
+#if defined(NOCTURNE_BUILD_DEV)
+        // 交還後 1 秒記一次時鐘與 fb2k 回報的位置差多少（開發版，在 219 對照「自然換歌後回報的位置慢多少」用）
+        if (m_check_at > 0 && now >= m_check_at) {
+            m_check_at = 0;
+            console::print(fmt::format("[nocturne early] 1 s after handoff clock={:.3f} reported={:.3f}", clock, reported).c_str());
+        }
+#endif
         m_last_position = clock;
         m_last_time = now;
         return clock;
@@ -735,6 +743,23 @@ public:
         m_deciding = true;
         m_last_time = 0;
         m_pause_position.reset();
+    }
+    // 提早換歌顯示交還的這首（2026-12-11，見 now_playing_early_switch.h）：畫面早就換過來了、時鐘已經從提早那一刻接著走，
+    // 這首直接當成會晚，不再看 fb2k 回報的位置判斷——自然換歌後回報的位置不一定會停，只是一直慢約 1 秒，
+    // 照判斷規則 1 秒後會改回 fb2k 的位置，時間文字倒退一秒（2026-12-11 量測看到的「0:01 → 0:00 → 0:01」）
+    void continue_stalled(const metadb_handle_ptr& track)
+    {
+        m_track_checked = true;
+        m_candidate = is_candidate(track);
+        m_stalled = m_candidate;
+        s_expect_stall = s_expect_stall || m_candidate;
+        m_armed = true;
+        m_deciding = false;
+        m_last_time = 0;
+        m_pause_position.reset();
+#if defined(NOCTURNE_BUILD_DEV)
+        m_check_at = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() + 1.0;
+#endif
     }
     // 跳轉：重新量這一次有沒有停住（暫停中跳轉時，暫停位置改成跳轉目標，見 menu_items.cpp）
     void reset_seek()
@@ -776,6 +801,9 @@ private:
     double m_last_position{};
     double m_last_time{};
     std::optional<double> m_pause_position;
+#if defined(NOCTURNE_BUILD_DEV)
+    double m_check_at{};
+#endif
 };
 StallWatch g_stall_watch;
 
@@ -791,10 +819,15 @@ public:
         g_clock.reset();
         g_stall_watch.reset_track();
     }
-    void on_playback_new_track(metadb_handle_ptr) override
+    void on_playback_new_track(metadb_handle_ptr track) override
     {
         g_clock.reset();
         g_stall_watch.reset_track();
+        // 畫面已經提早換成這首了：時鐘從提早那一刻接著走（不定錨在 fb2k 回報的、慢了約 1 秒的位置）
+        if (const auto handoff = early_switch::on_new_track(track); handoff && handoff->matched) {
+            g_clock.anchor_at(handoff->elapsed);
+            g_stall_watch.continue_stalled(track);
+        }
     }
     void on_playback_stop(play_control::t_stop_reason) override
     {
