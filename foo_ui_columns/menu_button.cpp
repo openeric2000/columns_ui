@@ -6,6 +6,7 @@
 #include "nocturne_layered.h"
 #include "nocturne_popup_motion.h"
 #include "nocturne_segment.h"
+#include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "nocturne_tooltip.h"
 #include "ng_playlist/ng_playlist.h"
@@ -26,6 +27,8 @@
 //   全部收合時收之前的樹畫面蓋在上面 0.18 秒淡掉（E2）；按鈕寬度照舊用「全部收合」量，字置中
 // - 2026-12-10 三顆按鈕的滑過提示從 Windows 原生提示框改成 Nocturne 自己畫的（nocturne_tooltip::show_below），
 //   跟播放頁「隨機一首」「加入佇列」同一個樣子：按鈕正下方置中、圓角陰影、主題字型（使用者覺得原生的跟那邊不一樣很怪）
+// - 2026-12-10 滑過、按下的底色從直角改成圓角 6（使用者問圓角會不會比較現代，從預覽 mockups\topbar-corner-preview.html 選 B；
+//   平常照舊沒有框，不做加入佇列那種有外框的膠囊）
 
 namespace cui::panels::menu_button {
 
@@ -56,6 +59,8 @@ constexpr int button_size = 40;
 constexpr int button_margin = 4;
 constexpr int glyph_font_size = 20;
 constexpr int text_button_padding = 12;
+// 滑過、按下底色的圓角（2026-12-10 使用者從預覽選 B「小圓角 6」）
+constexpr int button_corner_radius = 6;
 
 // 文字按鈕的字色：文字色往背景色混的比例。平常跟未選的分頁一樣；不能按時更淡（預覽定的 rgb(78,78,78)）
 constexpr double text_button_blend = 0.62;
@@ -543,23 +548,39 @@ void MenuButton::paint(HDC dc) const
 
         const auto fill_colour
             = is_pressed ? blend(pressed_fill_blend) : (is_hot ? blend(hot_fill_blend) : background_colour);
-        if (is_pressed || is_hot) {
-            const wil::unique_hbrush hot_brush(CreateSolidBrush(fill_colour));
-            FillRect(dc, &button_rect, hot_brush.get());
-        }
+        const auto is_bar_drawn = button == Button::collapse && m_bar_opacity > 0.f && m_bar_progress > 0.f;
 
-        // 收合按住的底線（2026-12-10 使用者從預覽選 A）：按鈕底部從左往右長；淡掉時往底色混
-        if (button == Button::collapse && m_bar_opacity > 0.f && m_bar_progress > 0.f) {
-            const auto mix = [this](int under, int over) {
-                return gsl::narrow_cast<BYTE>(std::lround(under + (over - under) * m_bar_opacity));
-            };
-            const auto bar_colour = RGB(mix(GetRValue(fill_colour), hold_bar_grey),
-                mix(GetGValue(fill_colour), hold_bar_grey), mix(GetBValue(fill_colour), hold_bar_grey));
-            const auto bar_width = static_cast<int>(std::lround(wil::rect_width(button_rect) * m_bar_progress));
-            const RECT bar{button_rect.left, button_rect.bottom - uih::scale_dpi_value(hold_bar_height_dip),
-                button_rect.left + bar_width, button_rect.bottom};
-            const wil::unique_hbrush bar_brush(CreateSolidBrush(bar_colour));
-            FillRect(dc, &bar, bar_brush.get());
+        // 滑過、按下的底色是圓角方塊（2026-12-10 使用者從預覽 mockups\topbar-corner-preview.html 選 B），
+        // 用 GDI+ 反鋸齒畫；Graphics 在畫字之前就結束，免得跟後面的 GDI DrawText 搶 DC
+        if (is_pressed || is_hot || is_bar_drawn) {
+            Gdiplus::Graphics g(dc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            const Gdiplus::RectF shape(static_cast<float>(button_rect.left), static_cast<float>(button_rect.top),
+                static_cast<float>(wil::rect_width(button_rect)), static_cast<float>(wil::rect_height(button_rect)));
+            Gdiplus::GraphicsPath path;
+            nocturne_surface::add_rounded(path, shape, static_cast<float>(uih::scale_dpi_value(button_corner_radius)));
+
+            if (is_pressed || is_hot) {
+                const Gdiplus::SolidBrush fill_brush(
+                    Gdiplus::Color(GetRValue(fill_colour), GetGValue(fill_colour), GetBValue(fill_colour)));
+                g.FillPath(&fill_brush, &path);
+            }
+
+            // 收合按住的底線（2026-12-10 使用者從預覽選 A）：按鈕底部從左往右長；淡掉時往底色混；
+            // 裁在圓角裡，兩端順著圓角切掉一點
+            if (is_bar_drawn) {
+                const auto mix = [this](int under, int over) {
+                    return gsl::narrow_cast<BYTE>(std::lround(under + (over - under) * m_bar_opacity));
+                };
+                const Gdiplus::SolidBrush bar_brush(Gdiplus::Color(mix(GetRValue(fill_colour), hold_bar_grey),
+                    mix(GetGValue(fill_colour), hold_bar_grey), mix(GetBValue(fill_colour), hold_bar_grey)));
+                const auto bar_height = static_cast<float>(uih::scale_dpi_value(hold_bar_height_dip));
+                g.SetClip(&path);
+                g.FillRectangle(&bar_brush, shape.X, shape.GetBottom() - bar_height,
+                    std::round(shape.Width * m_bar_progress), bar_height);
+                g.ResetClip();
+            }
         }
 
         if (button == Button::menu) {
