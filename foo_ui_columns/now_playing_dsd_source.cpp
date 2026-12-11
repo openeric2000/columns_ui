@@ -13,6 +13,12 @@
 
 #include <deque>
 
+// DSD 時鐘「定錨後照回報位置＋0.92 秒校正」只編進這台（219 的 HoloAudio ASIO 量的）的環境：個人版、219／169 開發版。
+// 筆電版是開發版程式碼，建置腳本 -Install laptop 時多定義 NOCTURNE_BUILD_LAPTOP 分開（2026-12-11 Step 10）
+#if defined(NOCTURNE_BUILD_PERSONAL) || (defined(NOCTURNE_BUILD_DEV) && !defined(NOCTURNE_BUILD_LAPTOP))
+#define NOCTURNE_DAC_LAG_MEASURED
+#endif
+
 // 播 DSD 時給 VU／頻譜用的 PCM，說明見 now_playing_dsd_source.h
 
 namespace cui::dsd_source {
@@ -191,6 +197,20 @@ std::optional<std::wstring> local_path_of(const metadb_handle_ptr& track)
     if (GetDriveType(root) != DRIVE_FIXED)
         return {};
     return path;
+}
+
+// 副檔名是不是 .dff／.dsf（只看路徑字串，網路分享、網路磁碟也算）。判斷「這首會不會晚」用（StallWatch）：
+// 原本跟 VU 讀檔共用 is_candidate（只限本機硬碟），朋友版、筆電版從網路分享播 DSD，Step 1～9 都不會啟動（2026-12-11 Step 10）
+bool is_dsd_file(const metadb_handle_ptr& track)
+{
+    if (!track.is_valid())
+        return false;
+    const std::string_view path = track->get_path();
+    const auto ends_with = [&](const char* extension) {
+        const auto length = strlen(extension);
+        return path.size() > length && _stricmp(path.data() + path.size() - length, extension) == 0;
+    };
+    return ends_with(".dff") || ends_with(".dsf");
 }
 
 // ---- DSD → 44.1 kHz ----
@@ -770,8 +790,14 @@ public:
     // 定錨後照 fb2k 回報的位置校正一次（Step 9，2026-12-11）。只有 StallWatch 判定這首會晚（原生 DSD）時才呼叫：
     // fb2k 回報的位置穩定下來以後比聲音慢 dac_lag_s，各種開始方式都一樣；時鐘的錨點則看開始方式早 0.12～0.23 秒。
     // 定錨後 settle_from_s～settle_to_s 秒收「回報位置＋dac_lag_s」當目標（取第 10 百分位），時鐘照 slew_rate 慢慢收過去，不跳
+    // 0.92 秒是 219 這台量的，只有這台的環境（個人版＝主環境、219／169 開發版）校正；朋友版、筆電版、公開版是別台 DAC，
+    // 差距不知道，不校正（比 0.92 大的 DAC 會被調成畫面比聲音晚）。開頭等 DAC 不受影響，各版都做（2026-12-11 Step 10）
     void settle(double reported)
     {
+#if !defined(NOCTURNE_DAC_LAG_MEASURED)
+        (void)reported;
+        return;
+#else
         if (m_settle != Settle::pending || m_hold != Hold::done || m_samples.empty() || !dac_correction_wanted())
             return;
         const auto now = seconds_now();
@@ -797,6 +823,7 @@ public:
             age, delta, *lo - m_samples.front().second, *hi - m_samples.front().second, m_settle_targets.size(),
             apply ? "" : " skipped")
                 .c_str());
+#endif
 #endif
     }
 
@@ -913,7 +940,7 @@ bool PositionClock::dac_correction_wanted()
 }
 
 // 進度條與時間文字什麼時候改用定錨時鐘（2026-11-30，見 stalled_track_position）。進度條、時間文字看不到 fb2k 給視覺化的資料，
-// 不知道是不是原生 DSD，所以看症狀：本機 DSD 跳轉或換歌後 0.3～2 秒內，fb2k 回報的位置比時鐘落後超過 0.25 秒，就當這首會停住，
+// 不知道是不是原生 DSD，所以看症狀：DSD 檔（本機、網路分享都算，見 is_dsd_file）跳轉或換歌後 0.3～2 秒內，fb2k 回報的位置比時鐘落後超過 0.25 秒，就當這首會停住，
 // 之後整首都用時鐘。PCM 輸出（SACD 設 PCM）回報的位置不會停，照舊用 fb2k 的。上一首停過的話下一首一開始就先用時鐘
 // （不然每首前 0.3 秒紅線停住、偵測到才往前跳 0.3 秒）；跳轉後 1 秒回報的位置一直正常就改回 fb2k 的。
 // 暫停、繼續不改判斷。219 錄影（2026-11-30）：停住過的這首按暫停時，fb2k 回報的位置比聲音慢約 0.9 秒，時間文字退一秒、紅線往回跳，
@@ -928,7 +955,7 @@ public:
         if (!m_track_checked) {
             m_track_checked = true;
             metadb_handle_ptr track;
-            m_candidate = api->get_now_playing(track) && is_candidate(track);
+            m_candidate = api->get_now_playing(track) && is_dsd_file(track);
             m_stalled = m_candidate && s_expect_stall;
             m_length = m_candidate ? track->get_length() : 0;
         }
@@ -1004,7 +1031,7 @@ public:
     {
         force_unpublish();
         m_track_checked = true;
-        m_candidate = is_candidate(track);
+        m_candidate = is_dsd_file(track);
         m_stalled = m_candidate;
         m_length = m_candidate ? track->get_length() : 0;
         s_expect_stall = s_expect_stall || m_candidate;
@@ -1106,7 +1133,7 @@ public:
 #if defined(NOCTURNE_BUILD_DEV)
         {
             // Step 9-1：哪種開始（自然換歌／手動換歌／從停止開始播）、上一首和這首是不是原生 DSD
-            const bool dsd = is_candidate(track);
+            const bool dsd = is_dsd_file(track);
             const char* previous = m_start.starts_with("start") ? "none" : (m_previous_dsd ? "dsd" : "pcm");
             g_anchor_trace.set_kind(fmt::format("{} {}->{}{}", m_start.empty() ? "natural" : m_start, previous,
                 dsd ? "dsd" : "pcm", handoff && handoff->matched ? " handoff" : ""));
