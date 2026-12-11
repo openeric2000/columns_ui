@@ -21,7 +21,7 @@ bool read(const metadb_handle_ptr& track, double end_seconds, size_t samples, au
 double playback_seconds();
 
 // 進度條與時間文字用（2026-11-30）：ASIO 送原生 DSD 時，跳轉或換歌後 fb2k 回報的位置會停約 1.1～1.6 秒、之後整首都慢那麼多，
-// 聲音其實馬上就出來了（使用者在 219 聽過）。這首偵測到這種停住時，傳回跟 VU 同一套定錨時鐘的位置；沒偵測到、不是本機 DSD、
+// 聲音其實馬上就出來了（使用者在 219 聽過）。這首偵測到這種停住時，傳回跟 VU 同一套定錨時鐘的位置；沒偵測到、不是 DSD 檔（2026-12-11 起網路分享上的也算，VU 讀檔照舊只限本機）、
 // 沒在播或暫停中都傳回空，照舊用 fb2k 回報的位置。主執行緒呼叫
 std::optional<double> stalled_track_position();
 
