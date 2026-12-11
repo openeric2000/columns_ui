@@ -8,7 +8,7 @@
 // - 只在時鐘判定這首會晚（StallWatch）時才提早；FLAC、SACD 設 PCM 不受影響。不寫死 1.1 秒
 // - 播放列與展開頁的文字是 ESLyric 照 main.xml 排的，Nocturne 叫不動它：提供 %cui_early% 與 %cui_early_<欄位名>%，
 //   main.xml 每個跟歌有關的欄位寫成 $if(%cui_early%,%cui_early_欄位%,%欄位%)。封面另外蓋一張（now_playing_early_cover.h）
-// - ESLyric 的歌詞、背景圖還是等 fb2k 通知才換（ESLyric 自己聽通知）；通知到了之後歌詞讀到的位置已經校正過（now_playing_position_fix.h）
+// - ESLyric 的歌詞在提早那一刻也換成下一首（now_playing_lyric_early.h）；通知到了之後歌詞讀到的位置已經校正過（now_playing_position_fix.h）
 // 計畫書：docs\計畫書\播放器與介面\DSD換歌時畫面提早換計畫書.md
 
 namespace cui::early_switch {

@@ -12,6 +12,7 @@
 #include "next_track_toast.h"
 #include "now_playing_dsd_source.h"
 #include "now_playing_early_cover.h"
+#include "now_playing_lyric_early.h"
 #include "now_playing_position_fix.h"
 #include "now_playing_style_transition.h"
 
@@ -117,15 +118,18 @@ void enter(const metadb_handle_ptr& from, const metadb_handle_ptr& next, double 
     style_transition::on_early_switch();
     next_track_toast::on_early_switch();
     notify_text();
+    // ESLyric 的歌詞也換成下一首（now_playing_lyric_early.h）
+    lyric_early::on_enter(from, next, start);
 }
 
-// 退回 fb2k 的狀態（停止、跳轉、暫停、等太久）
-void cancel(const char* reason)
+// 退回 fb2k 的狀態（停止、跳轉、暫停、等太久）。switch_back＝ESLyric 要換回舊歌（停止、重新開始播時 fb2k 自己會通知）
+void cancel(const char* reason, bool switch_back = true)
 {
     if (!g_active)
         return;
     log(fmt::format("cancel ({}) after {:.3f} s", reason, seconds_now() - g_start));
     set_state(false, {}, {});
+    lyric_early::on_cancel(switch_back);
     early_cover::hide();
     notify_text();
 }
@@ -140,14 +144,14 @@ public:
     void on_playback_starting(play_control::t_track_command, bool) override
     {
         g_gave_up.release();
-        cancel("starting");
+        cancel("starting", false);
     }
     void on_playback_new_track(metadb_handle_ptr track) override { on_new_track(track); }
     void on_playback_stop(play_control::t_stop_reason reason) override
     {
         g_gave_up.release();
         if (reason != play_control::stop_reason_starting_another)
-            cancel("stop");
+            cancel("stop", false);
     }
     void on_playback_seek(double) override
     {
@@ -333,6 +337,7 @@ std::optional<Handoff> on_new_track(const metadb_handle_ptr& track)
     log(fmt::format("new track after {:.3f} s matched={} track={} reported={:.3f}", handoff.elapsed,
         handoff.matched ? 1 : 0, label_of(track), position_fix::original_position()));
     set_state(false, {}, {});
+    lyric_early::on_handoff();
     early_cover::on_new_track(handoff.matched);
     cover_line::on_early_switch_changed();
     g_notified_result = handoff;
