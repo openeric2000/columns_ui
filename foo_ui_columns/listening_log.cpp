@@ -1601,7 +1601,9 @@ void start(const metadb_handle_ptr& track)
     std::string prefix = fmt::format("{{\"t\":{},\"p\":", start_ms);
     append_json_string(prefix, native_path(track));
     const auto meta = track_meta(track);
-    prefix += fmt::format(",\"len\":{:.1f},\"ti\":", track->get_length());
+    // s＝子曲目：統計頁用「路徑|子曲目」找詳細頁、認停下來的那首。DSD（.dff／.dsf）的子曲目是 1，cue 分軌各不同，
+    // 沒寫的話網頁當成 0，DSD 正在播放的歌名不能點、停止後同一首在清單重複（2026-12-11）
+    prefix += fmt::format(",\"s\":{},\"len\":{:.1f},\"ti\":", track->get_subsong_index(), track->get_length());
     append_json_string(prefix, meta.title);
     prefix += ",\"ar\":";
     append_json_string(prefix, meta.artist);
