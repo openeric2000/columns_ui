@@ -5,6 +5,9 @@
 #endif
 
 #include "now_playing_position_fix.h"
+#include "now_playing_lyric_early.h"
+
+#include <intrin.h>
 
 #if defined(NOCTURNE_BUILD_DEV)
 #include "config_vars.h"
@@ -20,6 +23,8 @@ namespace {
 // 加上 playback_control 宣告在它前面的 16 個（get_now_playing … playback_can_seek），見 SDK playback_control.h。
 // vtable 的排法是 SDK 定的介面，核心和每個元件都照這個排，不會因為版本不同而變
 constexpr size_t get_position_slot = 19;
+// get_now_playing 是 playback_control 的第一個（service_base 3 個之後）：提早換歌時只對 ESLyric 回答下一首（now_playing_lyric_early.h）
+constexpr size_t get_now_playing_slot = 3;
 // 校正後的位置跟 fb2k 原本的差超過這麼多就照傳原本的（自然換歌後差約 1.04 秒、跳轉後停住約 1.1～1.6 秒；同定錨時鐘的 jump_s）
 constexpr double guard_s = 2.5;
 
@@ -75,26 +80,69 @@ bool enabled()
 #if defined(_M_X64)
 // x64 的成員函式：this 放在第一個參數（rcx），double 從 xmm0 傳回，跟一般函式一樣
 using GetPositionFn = double (*)(playback_control*);
+using GetNowPlayingFn = bool (*)(playback_control*, metadb_handle_ptr&);
+using FormatTitleFn = bool (*)(playback_control*, titleformat_hook*, pfc::string_base&,
+    const service_ptr_t<titleformat_object>&, titleformat_text_filter*, playback_control::t_display_level);
+
+// 換掉的格子（slot_index 是下面 g_slots 的順序）
+constexpr size_t format_title_slot = 20;
+constexpr size_t index_now_playing = 0;
+constexpr size_t index_position = 1;
+constexpr size_t index_format_title = 2;
+constexpr std::array<size_t, 3> g_slots{get_now_playing_slot, get_position_slot, format_title_slot};
 
 // 換掉的 vtable 與原本的函式（v2、v3、v4 拿到的物件 vtable 如果不同，各換各的）
 struct Patched {
     void** vtable{};
-    GetPositionFn original{};
+    std::array<void*, g_slots.size()> original{};
 };
 std::array<Patched, 4> g_patched{};
 size_t g_patched_count{};
 
-GetPositionFn original_of(playback_control* self)
+template <class Fn>
+Fn original_of(playback_control* self, size_t index)
 {
     const auto vtable = *reinterpret_cast<void***>(self);
     for (size_t i = 0; i < g_patched_count; ++i)
         if (g_patched[i].vtable == vtable)
-            return g_patched[i].original;
+            return reinterpret_cast<Fn>(g_patched[i].original[index]);
     return nullptr;
 }
 
-double hooked_get_position(playback_control* self)
+GetPositionFn original_of(playback_control* self)
 {
+    return original_of<GetPositionFn>(self, index_position);
+}
+
+__declspec(noinline) bool hooked_get_now_playing(playback_control* self, metadb_handle_ptr& out)
+{
+    if (lyric_early::now_playing_for_caller(_ReturnAddress(), out))
+        return true;
+    const auto original_fn = original_of<GetNowPlayingFn>(self, index_now_playing);
+    if (!original_fn) {
+        out.release();
+        return false;
+    }
+    return original_fn(self, out);
+}
+
+__declspec(noinline) bool hooked_format_title(playback_control* self, titleformat_hook* hook, pfc::string_base& out,
+    const service_ptr_t<titleformat_object>& script, titleformat_text_filter* filter,
+    playback_control::t_display_level level)
+{
+    if (lyric_early::format_title_for_caller(_ReturnAddress(), hook, out, script, filter))
+        return true;
+    const auto original_fn = original_of<FormatTitleFn>(self, index_format_title);
+    if (!original_fn)
+        return false;
+    return original_fn(self, hook, out, script, filter, level);
+}
+
+__declspec(noinline) double hooked_get_position(playback_control* self)
+{
+    // 提早換歌、ESLyric 已經換成下一首的歌詞：只對 ESLyric 回答下一首的位置
+    if (const auto early = lyric_early::position_for_caller(_ReturnAddress()))
+        return *early;
     const auto original_fn = original_of(self);
     // 找不到（不該發生）：直接讀 vtable 會呼叫到自己，只能傳 0
     if (!original_fn)
@@ -126,27 +174,38 @@ bool patch(void** vtable)
     if (g_patched_count == g_patched.size())
         return false;
 
-    auto& slot = vtable[get_position_slot];
+    const std::array<void*, g_slots.size()> hooks{reinterpret_cast<void*>(&hooked_get_now_playing),
+        reinterpret_cast<void*>(&hooked_get_position), reinterpret_cast<void*>(&hooked_format_title)};
+    // 第 3～20 格一起改保護（換的格子都在這段裡）
+    const auto first = &vtable[get_now_playing_slot];
+    const auto bytes = sizeof(void*) * (format_title_slot - get_now_playing_slot + 1);
     DWORD old_protect{};
-    if (!VirtualProtect(&slot, sizeof(void*), PAGE_READWRITE, &old_protect))
+    if (!VirtualProtect(first, bytes, PAGE_READWRITE, &old_protect))
         return false;
     // 先記下原本的，之後才換：別的執行緒在換的那一刻呼叫到新的，也找得到原本的
-    g_patched[g_patched_count] = {vtable, reinterpret_cast<GetPositionFn>(slot)};
+    auto& patched = g_patched[g_patched_count];
+    patched.vtable = vtable;
+    for (size_t i = 0; i < g_slots.size(); ++i)
+        patched.original[i] = vtable[g_slots[i]];
     ++g_patched_count;
-    InterlockedExchangePointer(&slot, reinterpret_cast<void*>(&hooked_get_position));
-    VirtualProtect(&slot, sizeof(void*), old_protect, &old_protect);
+    for (size_t i = 0; i < g_slots.size(); ++i)
+        InterlockedExchangePointer(&vtable[g_slots[i]], hooks[i]);
+    VirtualProtect(first, bytes, old_protect, &old_protect);
     return true;
 }
 
 void unpatch_all()
 {
     for (size_t i = 0; i < g_patched_count; ++i) {
-        auto& slot = g_patched[i].vtable[get_position_slot];
+        const auto vtable = g_patched[i].vtable;
+        const auto first = &vtable[get_now_playing_slot];
+        const auto bytes = sizeof(void*) * (format_title_slot - get_now_playing_slot + 1);
         DWORD old_protect{};
-        if (!VirtualProtect(&slot, sizeof(void*), PAGE_READWRITE, &old_protect))
+        if (!VirtualProtect(first, bytes, PAGE_READWRITE, &old_protect))
             continue;
-        InterlockedExchangePointer(&slot, reinterpret_cast<void*>(g_patched[i].original));
-        VirtualProtect(&slot, sizeof(void*), old_protect, &old_protect);
+        for (size_t j = 0; j < g_slots.size(); ++j)
+            InterlockedExchangePointer(&vtable[g_slots[j]], g_patched[i].original[j]);
+        VirtualProtect(first, bytes, old_protect, &old_protect);
     }
     // 不歸零 g_patched_count：關閉途中別的執行緒剛拿到 hooked_get_position 的，還找得到原本的
 }
