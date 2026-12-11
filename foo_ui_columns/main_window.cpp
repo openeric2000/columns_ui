@@ -6,6 +6,10 @@
 
 #include "pch.h"
 
+#if __has_include("nocturne_build_info.h")
+#include "nocturne_build_info.h"
+#endif
+
 #include "main_window.h"
 
 #include "status_pane.h"
@@ -144,6 +148,11 @@ HWND cui::MainWindow::initialise(user_interface::HookProc_t hook, bool is_hidden
 
     m_wnd = CreateWindowEx(ex_styles, main_window_class_name, L"foobar2000", styles, left, top, cx, cy, nullptr,
         nullptr, core_api::get_my_instance(), &main_window);
+#if defined(NOCTURNE_BUILD_DEV)
+    // 開機還沒播放時標題也要帶環境名（見 set_title）
+    if (m_wnd)
+        reset_title();
+#endif
 
     main_window::on_transparency_enabled_change();
 
@@ -228,6 +237,21 @@ void cui::MainWindow::reset_title()
 
 void cui::MainWindow::set_title(const char* ptr)
 {
+#if defined(NOCTURNE_BUILD_DEV) && defined(NOCTURNE_BUILD_LABEL)
+    // 自編版新增（2026-12-11）：219、169 多開時分得出是哪個，標題後面加環境名（工作列、Alt+Tab 也看得到）。
+    // 看「關於」頁的字樣（開發版 219／開發版 169）決定；筆電版、個人版、朋友版、公開版不加
+    static const char* const env_suffix = [] {
+        const std::wstring_view label{NOCTURNE_BUILD_LABEL};
+        if (label.find(L"219") != std::wstring_view::npos)
+            return " 219";
+        if (label.find(L"169") != std::wstring_view::npos)
+            return " 169";
+        return "";
+    }();
+    pfc::string8 title{ptr};
+    title << env_suffix;
+    ptr = title.c_str();
+#endif
     if (strcmp(m_window_title, ptr) != 0)
         uSetWindowText(m_wnd, ptr);
     m_window_title = ptr;
