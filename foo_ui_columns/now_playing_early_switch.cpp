@@ -12,6 +12,7 @@
 #include "next_track_toast.h"
 #include "now_playing_dsd_source.h"
 #include "now_playing_early_cover.h"
+#include "now_playing_position_fix.h"
 #include "now_playing_style_transition.h"
 
 // 說明見 now_playing_early_switch.h
@@ -330,7 +331,7 @@ std::optional<Handoff> on_new_track(const metadb_handle_ptr& track)
     }
     const Handoff handoff{track == shown, std::max(0.0, seconds_now() - g_start)};
     log(fmt::format("new track after {:.3f} s matched={} track={} reported={:.3f}", handoff.elapsed,
-        handoff.matched ? 1 : 0, label_of(track), playback_control::get()->playback_get_position()));
+        handoff.matched ? 1 : 0, label_of(track), position_fix::original_position()));
     set_state(false, {}, {});
     early_cover::on_new_track(handoff.matched);
     cover_line::on_early_switch_changed();

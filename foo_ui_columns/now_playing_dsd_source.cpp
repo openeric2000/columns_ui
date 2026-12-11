@@ -6,6 +6,7 @@
 
 #include "now_playing_dsd_source.h"
 #include "now_playing_early_switch.h"
+#include "now_playing_position_fix.h"
 #if defined(NOCTURNE_BUILD_DEV)
 #include "config_vars.h"
 #endif
@@ -603,7 +604,8 @@ public:
     double position()
     {
         const auto api = play_control::get();
-        const auto reported = api->playback_get_position();
+        // fb2k 原本回報的（playback_get_position 已經換成校正過的，見 now_playing_position_fix.h）
+        const auto reported = position_fix::original_position();
         if (!api->is_playing() || api->is_paused()) {
             m_samples.clear();
             return reported;
@@ -687,13 +689,16 @@ public:
             metadb_handle_ptr track;
             m_candidate = api->get_now_playing(track) && is_candidate(track);
             m_stalled = m_candidate && s_expect_stall;
+            m_length = m_candidate ? track->get_length() : 0;
         }
-        if (!m_candidate)
+        if (!m_candidate) {
+            unpublish();
             return {};
+        }
 
         // 時鐘每格都要問，跳轉後第一格才會定錨在跳轉目標（VU 沒開時也一樣）
         const auto clock = g_clock.position();
-        const auto reported = api->playback_get_position();
+        const auto reported = position_fix::original_position();
         const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         if (!m_armed) {
             m_armed = true;
@@ -712,6 +717,7 @@ public:
         }
         if (!m_stalled) {
             m_last_time = 0;
+            unpublish();
             return {};
         }
 #if defined(NOCTURNE_BUILD_DEV)
@@ -723,6 +729,9 @@ public:
 #endif
         m_last_position = clock;
         m_last_time = now;
+        // 歌詞等其他元件讀到的位置也用這個時鐘（2026-12-11，見 now_playing_position_fix.h）
+        position_fix::publish(clock, m_length);
+        m_published = true;
         return clock;
     }
     // 暫停中：停住過的這首傳回按下暫停那一刻時鐘的位置（從暫停前最後一次算的位置往後推到第一次被問的時候），其他情況傳回空。
@@ -738,6 +747,7 @@ public:
     // 換歌、開始播、停止：重新判斷這首是不是本機 DSD
     void reset_track()
     {
+        force_unpublish();
         m_track_checked = false;
         m_armed = false;
         m_deciding = true;
@@ -749,9 +759,11 @@ public:
     // 照判斷規則 1 秒後會改回 fb2k 的位置，時間文字倒退一秒（2026-12-11 量測看到的「0:01 → 0:00 → 0:01」）
     void continue_stalled(const metadb_handle_ptr& track)
     {
+        force_unpublish();
         m_track_checked = true;
         m_candidate = is_candidate(track);
         m_stalled = m_candidate;
+        m_length = m_candidate ? track->get_length() : 0;
         s_expect_stall = s_expect_stall || m_candidate;
         m_armed = true;
         m_deciding = false;
@@ -764,6 +776,7 @@ public:
     // 跳轉：重新量這一次有沒有停住（暫停中跳轉時，暫停位置改成跳轉目標，見 menu_items.cpp）
     void reset_seek()
     {
+        force_unpublish();
         m_armed = false;
         m_deciding = true;
         m_last_time = 0;
@@ -774,8 +787,13 @@ public:
     {
         m_armed = false;
         m_deciding = false;
+        force_unpublish();
         if (paused) {
-            pause_position();
+            // 暫停中其他元件讀到的也是按下暫停那一刻時鐘的位置（fb2k 回報的慢約 0.9 秒）
+            if (const auto position = pause_position()) {
+                position_fix::publish_paused(*position);
+                m_published = true;
+            }
             return;
         }
         if (const auto resume_at = std::exchange(m_pause_position, std::nullopt))
@@ -784,6 +802,16 @@ public:
     }
 
 private:
+    void unpublish()
+    {
+        if (m_published)
+            force_unpublish();
+    }
+    void force_unpublish()
+    {
+        position_fix::clear();
+        m_published = false;
+    }
     static constexpr double stall_min_s = 0.3;
     static constexpr double stall_lag_s = 0.25;
     static constexpr double normal_after_s = 1.0;
@@ -800,6 +828,8 @@ private:
     double m_start{};
     double m_last_position{};
     double m_last_time{};
+    double m_length{};
+    bool m_published{};
     std::optional<double> m_pause_position;
 #if defined(NOCTURNE_BUILD_DEV)
     double m_check_at{};
@@ -827,6 +857,8 @@ public:
         if (const auto handoff = early_switch::on_new_track(track); handoff && handoff->matched) {
             g_clock.anchor_at(handoff->elapsed);
             g_stall_watch.continue_stalled(track);
+            // 歌詞等其他元件馬上讀到校正過的位置，不等進度條下一格
+            g_stall_watch.position();
         }
     }
     void on_playback_stop(play_control::t_stop_reason) override
