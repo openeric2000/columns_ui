@@ -598,7 +598,103 @@ initquit_factory_t<DsdSourceInitQuit> g_dsd_source_initquit;
 // 之後整首都比時鐘慢約 1.1 秒（看了 30 秒都是），第 10 百分位跟著一起慢；對照檔案本身的音量，VU 晚約 1.1 秒（從停止開始播時準）。
 // 原本以為那 1.1 秒聲音也停了（重新緩衝），使用者聽起來聲音沒停，所以試「定錨」：清掉重來後第一筆回報位置就定下來，
 // 之後只靠時鐘一比一推，回報停住、往前跳都不跟；差超過 jump_s 才重新定錨。開發版有開關可對照，release 一律定錨
+// 2026-12-11 用麥克風量：第一筆定錨的時鐘比聲音早，PCM 接 DSD 約 1.02 秒（DAC 切模式真的靜音）、其他開始方式 0.12～0.23 秒
+// （從停止開始播也早，不是準的）。所以開頭等 DAC、定錨 3 秒後再照回報的位置校正一次，見 hold_for_dac、settle
 bool anchor_wanted();
+
+#if defined(NOCTURNE_BUILD_DEV)
+// Step 9-1（2026-12-11，開發版）：每次定錨記下這是哪種開始，以及之後 trace_s 秒 fb2k 回報的位置在哪裡停住、停多久、
+// 有沒有往前跳，最後印「時鐘 − 回報」，拿去跟麥克風量到的時鐘誤差對照（哪幾種開始 fb2k 的停住跟聲音一致）
+class AnchorTrace {
+public:
+    // 回呼裡記下接下來這次定錨是哪種開始
+    void set_kind(std::string kind) { m_kind = std::move(kind); }
+    void start(double now, double reported, double anchor, const char* how)
+    {
+        // 上一次還沒印完的先印（它會清掉種類，這次的要留著）
+        auto kind = std::move(m_kind);
+        flush();
+        m_kind = std::move(kind);
+        m_active = true;
+        m_how = how;
+        m_t0 = now;
+        m_first = reported;
+        m_anchor = anchor;
+        m_last_t = now;
+        m_last_r = reported;
+        m_flat_since = -1;
+        m_events.clear();
+        m_count = 1;
+    }
+    void sample(double now, double reported)
+    {
+        if (!m_active || now <= m_last_t)
+            return;
+        const auto dr = reported - m_last_r;
+        const auto dt = now - m_last_t;
+        ++m_count;
+        if (std::abs(dr) < 0.002) {
+            if (m_flat_since < 0) {
+                m_flat_since = m_last_t;
+                m_flat_value = m_last_r;
+            }
+        } else {
+            close_flat(std::max(m_last_t, now - std::max(dr, 0.0)));
+            if (dr - dt > 0.05)
+                m_events.push_back(fmt::format("jump +{:.3f}@{:.3f}", dr - dt, now - m_t0));
+            else if (dr < 0)
+                m_events.push_back(fmt::format("back {:.3f}@{:.3f}", dr, now - m_t0));
+        }
+        m_last_t = now;
+        m_last_r = reported;
+        if (now - m_t0 >= trace_s)
+            flush();
+    }
+    void flush()
+    {
+        if (!m_active)
+            return;
+        m_active = false;
+        if (m_flat_since >= 0 && m_last_t - m_flat_since >= min_flat_s)
+            m_events.push_back(fmt::format("stall {:.3f}-(still) at {:.3f}", m_flat_since - m_t0, m_flat_value));
+        std::string events;
+        for (const auto& event : m_events)
+            events += (events.empty() ? "" : ", ") + event;
+        const auto elapsed = m_last_t - m_t0;
+        console::print(fmt::format("[nocturne anchor] kind={} how={} anchor={:.3f} first={:.3f} samples={} [{}] "
+                                   "after {:.2f} s clock-reported={:+.3f}",
+            m_kind.empty() ? "?" : m_kind, m_how, m_anchor, m_first, m_count, events.empty() ? "no stall" : events,
+            elapsed, m_anchor + elapsed - m_last_r)
+                .c_str());
+        m_kind.clear();
+    }
+
+private:
+    void close_flat(double end)
+    {
+        if (m_flat_since >= 0 && end - m_flat_since >= min_flat_s)
+            m_events.push_back(fmt::format("stall {:.3f}-{:.3f} ({:.3f} s) at {:.3f}", m_flat_since - m_t0,
+                end - m_t0, end - m_flat_since, m_flat_value));
+        m_flat_since = -1;
+    }
+    static constexpr double trace_s = 6.0;
+    static constexpr double min_flat_s = 0.08;
+    bool m_active{};
+    std::string m_kind;
+    const char* m_how{""};
+    double m_t0{};
+    double m_first{};
+    double m_anchor{};
+    double m_last_t{};
+    double m_last_r{};
+    double m_flat_since{-1};
+    double m_flat_value{};
+    size_t m_count{};
+    std::vector<std::string> m_events;
+};
+AnchorTrace g_anchor_trace;
+#endif
+
 class PositionClock {
 public:
     double position()
@@ -613,12 +709,27 @@ public:
         const auto now = seconds_now();
         const auto sample = reported - now;
         // 差太多（漏接的跳轉之類）：比異常的 1 秒大很多才當成真的換了位置
-        if (!m_samples.empty() && std::abs(sample - m_last_estimate) > jump_s)
+#if defined(NOCTURNE_BUILD_DEV)
+        g_anchor_trace.sample(now, reported);
+#endif
+        if (!m_samples.empty() && std::abs(sample - m_last_estimate) > jump_s) {
             m_samples.clear();
+#if defined(NOCTURNE_BUILD_DEV)
+            g_anchor_trace.set_kind("jump_s");
+#endif
+        }
         if (anchor_wanted()) {
             // 定錨：清掉重來後第一筆就是答案，之後只靠時鐘往前推（見 anchor_wanted）
-            if (m_samples.empty())
+            if (m_samples.empty()) {
                 m_samples.emplace_back(now, sample);
+                begin_anchor(now, reported, true);
+#if defined(NOCTURNE_BUILD_DEV)
+                g_anchor_trace.start(now, reported, reported, "first");
+#endif
+            }
+            if (dac_correction_wanted())
+                hold_for_dac(now, reported);
+            slew(now);
             m_last_estimate = m_samples.front().second;
             return now + m_last_estimate;
         }
@@ -634,7 +745,16 @@ public:
         m_last_estimate = *nth;
         return now + m_last_estimate;
     }
-    void reset() { m_samples.clear(); }
+    void reset()
+    {
+        m_samples.clear();
+        m_settle = Settle::none;
+        m_hold = Hold::done;
+        m_slew_remaining = 0;
+#if defined(NOCTURNE_BUILD_DEV)
+        g_anchor_trace.flush();
+#endif
+    }
     // 從指定位置重新定錨（暫停後繼續：見 StallWatch）
     void anchor_at(double position)
     {
@@ -642,11 +762,117 @@ public:
         m_samples.clear();
         m_samples.emplace_back(now, position - now);
         m_last_estimate = position - now;
+        begin_anchor(now, position, false);
+#if defined(NOCTURNE_BUILD_DEV)
+        g_anchor_trace.start(now, position_fix::original_position(), position, "set");
+#endif
+    }
+    // 定錨後照 fb2k 回報的位置校正一次（Step 9，2026-12-11）。只有 StallWatch 判定這首會晚（原生 DSD）時才呼叫：
+    // fb2k 回報的位置穩定下來以後比聲音慢 dac_lag_s，各種開始方式都一樣；時鐘的錨點則看開始方式早 0.12～0.23 秒。
+    // 定錨後 settle_from_s～settle_to_s 秒收「回報位置＋dac_lag_s」當目標（取第 10 百分位），時鐘照 slew_rate 慢慢收過去，不跳
+    void settle(double reported)
+    {
+        if (m_settle != Settle::pending || m_hold != Hold::done || m_samples.empty() || !dac_correction_wanted())
+            return;
+        const auto now = seconds_now();
+        const auto age = now - m_settle_since;
+        if (age < settle_from_s)
+            return;
+        m_settle_targets.push_back(reported + dac_lag_s - now);
+        if (age < settle_to_s)
+            return;
+        m_settle = Settle::done;
+        // 回報位置的異常一律是超前（往前跳、走 0.2 秒又彈回 0.19 秒），目標只會被拉高，所以取低的第 10 百分位；
+        // 時鐘的錨點只會比聲音早，所以只往放慢的方向收（目標比時鐘高就不動）
+        const auto low = m_settle_targets.begin() + static_cast<ptrdiff_t>(m_settle_targets.size() / 10);
+        std::nth_element(m_settle_targets.begin(), low, m_settle_targets.end());
+        const auto delta = *low - m_samples.front().second;
+        const bool apply = delta < 0 && delta >= -settle_max_s;
+        if (apply)
+            m_slew_remaining = delta;
+#if defined(NOCTURNE_BUILD_DEV)
+        const auto [lo, hi] = std::minmax_element(m_settle_targets.begin(), m_settle_targets.end());
+        console::print(fmt::format("[nocturne anchor] settle after {:.2f} s: target-clock p10={:+.3f} min={:+.3f} max={:+.3f} s "
+                                   "({} samples){}",
+            age, delta, *lo - m_samples.front().second, *hi - m_samples.front().second, m_settle_targets.size(),
+            apply ? "" : " skipped")
+                .c_str());
+#endif
     }
 
 private:
+    enum class Hold { done, watching, holding };
+    enum class Settle { none, pending, done };
+    void begin_anchor(double now, double reported, bool watch_hold)
+    {
+        m_first_reported = reported;
+        m_hold = watch_hold ? Hold::watching : Hold::done;
+        m_settle = Settle::pending;
+        m_settle_since = now;
+        m_settle_targets.clear();
+        m_slew_remaining = 0;
+        m_last_call = now;
+    }
+    // 開頭等 DAC：PCM 接原生 DSD 時 DAC 切模式真的靜音約 0.9 秒，這段 fb2k 回報的位置停在第一筆附近不動（2026-12-11 實測
+    // 0.86 秒）；其他開始方式最多停 0.27 秒就開始走。停超過 hold_min_s 就當成聲音還沒出來，時鐘停在第一筆，
+    // 等回報的位置開始走、在那一刻重新定錨（這段畫面都是 0:00，看不出停過）
+    void hold_for_dac(double now, double reported)
+    {
+        if (m_hold == Hold::done)
+            return;
+        const bool still = std::abs(reported - m_first_reported) <= hold_band_s;
+        if (m_hold == Hold::watching) {
+            if (!still)
+                m_hold = Hold::done;
+            else if (now - m_settle_since >= hold_min_s)
+                m_hold = Hold::holding;
+        }
+        if (m_hold != Hold::holding)
+            return;
+        if (still) {
+            m_samples.front().second = m_first_reported - now;
+            return;
+        }
+        m_samples.front().second = reported - now;
+        m_hold = Hold::done;
+        m_settle_since = now;
+#if defined(NOCTURNE_BUILD_DEV)
+        console::print(fmt::format("[nocturne anchor] waited for DAC: started moving at {:.3f}", reported).c_str());
+#endif
+    }
+    void slew(double now)
+    {
+        const auto dt = std::max(now - m_last_call, 0.0);
+        m_last_call = now;
+        if (m_slew_remaining == 0)
+            return;
+        const auto step = std::clamp(m_slew_remaining, -slew_rate * dt, slew_rate * dt);
+        m_samples.front().second += step;
+        m_slew_remaining -= step;
+        if (std::abs(m_slew_remaining) < 1e-6)
+            m_slew_remaining = 0;
+    }
+    static bool dac_correction_wanted();
+
     static constexpr double window_s = 4.0;
     static constexpr double jump_s = 2.5;
+    // 219（HoloAudio、ASIO 原生 DSD）麥克風實測：fb2k 回報的位置穩定後比聲音慢 0.92 秒（扣掉 FLAC 對照組，六種開始方式
+    // 0.911～0.924）；輸出緩衝 1000 ms、500 ms 量到一樣，跟緩衝無關，是這台 DAC／驅動的延遲，只能寫成量到的值
+    static constexpr double dac_lag_s = 0.92;
+    static constexpr double hold_band_s = 0.03;
+    static constexpr double hold_min_s = 0.4;
+    static constexpr double settle_from_s = 3.0;
+    static constexpr double settle_to_s = 6.0;
+    static constexpr double settle_max_s = 1.5;
+    // 收過去的速度：時鐘最多快慢 10%（0.2 秒的誤差 2 秒收完）
+    static constexpr double slew_rate = 0.1;
+    Hold m_hold{Hold::done};
+    Settle m_settle{Settle::none};
+    double m_first_reported{};
+    double m_settle_since{};
+    double m_slew_remaining{};
+    double m_last_call{};
+    std::vector<double> m_settle_targets;
     static double seconds_now()
     {
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -666,6 +892,21 @@ bool anchor_wanted()
 {
 #if defined(NOCTURNE_BUILD_DEV)
     return dev_dsd_anchor.get();
+#else
+    return true;
+#endif
+}
+
+#if defined(NOCTURNE_BUILD_DEV)
+advconfig_checkbox_factory dev_dsd_dac_correction(
+    "Nocturne 開發版：DSD 時鐘開頭等 DAC 切模式、定錨 3 秒後照 fb2k 回報的位置校正（固定差 0.92 秒）",
+    {0x3b8e61d2, 0x7c45, 0x4f19, {0x9a, 0x2e, 0x51, 0xd7, 0x0c, 0x83, 0xb6, 0x4f}}, cui::config::advconfig_branch_columns_ui_id,
+    103, true);
+#endif
+bool PositionClock::dac_correction_wanted()
+{
+#if defined(NOCTURNE_BUILD_DEV)
+    return dev_dsd_dac_correction.get();
 #else
     return true;
 #endif
@@ -720,6 +961,8 @@ public:
             unpublish();
             return {};
         }
+        // 會晚的這首：定錨 3 秒後照 fb2k 回報的位置校正時鐘（見 PositionClock::settle）
+        g_clock.settle(reported);
 #if defined(NOCTURNE_BUILD_DEV)
         // 交還後 1 秒記一次時鐘與 fb2k 回報的位置差多少（開發版，在 219 對照「自然換歌後回報的位置慢多少」用）
         if (m_check_at > 0 && now >= m_check_at) {
@@ -844,36 +1087,69 @@ public:
         return flag_on_playback_starting | flag_on_playback_new_track | flag_on_playback_stop | flag_on_playback_seek
             | flag_on_playback_pause;
     }
-    void on_playback_starting(play_control::t_track_command, bool) override
+    void on_playback_starting(play_control::t_track_command command, bool) override
     {
         g_clock.reset();
         g_stall_watch.reset_track();
+#if defined(NOCTURNE_BUILD_DEV)
+        m_start = fmt::format("{}(cmd {})", m_stopped ? "start" : "manual", static_cast<int>(command));
+        m_stopped = false;
+#else
+        (void)command;
+#endif
     }
     void on_playback_new_track(metadb_handle_ptr track) override
     {
         g_clock.reset();
         g_stall_watch.reset_track();
+        const auto handoff = early_switch::on_new_track(track);
+#if defined(NOCTURNE_BUILD_DEV)
+        {
+            // Step 9-1：哪種開始（自然換歌／手動換歌／從停止開始播）、上一首和這首是不是原生 DSD
+            const bool dsd = is_candidate(track);
+            const char* previous = m_start.starts_with("start") ? "none" : (m_previous_dsd ? "dsd" : "pcm");
+            g_anchor_trace.set_kind(fmt::format("{} {}->{}{}", m_start.empty() ? "natural" : m_start, previous,
+                dsd ? "dsd" : "pcm", handoff && handoff->matched ? " handoff" : ""));
+            m_start.clear();
+            m_previous_dsd = dsd;
+        }
+#endif
         // 畫面已經提早換成這首了：時鐘從提早那一刻接著走（不定錨在 fb2k 回報的、慢了約 1 秒的位置）
-        if (const auto handoff = early_switch::on_new_track(track); handoff && handoff->matched) {
+        if (handoff && handoff->matched) {
             g_clock.anchor_at(handoff->elapsed);
             g_stall_watch.continue_stalled(track);
             // 歌詞等其他元件馬上讀到校正過的位置，不等進度條下一格
             g_stall_watch.position();
         }
     }
-    void on_playback_stop(play_control::t_stop_reason) override
+    void on_playback_stop(play_control::t_stop_reason reason) override
     {
         g_clock.reset();
         g_stall_watch.reset_track();
+#if defined(NOCTURNE_BUILD_DEV)
+        if (reason != play_control::stop_reason_starting_another)
+            m_stopped = true;
+#else
+        (void)reason;
+#endif
     }
-    void on_playback_seek(double) override
+    void on_playback_seek(double time) override
     {
         g_clock.reset();
         g_stall_watch.reset_seek();
+#if defined(NOCTURNE_BUILD_DEV)
+        g_anchor_trace.set_kind(fmt::format("seek to {:.1f}{}", time, m_previous_dsd ? " dsd" : " pcm"));
+#else
+        (void)time;
+#endif
     }
     void on_playback_pause(bool paused) override
     {
         g_clock.reset();
+#if defined(NOCTURNE_BUILD_DEV)
+        if (!paused)
+            g_anchor_trace.set_kind(m_previous_dsd ? "resume dsd" : "resume pcm");
+#endif
         g_stall_watch.on_pause(paused);
     }
     void on_playback_edited(metadb_handle_ptr) override {}
@@ -881,6 +1157,13 @@ public:
     void on_playback_dynamic_info_track(const file_info&) override {}
     void on_playback_time(double) override {}
     void on_volume_change(float) override {}
+
+#if defined(NOCTURNE_BUILD_DEV)
+private:
+    bool m_stopped{true};
+    bool m_previous_dsd{};
+    std::string m_start;
+#endif
 };
 play_callback_static_factory_t<PositionClockReset> g_position_clock_reset;
 
