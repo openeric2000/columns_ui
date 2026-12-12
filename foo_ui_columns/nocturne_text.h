@@ -82,6 +82,12 @@ inline constexpr wchar_t font_tab_title[] = L"Fonts";
 inline constexpr auto about_tab_name = "About";
 inline constexpr wchar_t about_tab_title[] = L"About";
 inline constexpr wchar_t about_version_prefix[] = L"Version ";
+// 有新版時提醒（2026-12-12，只有公開版用得到；{} 是版本，例如 2.1）：
+// 主選單按鈕亮紅點時的滑過提示、選單最上面那一項、「關於」分頁版本下面那行（SysLink，<a> 是可點的部分）、勾選
+inline constexpr wchar_t update_tooltip[] = L"Nocturne v{} is available";
+inline constexpr wchar_t update_menu_item[] = L"Nocturne v{} is available — Download";
+inline constexpr wchar_t about_update_link[] = L"<a>New version v{} — download</a>";
+inline constexpr wchar_t about_update_check[] = L"Check for updates at startup";
 // 「介面」分頁（2026-11-08）：原本的「外觀」「展開頁」「啟動」三個各只有一個設定的分頁合併成一頁，各自一個小標題
 inline constexpr auto interface_tab_name = "Interface";
 // 捲軸：細捲軸開關
@@ -328,6 +334,12 @@ inline constexpr wchar_t font_tab_title[] = L"字型";
 inline constexpr auto about_tab_name = "關於";
 inline constexpr wchar_t about_tab_title[] = L"關於";
 inline constexpr wchar_t about_version_prefix[] = L"版本 ";
+// 有新版時提醒（2026-12-12，只有公開版用得到；{} 是版本，例如 2.1）：
+// 主選單按鈕亮紅點時的滑過提示、選單最上面那一項、「關於」分頁版本下面那行（SysLink，<a> 是可點的部分）、勾選
+inline constexpr wchar_t update_tooltip[] = L"Nocturne v{} 已推出";
+inline constexpr wchar_t update_menu_item[] = L"Nocturne v{} 已推出：前往下載";
+inline constexpr wchar_t about_update_link[] = L"<a>有新版 v{}，前往下載</a>";
+inline constexpr wchar_t about_update_check[] = L"啟動時檢查更新";
 // 「介面」分頁（2026-11-08）：原本的「外觀」「展開頁」「啟動」三個各只有一個設定的分頁合併成一頁，各自一個小標題
 inline constexpr auto interface_tab_name = "介面";
 // 捲軸：細捲軸開關

@@ -9,6 +9,7 @@
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "nocturne_tooltip.h"
+#include "nocturne_update_check.h"
 #include "ng_playlist/ng_playlist.h"
 
 // 自編版新增：主選單按鈕（☰）
@@ -29,6 +30,9 @@
 //   跟播放頁「隨機一首」「加入佇列」同一個樣子：按鈕正下方置中、圓角陰影、主題字型（使用者覺得原生的跟那邊不一樣很怪）
 // - 2026-12-10 滑過、按下的底色從直角改成圓角 6（使用者問圓角會不會比較現代，從預覽 mockups\topbar-corner-preview.html 選 B；
 //   平常照舊沒有框，不做加入佇列那種有外框的膠囊）
+// - 2026-12-12 公開版有新版時提醒（使用者從預覽 mockups\update-notice-preview.html 選 C）：查到比自己新的 Release、
+//   而且還沒點過時，☰ 右上角亮紅點，滑過提示改成「Nocturne vX.Y 已推出」，選單最上面多一項「前往下載」（前面也有紅點），
+//   點了開 Release 頁、紅點消失。判斷與記錄在 nocturne_update_check.cpp，非公開版永遠不亮
 
 namespace cui::panels::menu_button {
 
@@ -81,6 +85,57 @@ constexpr auto hold_bar_fade_ms = 200.f;
 constexpr auto tree_fade_ms = 180.f;
 // 滑過按鈕停多久出現提示（跟網頁面板的提示一樣）
 constexpr UINT tip_delay_ms = 500;
+
+// 有新版時的紅點（2026-12-12 使用者從預覽選 C）：主題紅（跟播放清單分頁底線同色），
+// 圓心離 ☰ 按鈕右邊、上邊各 update_dot_inset_x／_y DIP，外圍一圈底色把它跟 ☰ 隔開；尺寸照預覽頁
+constexpr COLORREF update_dot_colour = RGB(229, 38, 43);
+constexpr float update_dot_diameter = 9.f;
+constexpr float update_dot_ring = 2.f;
+constexpr float update_dot_inset_x = 6.f;
+constexpr float update_dot_inset_y = 11.f;
+// 選單那一項前面的紅點：小圖邊長與點的直徑（DIP）
+constexpr int menu_dot_bitmap_size = 16;
+constexpr float menu_dot_diameter = 8.f;
+
+// DIP 換成像素（小數；scale_dpi_value 只有整數版）
+float scale_dip(float value)
+{
+    return value * static_cast<float>(uih::get_system_dpi_cached().cx) / static_cast<float>(USER_DEFAULT_SCREEN_DPI);
+}
+
+// 選單那一項前面的紅點小圖：32 位元預乘透明的 DIB，直接用 GDI+ 畫進去（選單畫 hbmpItem 時照透明度疊）
+wil::unique_hbitmap create_menu_dot_bitmap()
+{
+    const auto size = uih::scale_dpi_value(menu_dot_bitmap_size);
+
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = size;
+    info.bmiHeader.biHeight = -size;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    void* bits{};
+    wil::unique_hbitmap bitmap(CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0));
+    if (!bitmap || !bits)
+        return {};
+
+    {
+        Gdiplus::Bitmap canvas(size, size, size * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+        Gdiplus::Graphics g(&canvas);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+        const auto diameter = scale_dip(menu_dot_diameter);
+        const auto offset = (static_cast<float>(size) - diameter) / 2.f;
+        const Gdiplus::SolidBrush brush(Gdiplus::Color(
+            GetRValue(update_dot_colour), GetGValue(update_dot_colour), GetBValue(update_dot_colour)));
+        g.FillEllipse(&brush, offset, offset, diameter, diameter);
+    }
+    GdiFlush();
+    return bitmap;
+}
 
 constexpr UINT_PTR hold_timer_id = 1;
 constexpr UINT hold_timer_interval_ms = 15;
@@ -592,8 +647,29 @@ void MenuButton::paint(HDC dc) const
 
         if (button == Button::menu) {
             SetTextColor(dc, is_pressed || is_hot ? text_colour : blend(0.86));
-            const auto _select_font = wil::SelectObject(dc, m_glyph_font.get());
-            DrawText(dc, hamburger_glyph, -1, &button_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            {
+                const auto _select_font = wil::SelectObject(dc, m_glyph_font.get());
+                DrawText(
+                    dc, hamburger_glyph, -1, &button_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+
+            // 有新版的紅點：畫在 ☰ 之後，外圍先畫一圈面板底色（照預覽，滑過、按下時也是面板底色）
+            if (update_check::get_unseen_version()) {
+                Gdiplus::Graphics g(dc);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+                const auto centre_x = static_cast<float>(button_rect.right) - scale_dip(update_dot_inset_x);
+                const auto centre_y = static_cast<float>(button_rect.top) + scale_dip(update_dot_inset_y);
+                const auto radius = scale_dip(update_dot_diameter) / 2.f;
+                const auto ring_radius = radius + scale_dip(update_dot_ring);
+                const Gdiplus::SolidBrush ring_brush(Gdiplus::Color(
+                    GetRValue(background_colour), GetGValue(background_colour), GetBValue(background_colour)));
+                g.FillEllipse(&ring_brush, centre_x - ring_radius, centre_y - ring_radius, ring_radius * 2.f,
+                    ring_radius * 2.f);
+                const Gdiplus::SolidBrush dot_brush(Gdiplus::Color(
+                    GetRValue(update_dot_colour), GetGValue(update_dot_colour), GetBValue(update_dot_colour)));
+                g.FillEllipse(&dot_brush, centre_x - radius, centre_y - radius, radius * 2.f, radius * 2.f);
+            }
             continue;
         }
 
@@ -655,7 +731,16 @@ void MenuButton::show_menu()
     m_is_menu_open = true;
     RedrawWindow(wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
 
-    m_menu->show_at(wnd, {button_rect.left, button_rect.bottom});
+    // 有新版、還沒點過：最上面多一項「前往下載」，點了開 Release 頁（紅點跟著消失）
+    std::optional<FallbackMenuTopItem> top_item;
+    wil::unique_hbitmap top_item_bitmap;
+    if (const auto version = update_check::get_unseen_version()) {
+        top_item_bitmap = create_menu_dot_bitmap();
+        top_item = FallbackMenuTopItem{fmt::format(nocturne_text::update_menu_item, version->version),
+            top_item_bitmap.get(), [wnd] { update_check::open_release_page(wnd); }};
+    }
+
+    m_menu->show_at(wnd, {button_rect.left, button_rect.bottom}, top_item ? &*top_item : nullptr);
 
     if (!IsWindow(wnd))
         return;
@@ -834,9 +919,14 @@ void MenuButton::show_tip()
         || m_is_menu_open)
         return;
 
-    const auto text = m_tip_button == Button::menu ? nocturne_text::menu_tooltip
-        : m_tip_button == Button::go_to_playing    ? nocturne_text::go_to_playing_tooltip
-                                                    : nocturne_text::collapse_tooltip;
+    std::wstring text = m_tip_button == Button::menu ? nocturne_text::menu_tooltip
+        : m_tip_button == Button::go_to_playing      ? nocturne_text::go_to_playing_tooltip
+                                                      : nocturne_text::collapse_tooltip;
+
+    // ☰ 亮紅點時提示改成「Nocturne vX.Y 已推出」
+    if (m_tip_button == Button::menu)
+        if (const auto version = update_check::get_unseen_version())
+            text = fmt::format(nocturne_text::update_tooltip, version->version);
 
     auto anchor = get_button_rect(m_tip_button);
     MapWindowPoints(get_wnd(), HWND_DESKTOP, reinterpret_cast<LPPOINT>(&anchor), 2);

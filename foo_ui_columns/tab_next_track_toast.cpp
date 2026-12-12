@@ -16,6 +16,7 @@
 #include "expanded_cover_bg.h"
 #include "menu_items.h"
 #include "now_playing_cover_zoom.h"
+#include "nocturne_update_check.h"
 
 // 建置資訊（版本種類、日期）：build_columns_ui.ps1 每次建置時產生，不進版控。
 // 沒有這個檔（例如直接從原始碼編）時，「關於」只顯示版本號，跟公開版一樣
@@ -91,6 +92,9 @@ protected:
     // 自繪控制項（SS_OWNERDRAW）；畫了就傳回 true
     virtual bool on_draw_item(HWND wnd, const DRAWITEMSTRUCT& item) { return false; }
 
+    // 控制項通知（WM_NOTIFY，例如 SysLink 被點）；處理了就傳回 true（2026-12-12，「關於」的有新版連結用）
+    virtual bool on_notify(HWND wnd, const NMHDR& header) { return false; }
+
     // 填值時控制項會送出變更通知，先擋掉，免得把還沒填完的值寫回設定
     bool m_initialising{};
 
@@ -109,6 +113,8 @@ private:
             break;
         case WM_DRAWITEM:
             return on_draw_item(wnd, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp)) ? TRUE : FALSE;
+        case WM_NOTIFY:
+            return on_notify(wnd, *reinterpret_cast<const NMHDR*>(lp)) ? TRUE : FALSE;
         }
         return 0;
     }
@@ -994,6 +1000,8 @@ private:
 
 // ---- 關於（2026-11-06，使用者要求加回來但「不要寫太厚、主要就寫版本號」）----
 // 只放產品名稱與版本號；版本號在 nocturne_text.h 的 nocturne_version。11/05 做過的「關於」分頁有版本與必要元件檢查，使用者說不要，這次刻意只留版本號
+// 2026-12-12 公開版多兩項（有新版時提醒計畫書 Step 5）：查到比自己新的版本時，版本下面多一行「有新版 vX.Y，前往下載」，
+// 再下面是「啟動時檢查更新」勾選（沒有新版時勾選往上補到那行的位置）。其他版本兩個都藏起來，畫面跟以前一樣
 class TabNocturneAbout : public NocturneTab {
 public:
     TabNocturneAbout() : NocturneTab({IDC_TITLE1}) {}
@@ -1004,7 +1012,11 @@ private:
     UINT dialog_id() const override { return IDD_PREFS_NOCTURNE_ABOUT; }
 
 public:
-    void reset_to_defaults() override {}
+    void reset_to_defaults() override
+    {
+        if (update_check::is_available())
+            update_check::set_check_enabled(true);
+    }
 
 private:
 
@@ -1026,9 +1038,45 @@ private:
         version += L" · " NOCTURNE_BUILD_DATE;
 #endif
         SetDlgItemText(wnd, IDC_ABOUT_VERSION, version.c_str());
+
+        const auto link = GetDlgItem(wnd, IDC_ABOUT_UPDATE_LINK);
+        const auto check = GetDlgItem(wnd, IDC_ABOUT_UPDATE_CHECK);
+        if (!update_check::is_available()) {
+            ShowWindow(link, SW_HIDE);
+            ShowWindow(check, SW_HIDE);
+            return;
+        }
+
+        SetDlgItemText(wnd, IDC_ABOUT_UPDATE_CHECK, nocturne_text::about_update_check);
+        CheckDlgButton(wnd, IDC_ABOUT_UPDATE_CHECK, check_state(update_check::is_check_enabled()));
+
+        // 資料直接讀核心設定（上次查到的），打開分頁不連網
+        if (const auto newer = update_check::get_newer_version()) {
+            SetWindowText(link, fmt::format(nocturne_text::about_update_link, newer->version).c_str());
+        } else {
+            RECT link_rect{};
+            GetWindowRect(link, &link_rect);
+            MapWindowPoints(HWND_DESKTOP, wnd, reinterpret_cast<LPPOINT>(&link_rect), 2);
+            ShowWindow(link, SW_HIDE);
+            SetWindowPos(check, nullptr, link_rect.left, link_rect.top, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
 
-    void on_command(HWND, WPARAM) override {}
+    void on_command(HWND wnd, WPARAM wp) override
+    {
+        if (LOWORD(wp) == IDC_ABOUT_UPDATE_CHECK && HIWORD(wp) == BN_CLICKED)
+            update_check::set_check_enabled(IsDlgButtonChecked(wnd, IDC_ABOUT_UPDATE_CHECK) == BST_CHECKED);
+    }
+
+    // 點「有新版」那行：開 Release 頁（也算點過，☰ 的紅點跟著消失）
+    bool on_notify(HWND wnd, const NMHDR& header) override
+    {
+        if (header.idFrom != IDC_ABOUT_UPDATE_LINK || (header.code != NM_CLICK && header.code != NM_RETURN))
+            return false;
+        update_check::open_release_page(wnd);
+        return true;
+    }
 };
 
 TabNocturnePlayback g_tab_nocturne_playback;
