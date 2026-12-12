@@ -88,11 +88,13 @@ constexpr UINT tip_delay_ms = 500;
 
 // 有新版時的紅點（2026-12-12 使用者從預覽選 C）：主題紅（跟播放清單分頁底線同色），
 // 圓心離 ☰ 按鈕右邊、上邊各 update_dot_inset_x／_y DIP，外圍一圈底色把它跟 ☰ 隔開；尺寸照預覽頁
+// （2026-12-12 跟預覽頁 C 的底圖逐像素對過：預覽在 125% 是直徑 10 px、圓心在 ☰ 右上角往右 7、往上 3 px，
+// 原本 9／6／11 畫出來高 3 px、偏左 1 px、大 1 px，看起來壓在 ☰ 角上，改成下面的值）
 constexpr COLORREF update_dot_colour = RGB(229, 38, 43);
-constexpr float update_dot_diameter = 9.f;
+constexpr float update_dot_diameter = 8.f;
 constexpr float update_dot_ring = 2.f;
-constexpr float update_dot_inset_x = 6.f;
-constexpr float update_dot_inset_y = 11.f;
+constexpr float update_dot_inset_x = 5.2f;
+constexpr float update_dot_inset_y = 13.4f;
 // 選單那一項前面的紅點：小圖邊長與點的直徑（DIP）
 constexpr int menu_dot_bitmap_size = 16;
 constexpr float menu_dot_diameter = 8.f;
