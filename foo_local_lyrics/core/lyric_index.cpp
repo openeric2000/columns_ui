@@ -160,22 +160,22 @@ void lyric_index::stop()
     m_folders.clear();
 }
 
-std::vector<std::wstring> lyric_index::lookup(std::wstring_view normalized_key) const
+std::vector<std::wstring> lyric_index::lookup(const std::vector<std::wstring>& normalized_keys) const
 {
     std::vector<std::wstring> result;
-    if (normalized_key.empty())
-        return result;
-
-    const std::wstring key(normalized_key);
     std::scoped_lock lock(m_mutex);
     for (const auto& f : m_folders) {
         if (!f->current)
             continue;
-        const auto it = f->current->by_key.find(key);
-        if (it == f->current->by_key.end())
-            continue;
-        for (const auto& name : it->second)
-            result.push_back(f->path + L'\\' + name);
+        for (const auto& key : normalized_keys) {
+            if (key.empty())
+                continue;
+            const auto it = f->current->by_key.find(key);
+            if (it == f->current->by_key.end())
+                continue;
+            for (const auto& name : it->second)
+                result.push_back(f->path + L'\\' + name);
+        }
     }
     return result;
 }

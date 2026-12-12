@@ -17,6 +17,9 @@
     <ClCompile Include="core\lyric_library_impl.cpp">
       <Filter>core</Filter>
     </ClCompile>
+    <ClCompile Include="core\lyric_text.cpp">
+      <Filter>core</Filter>
+    </ClCompile>
     <ClCompile Include="adapter\eslyric_bridge.cpp">
       <Filter>adapter</Filter>
     </ClCompile>
@@ -27,6 +30,9 @@
       <Filter>core</Filter>
     </ClInclude>
     <ClInclude Include="core\lyric_library.h">
+      <Filter>core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\lyric_text.h">
       <Filter>core</Filter>
     </ClInclude>
   </ItemGroup>
