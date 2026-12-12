@@ -292,6 +292,7 @@
     <ClCompile Include="popup_dismiss.cpp" />
     <ClCompile Include="now_playing_style_transition.cpp" />
     <ClCompile Include="nocturne_default_stub.cpp" />
+    <ClCompile Include="nocturne_update_check.cpp" />
     <ClCompile Include="thin_scrollbar.cpp" />
     <ClCompile Include="expanded_cover_bg.cpp" />
     <ClCompile Include="listening_log.cpp" />
@@ -533,6 +534,7 @@
     <ClInclude Include="nocturne_tooltip.h" />
     <ClInclude Include="now_playing_style_transition.h" />
     <ClInclude Include="nocturne_default_stub.h" />
+    <ClInclude Include="nocturne_update_check.h" />
     <ClInclude Include="thin_scrollbar.h" />
     <ClInclude Include="expanded_cover_bg.h" />
     <ClInclude Include="nocturne_text.h" />

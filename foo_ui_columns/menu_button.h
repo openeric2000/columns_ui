@@ -11,7 +11,7 @@ namespace cui::panels::menu_button {
 // 自編版 Album list 送的視窗訊息名稱（兩邊要一致，Album list 那邊在 main_thin_scrollbar.cpp）
 inline constexpr wchar_t album_list_scrollable_message[] = L"Nocturne.AlbumListScrollableChanged";
 
-// 所有頂排面板重畫（重新判斷要不要畫底部細線）
+// 所有頂排面板重畫（重新判斷要不要畫底部細線；2026-12-12 起有新版時提醒的紅點亮、滅也靠它）
 void refresh_dividers();
 
 } // namespace cui::panels::menu_button

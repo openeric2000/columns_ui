@@ -6,6 +6,14 @@
 
 namespace cui {
 
+namespace {
+
+// 自編版：主選單按鈕多放的那一項用的編號。各組的編號是 1～m_base_id_increment × 組數，
+// initialise 算 m_base_id_increment 時先扣掉這一個，組數剛好整除 65535 時也不會撞到（2026-12-12）
+constexpr uint32_t top_item_id = UINT16_MAX;
+
+} // namespace
+
 void FallbackMenu::show(HWND wnd)
 {
     show_internal(wnd, {});
@@ -27,9 +35,9 @@ void FallbackMenu::show_for_accelerator(HWND wnd, wchar_t accelerator)
     });
 }
 
-void FallbackMenu::show_at(HWND wnd, POINT screen_point)
+void FallbackMenu::show_at(HWND wnd, POINT screen_point, const FallbackMenuTopItem* top_item)
 {
-    show_internal(wnd, {}, screen_point);
+    show_internal(wnd, {}, screen_point, top_item);
 }
 
 bool FallbackMenu::on_menu_select(uint32_t id, uint32_t flags) const
@@ -98,10 +106,11 @@ void FallbackMenu::initialise()
     std::ranges::sort(
         m_root_items, [](const auto& left, const auto& right) { return left.sort_priority < right.sort_priority; });
 
-    m_base_id_increment = UINT16_MAX / gsl::narrow<uint16_t>(m_root_items.size());
+    m_base_id_increment = (UINT16_MAX - 1) / gsl::narrow<uint16_t>(m_root_items.size());
 }
 
-void FallbackMenu::show_internal(HWND wnd, std::optional<wchar_t> accelerator, std::optional<POINT> screen_point)
+void FallbackMenu::show_internal(HWND wnd, std::optional<wchar_t> accelerator, std::optional<POINT> screen_point,
+    const FallbackMenuTopItem* top_item)
 {
     initialise();
 
@@ -126,6 +135,19 @@ void FallbackMenu::show_internal(HWND wnd, std::optional<wchar_t> accelerator, s
     }
 
     menu_helpers::win32_auto_mnemonics(menu.get());
+
+    // 自編版：主選單按鈕多放的一項，放在自動加助記鍵之後，免得它也被加上底線字
+    if (top_item) {
+        menu.insert_command(0, top_item_id, top_item->text);
+        if (top_item->bitmap) {
+            MENUITEMINFO mii{};
+            mii.cbSize = sizeof(mii);
+            mii.fMask = MIIM_BITMAP;
+            mii.hbmpItem = top_item->bitmap;
+            LOG_IF_WIN32_BOOL_FALSE(SetMenuItemInfo(menu.get(), 0, TRUE, &mii));
+        }
+        menu.insert_separator(1);
+    }
 
     // 自編版：用滑鼠從主選單按鈕打開時（有指定座標）不自動選取第一項
     const auto select_first_item = !screen_point.has_value();
@@ -161,6 +183,12 @@ void FallbackMenu::show_internal(HWND wnd, std::optional<wchar_t> accelerator, s
 
     if (id == 0)
         return;
+
+    if (top_item && id == top_item_id) {
+        if (top_item->on_click)
+            top_item->on_click();
+        return;
+    }
 
     const auto root_group_index = (id - 1) / m_base_id_increment;
 

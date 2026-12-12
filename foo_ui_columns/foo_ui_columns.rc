@@ -917,6 +917,8 @@ BEGIN
     LTEXT           "About",IDC_TITLE1,7,4,313,17
     LTEXT           "Nocturne for foobar2000",IDC_ABOUT_NAME,7,30,313,10
     LTEXT           "Version",IDC_ABOUT_VERSION,7,44,313,10
+    CONTROL         "",IDC_ABOUT_UPDATE_LINK,"SysLink",WS_TABSTOP,7,58,313,10
+    CONTROL         "Check for updates at startup",IDC_ABOUT_UPDATE_CHECK,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,7,76,313,10
 END
 
 IDD_PREFS_NOCTURNE_FONT DIALOGEX 0, 0, 327, 272
