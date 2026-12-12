@@ -3,6 +3,7 @@
 #define _WIN32_WINNT _WIN32_WINNT_WIN10
 #define NOMINMAX
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>

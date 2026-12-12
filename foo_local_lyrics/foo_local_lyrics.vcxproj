@@ -90,11 +90,13 @@
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="core\lyric_index.cpp" />
     <ClCompile Include="core\lyric_library_impl.cpp" />
     <ClCompile Include="adapter\eslyric_bridge.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="pch.h" />
+    <ClInclude Include="core\lyric_index.h" />
     <ClInclude Include="core\lyric_library.h" />
   </ItemGroup>
   <ItemGroup>
