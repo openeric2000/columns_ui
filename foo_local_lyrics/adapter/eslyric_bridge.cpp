@@ -19,7 +19,9 @@
 //
 // 協定（2026-12-12）：
 //   POST http://127.0.0.1:47361/lyrics
-//   body：path=<rawPath>&subsong=<n>&title=…&artist=…&album=…（application/x-www-form-urlencoded，UTF-8）
+//   body：path=<rawPath>&subsong=<n>&title=…&artist=…&album=…&stitle=…&sartist=…（application/x-www-form-urlencoded，UTF-8）
+//   title／artist／album 是原始標籤；stitle／sartist 是 ESLyric 照「搜尋設定」整理過的搜尋欄位（例如去掉括號），
+//   ESLyric 內建本機來源會拿它多比「演出者 - 標題」「標題」（2026-12-12 Step 6 實測），所以轉給核心的 alt_title／alt_artist。
 //   回應：{"results":[{"path":"…","text":"…"}]}，非 ASCII 字一律寫成 \uXXXX，不受 ESLyric 解讀回應的編碼影響。
 // 連接埠被佔用時在 Console 寫一行，只有轉接不作用，核心照常；腳本連不上會照 Step 1 的結果快速放棄。
 
@@ -72,6 +74,8 @@ struct query {
     std::string title;
     std::string artist;
     std::string album;
+    std::string search_title;
+    std::string search_artist;
 };
 
 query parse_form(std::string_view body)
@@ -100,6 +104,10 @@ query parse_form(std::string_view body)
             q.artist = std::move(value);
         else if (key == "album")
             q.album = std::move(value);
+        else if (key == "stitle")
+            q.search_title = std::move(value);
+        else if (key == "sartist")
+            q.search_artist = std::move(value);
     }
     return q;
 }
@@ -161,12 +169,13 @@ lyric_results::ptr run_query(const lyric_library::ptr& library, const query& q)
 {
     abort_callback_dummy abort;
     if (!q.path.empty()) {
-        // 用路徑和子曲目找到那首歌；媒體庫裡有資料（讀過標籤）才用曲目走範本，否則走後備入口
+        // 用路徑和子曲目找到那首歌，交給核心走範本（核心自己拿標籤：快取沒有就讀檔）。
+        // 2026-12-12 Step 6 前的寫法是「快取裡有標籤才走曲目」，不在媒體庫的歌會掉到後備入口，
+        // 歌曲所在資料夾和 %filename% 那幾條範本都沒查到。
         metadb_handle_ptr track;
         metadb::get()->handle_create(track, make_playable_location(q.path.c_str(), q.subsong));
-        file_info_impl info;
-        if (track.is_valid() && track->get_info(info))
-            return library->find_for_track(track, abort);
+        if (track.is_valid())
+            return library->find_for_track(track, q.search_title.c_str(), q.search_artist.c_str(), abort);
     }
     return library->find_by_tags(q.title.c_str(), q.artist.c_str(), q.album.c_str(), abort);
 }

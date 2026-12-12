@@ -75,17 +75,26 @@ std::wstring lower_copy(std::wstring text)
 std::wstring normalize_name(std::wstring_view name)
 {
     std::wstring out;
-    if (name.empty())
-        return out;
-
-    std::vector<WORD> types(name.size());
-    if (!GetStringTypeW(CT_CTYPE1, name.data(), static_cast<int>(name.size()), types.data()))
-        return out;
-
     out.reserve(name.size());
-    for (size_t i = 0; i < name.size(); ++i) {
-        if (types[i] & (C1_ALPHA | C1_DIGIT))
-            out.push_back(name[i]);
+    for (const wchar_t c : name) {
+        switch (c) {
+        case L' ':
+        case L'\t':
+            break;
+        case L'\\':
+        case L'/':
+        case L':':
+        case L'*':
+        case L'?':
+        case L'"':
+        case L'<':
+        case L'>':
+        case L'|':
+            out.push_back(L'_');
+            break;
+        default:
+            out.push_back(c);
+        }
     }
     return lower_copy(std::move(out));
 }

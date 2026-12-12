@@ -13,7 +13,9 @@ export function getConfig(cfg) {
 	cfg.name = SOURCE_NAME;
 	cfg.version = '0.1';
 	cfg.author = 'Nocturne';
-	cfg.useRawMeta = true;
+	// false：meta.title／artist 是 ESLyric 照「搜尋設定」整理過的搜尋欄位，rawTitle 這些是原始標籤（wiki）。
+	// 兩份都送：原始的給範本後備用，整理過的讓元件跟內建本機來源一樣多比「演出者 - 標題」「標題」。
+	cfg.useRawMeta = false;
 }
 
 export function getLyrics(meta, man) {
@@ -28,7 +30,9 @@ export function getLyrics(meta, man) {
 		+ '&subsong=' + (meta.subSong || 0)
 		+ '&title=' + enc(title)
 		+ '&artist=' + enc(artist)
-		+ '&album=' + enc(album);
+		+ '&album=' + enc(album)
+		+ '&stitle=' + enc(meta.title)
+		+ '&sartist=' + enc(meta.artist);
 
 	const settings = {
 		url: ENDPOINT,
