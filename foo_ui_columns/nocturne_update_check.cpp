@@ -54,7 +54,9 @@ std::condition_variable g_wake;
 bool g_quitting{};
 bool g_request_done{};
 std::thread g_thread;
-abort_callback_impl g_abort;
+// 不能是全域物件：abort_callback_impl 建構時會向核心要 abort_notify_manager，DLL 載入時核心還沒好，
+// 整顆 DLL 會初始化失敗（2026-12-12 實測：fb2k 跳「Failed to load component」）。on_init 才建立，on_quit join 完才拆
+std::optional<abort_callback_impl> g_abort;
 
 int64_t now_seconds()
 {
@@ -167,10 +169,10 @@ std::optional<std::string> fetch_latest_tag(std::string& error)
         // GitHub API 一定要 User-Agent；用通用名稱，不帶任何使用者資訊
         request->add_header("User-Agent", "Nocturne-update-check");
         request->add_header("Accept", "application/vnd.github+json");
-        const auto reply = request->run(api_url, g_abort);
+        const auto reply = request->run(api_url, *g_abort);
 
         pfc::string8 body;
-        reply->read_string_raw(body, g_abort, max_reply_bytes);
+        reply->read_string_raw(body, *g_abort, max_reply_bytes);
 
         auto tag = find_json_string(std::string_view(body.c_str(), body.get_length()), "tag_name");
         if (!tag || parse_version(*tag).empty()) {
@@ -198,7 +200,7 @@ void run_check()
     std::thread watchdog([] {
         std::unique_lock lock(g_mutex);
         if (!g_wake.wait_for(lock, request_timeout, [] { return g_quitting || g_request_done; }))
-            g_abort.abort();
+            g_abort->abort();
     });
 
     std::string error;
@@ -261,6 +263,7 @@ public:
                 return;
             }
 #endif
+            g_abort.emplace();
             g_thread = std::thread(run_check);
         } catch (const std::exception& ex) {
             // 查不了只是沒有提醒，不能影響啟動
@@ -275,9 +278,11 @@ public:
             g_quitting = true;
         }
         g_wake.notify_all();
-        g_abort.abort();
-        if (g_thread.joinable())
+        if (g_thread.joinable()) {
+            g_abort->abort();
             g_thread.join();
+        }
+        g_abort.reset();
     }
 };
 
