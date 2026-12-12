@@ -456,6 +456,7 @@
     <ClCompile Include="playlist_item_helpers.cpp" />
     <ClCompile Include="orphan_playback.cpp" />
     <ClCompile Include="eslyric_search_owner.cpp" />
+    <ClCompile Include="eslyric_search_keep_pick.cpp" />
     <ClCompile Include="nocturne_occlusion.cpp" />
     <ClCompile Include="nocturne_static_page.cpp" />
     <ClCompile Include="eslyric_context_menu.cpp" />
@@ -523,6 +524,7 @@
     <ClInclude Include="nocturne_surface.h" />
     <ClInclude Include="nocturne_common.h" />
     <ClInclude Include="nocturne_eslyric_overlay.h" />
+    <ClInclude Include="eslyric_search_dialog.h" />
     <ClInclude Include="nocturne_occlusion.h" />
     <ClInclude Include="nocturne_static_page.h" />
     <ClInclude Include="nocturne_layered.h" />

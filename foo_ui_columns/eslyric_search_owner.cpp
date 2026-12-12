@@ -1,5 +1,7 @@
 #include "pch.h"
 
+#include "eslyric_search_dialog.h"
+
 // 自編版新增（2026-11-18）：ESLyric 的「歌詞搜尋」視窗只蓋在 fb2k 上面，不再蓋住其他程式。
 //
 // ESLyric 開這個視窗時把它設成系統置頂（WS_EX_TOPMOST），擁有者是 fb2k 核心的隱藏視窗，所以切到別的程式時它還浮在最上面。
@@ -13,33 +15,12 @@ namespace cui::eslyric_search_owner {
 
 namespace {
 
-constexpr wchar_t eslyric_module_name[] = L"foo_uie_eslyric.dll";
-constexpr wchar_t dialog_class_name[] = L"#32770";
-constexpr int result_list_id = 1018;
-constexpr int progress_bar_id = 1017;
+using eslyric_search::is_search_dialog;
+
 constexpr UINT_PTR subclass_id = 0x4e7d;
 
 HWINEVENTHOOK g_hook{};
 bool g_alive{};
-
-bool has_class(HWND wnd, const wchar_t* name)
-{
-    wchar_t buffer[64]{};
-    return GetClassNameW(wnd, buffer, static_cast<int>(std::size(buffer))) > 0 && wcscmp(buffer, name) == 0;
-}
-
-bool is_search_dialog(HWND wnd)
-{
-    if (!has_class(wnd, dialog_class_name))
-        return false;
-    // 沒載入 ESLyric 就不會有它的視窗
-    const auto module = GetModuleHandleW(eslyric_module_name);
-    if (!module || reinterpret_cast<HMODULE>(GetWindowLongPtrW(wnd, GWLP_HINSTANCE)) != module)
-        return false;
-    const auto list = GetDlgItem(wnd, result_list_id);
-    const auto progress = GetDlgItem(wnd, progress_bar_id);
-    return list && progress && has_class(progress, PROGRESS_CLASSW);
-}
 
 LRESULT CALLBACK dialog_subclass(HWND wnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR)
 {
