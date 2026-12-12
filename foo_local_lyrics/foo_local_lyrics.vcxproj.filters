@@ -11,6 +11,9 @@
   <ItemGroup>
     <ClCompile Include="pch.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="core\lyric_index.cpp">
+      <Filter>core</Filter>
+    </ClCompile>
     <ClCompile Include="core\lyric_library_impl.cpp">
       <Filter>core</Filter>
     </ClCompile>
@@ -20,6 +23,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="pch.h" />
+    <ClInclude Include="core\lyric_index.h">
+      <Filter>core</Filter>
+    </ClInclude>
     <ClInclude Include="core\lyric_library.h">
       <Filter>core</Filter>
     </ClInclude>
