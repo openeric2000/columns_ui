@@ -1053,6 +1053,7 @@ private:
         // 資料直接讀核心設定（上次查到的），打開分頁不連網
         if (const auto newer = update_check::get_newer_version()) {
             SetWindowText(link, fmt::format(nocturne_text::about_update_link, newer->version).c_str());
+            use_light_link_colour(wnd, link);
         } else {
             RECT link_rect{};
             GetWindowRect(link, &link_rect);
@@ -1061,6 +1062,31 @@ private:
             SetWindowPos(check, nullptr, link_rect.left, link_rect.top, 0, 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
+    }
+
+    // 連結顏色（2026-12-12）：SysLink 預設用 Windows 的連結藍（約 #0066CC），在深色底上對比不到 3:1、中文細字更暗，
+    // 使用者選改成淺藍 #6CB4FF（對比約 7:1）；淺色模式維持 Windows 預設。
+    // 做法照 tab_setup.cpp 的說明文件連結：連結設 LIS_DEFAULTCOLORS，改吃 WM_CTLCOLORSTATIC 給的字色，
+    // 先讓深色模式掛勾填好底色與筆刷，再把字色換掉。SetWindowText 會重建連結項目，所以要在設文字之後才設
+    static void use_light_link_colour(HWND wnd, HWND link)
+    {
+        LITEM item{};
+        item.mask = LIF_STATE | LIF_ITEMINDEX;
+        item.iLink = 0;
+        item.state = LIS_DEFAULTCOLORS;
+        item.stateMask = LIS_DEFAULTCOLORS;
+        SendMessage(link, LM_SETITEM, 0, reinterpret_cast<LPARAM>(&item));
+
+        uih::subclass_window(wnd, [link](auto wndproc, auto wnd, auto msg, auto wp, auto lp) -> std::optional<LRESULT> {
+            if (msg == WM_CTLCOLORSTATIC && reinterpret_cast<HWND>(lp) == link) {
+                const auto result = CallWindowProc(wndproc, wnd, msg, wp, lp);
+                const auto is_dark = colours::is_dark_mode_active();
+                SetTextColor(reinterpret_cast<HDC>(wp),
+                    is_dark ? RGB(108, 180, 255) : dark::get_colour(dark::ColourID::HyperlinkText, false));
+                return result;
+            }
+            return {};
+        });
     }
 
     void on_command(HWND wnd, WPARAM wp) override
