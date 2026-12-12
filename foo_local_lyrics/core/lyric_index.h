@@ -37,8 +37,9 @@ public:
     void start(const std::vector<std::wstring>& folders);
     void stop();
 
-    //! 用正規化後的檔名查，回傳完整路徑，照資料夾順序排。還沒列完的資料夾不算進來（不等待）。
-    std::vector<std::wstring> lookup(std::wstring_view normalized_key) const;
+    //! 用正規化後的檔名查，回傳完整路徑：資料夾照清單順序，同一個資料夾裡照 keys 的順序。
+    //! 還沒列完的資料夾不算進來（不等待）。空字串的鍵略過。
+    std::vector<std::wstring> lookup(const std::vector<std::wstring>& normalized_keys) const;
 
     //! 目前每個資料夾的狀態（給記錄與測試用）。
     struct folder_status {

@@ -92,12 +92,14 @@
     <ClCompile Include="main.cpp" />
     <ClCompile Include="core\lyric_index.cpp" />
     <ClCompile Include="core\lyric_library_impl.cpp" />
+    <ClCompile Include="core\lyric_text.cpp" />
     <ClCompile Include="adapter\eslyric_bridge.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="pch.h" />
     <ClInclude Include="core\lyric_index.h" />
     <ClInclude Include="core\lyric_library.h" />
+    <ClInclude Include="core\lyric_text.h" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\foobar2000\foobar2000_component_client\foobar2000_component_client.vcxproj">
