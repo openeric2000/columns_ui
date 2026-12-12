@@ -14,6 +14,7 @@
 namespace local_lyrics {
 
 //! 一次查詢的結果，依優先順序排（歌曲所在資料夾在前、中央資料夾在後；同資料夾照範本順序）。
+//! 內容完全相同的檔只留第一個。
 class NOVTABLE lyric_results : public service_base {
     FB2K_MAKE_SERVICE_INTERFACE(lyric_results, service_base);
 
@@ -32,7 +33,11 @@ class NOVTABLE lyric_library : public service_base {
 
 public:
     //! 用一首歌查歌詞：照設定的檔名範本，用 fb2k 標題格式算出檔名去查。
-    virtual lyric_results::ptr find_for_track(const metadb_handle_ptr& track, abort_callback& abort) = 0;
+    //! alt_title、alt_artist 是另一組名稱（例如整理過、去掉括號的搜尋用標題），會多比「演出者 - 標題」
+    //! 和「標題」兩種，排在範本之後；不用就傳 nullptr 或空字串。
+    virtual lyric_results::ptr find_for_track(
+        const metadb_handle_ptr& track, const char* alt_title, const char* alt_artist, abort_callback& abort)
+        = 0;
 
     //! 後備入口：沒有曲目可用時，拿標題、演出者、專輯去算範本；缺的欄位傳 nullptr 或空字串，用到它的範本就跳過。
     virtual lyric_results::ptr find_by_tags(

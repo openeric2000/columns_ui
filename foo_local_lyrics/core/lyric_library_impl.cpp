@@ -180,12 +180,34 @@ void push_unique_key(std::vector<std::wstring>& keys, std::wstring key)
         keys.push_back(std::move(key));
 }
 
-std::vector<std::wstring> keys_for_track(const metadb_handle_ptr& track)
+//! 曲目的標籤資料：先用 fb2k 快取的，沒有就讀檔。
+//! 不在媒體庫、也不在播放清單裡的歌，快取裡可能沒有資料（2026-12-12 Step 6 實測：測試曲在播，
+//! 舊寫法的 get_info 還是回 false），只用快取的話標籤範本全部算不出來。
+//! 讀檔也失敗（檔案不在）就回空的，範本照樣算：%filename% 這類從路徑來的欄位還是有值。
+metadb_info_container::ptr track_info(const metadb_handle_ptr& track, abort_callback& abort)
 {
+    metadb_info_container::ptr info;
+    if (track->get_info_ref(info))
+        return info;
+    try {
+        return track->get_full_info_ref(abort);
+    } catch (const exception_aborted&) {
+        throw;
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+std::vector<std::wstring> keys_for_track(const metadb_handle_ptr& track, abort_callback& abort)
+{
+    const auto info = track_info(track, abort);
     std::vector<std::wstring> keys;
     for (const auto& script : compiled_templates()) {
         pfc::string8 text;
-        track->format_title(nullptr, text, script, nullptr);
+        if (info.is_valid())
+            track->format_title_from_external_info(info->info(), nullptr, text, script, nullptr);
+        else
+            track->format_title(nullptr, text, script, nullptr);
         push_unique_key(keys, normalize_name(to_wide(text.c_str())));
     }
     return keys;
@@ -198,13 +220,28 @@ std::vector<std::wstring> keys_for_tags(const char* title, const char* artist, c
     const std::wstring t = title ? to_wide(title) : std::wstring();
     const std::wstring a = artist ? to_wide(artist) : std::wstring();
     const std::wstring b = album ? to_wide(album) : std::wstring();
+    const std::wstring a_part = a.empty() ? std::wstring() : a + L" -";
+    const std::wstring b_part = b.empty() ? std::wstring() : b + L" - ";
 
     std::vector<std::wstring> keys;
-    push_unique_key(keys, normalize_name(a + b + t)); // [%artist% -] [%album% - ][%title%]，正規化後空白與連字號都不算
-    push_unique_key(keys, normalize_name(a + t)); // [%artist% -][%title%]
+    push_unique_key(keys, normalize_name(a_part + L" " + b_part + t)); // [%artist% -] [%album% - ][%title%]（空白不算，連字號要算）
+    push_unique_key(keys, normalize_name(a_part + t)); // [%artist% -][%title%]
     if (!t.empty())
         push_unique_key(keys, normalize_name(t)); // %title%
     return keys;
+}
+
+//! 另一組名稱多比的兩種：「演出者 - 標題」「標題」。ESLyric 會拿它整理過的搜尋欄位多比這兩種
+//! （2026-12-12 Step 6 實測：去掉括號的 `Test Artist - Paren Song`、`Paren Song` 都找得到，加專輯的不會）。
+void push_alt_keys(std::vector<std::wstring>& keys, const char* alt_title, const char* alt_artist)
+{
+    const std::wstring t = alt_title ? to_wide(alt_title) : std::wstring();
+    if (t.empty())
+        return;
+    const std::wstring a = alt_artist ? to_wide(alt_artist) : std::wstring();
+    if (!a.empty())
+        push_unique_key(keys, normalize_name(a + L" - " + t));
+    push_unique_key(keys, normalize_name(t));
 }
 
 //! 歌曲所在資料夾（只有本機或網路路徑的檔案才有；壓縮檔裡的歌沒有）。
@@ -253,6 +290,7 @@ service_ptr_t<lyric_results_impl> read_results(const std::vector<std::wstring>& 
 {
     auto results = fb2k::service_new<lyric_results_impl>();
     std::vector<std::wstring> seen;
+    std::vector<std::string> seen_texts; // 內容相同的檔只留第一個（ESLyric 也是，Step 6 實測）
     for (const auto& path : paths) {
         abort.check();
         auto key = path;
@@ -264,7 +302,10 @@ service_ptr_t<lyric_results_impl> read_results(const std::vector<std::wstring>& 
         std::string text;
         if (!read_lyric_file(path, text))
             continue;
+        if (std::find(seen_texts.begin(), seen_texts.end(), text) != seen_texts.end())
+            continue;
         results->add(pfc::stringcvt::string_utf8_from_wide(path.c_str()).get_ptr(), text.c_str());
+        seen_texts.push_back(std::move(text));
     }
     return results;
 }
@@ -276,12 +317,14 @@ std::vector<std::wstring> central_matches(const std::vector<std::wstring>& keys)
 
 class lyric_library_impl : public lyric_library {
 public:
-    lyric_results::ptr find_for_track(const metadb_handle_ptr& track, abort_callback& abort) override
+    lyric_results::ptr find_for_track(const metadb_handle_ptr& track, const char* alt_title, const char* alt_artist,
+        abort_callback& abort) override
     {
         if (track.is_empty())
             return fb2k::service_new<lyric_results_impl>();
 
-        const auto keys = keys_for_track(track);
+        auto keys = keys_for_track(track, abort);
+        push_alt_keys(keys, alt_title, alt_artist);
         std::vector<std::wstring> paths;
         if (const auto folder = track_folder(track); !folder.empty())
             paths = find_in_folder(folder, keys);

@@ -18,7 +18,9 @@
 
 namespace local_lyrics {
 
-//! 檔名正規化：轉小寫、只留字母和數字（Step 6 拿 ESLyric 的結果對照再修）。
+//! 檔名正規化，跟 ESLyric「本機檔案」的比對一致（2026-12-12 Step 6 在 219 用變體檔實測）：
+//! 不分大小寫、忽略半形空白與 tab；檔名不允許的字元（\ / : * ? " < > |）當成 _（`*Luna` 的歌詞檔叫 `_Luna`）。
+//! 其他標點、全形空白、全形括號都要相同才算（ESLyric 實測對不到 `（Live Ver．）`、`Test　Artist`、`_`／`[]` 換掉的標點）。
 std::wstring normalize_name(std::wstring_view name);
 
 //! 檔名是否是要收的歌詞檔（.lrc、.txt）；是的話把去掉副檔名的部分寫進 stem。
