@@ -695,13 +695,18 @@ std::optional<double> json_number(std::string_view line, std::string_view key)
 // 這裡在兩個時機自動把紀錄裡的舊路徑換成新路徑：
 // - fb2k 啟動時：紀錄裡的路徑不在媒體庫、磁碟上也找不到，就到整個媒體庫找新位置（處理 fb2k 關著時搬的檔）。
 // - 執行中：媒體庫移除了有紀錄的歌、又有新檔加進來（檔案總管搬檔，fb2k 看到的就是移除＋新增），停 3 秒沒有新變動再比對。
-//   移除和新增各留 5 分鐘等對方；啟動時對不到的也留 10 分鐘，等 fb2k 啟動後重新掃描到的新檔。
-// 怎麼判斷是同一首（照 2026-11-24 主環境 97 個斷掉的路徑實測訂的）：
-// 1. 檔名一樣（不分大小寫）、子音軌一樣、歌長差 1 秒內。候選不只一個（CD／HI-RES 兩份、同一首放兩處）時，
-//    比路徑最後幾層資料夾（去掉「01. 」這種編號）連續相同的層數，最像的只有一個才接。
-// 2. 檔名對不到：歌名＋藝人一樣、歌長差 1 秒內，候選自己沒有任何紀錄，而且只有一個才接（例如 04. Crow Song.wav 改成 01.）。
-// 都對不到或候選不只一個就不動。接回時把每個紀錄檔裡的舊路徑（JSON 字串）整串換成新路徑，其他內容一個字都不動，
-// 每一組記進 nocturne-stats\relink.jsonl（時間、舊路徑、新路徑、規則），要還原就照它反過來換。
+//   待接的紀錄留 5 分鐘、新加的候選留 10 分鐘；啟動時沒接的待接留 10 分鐘，等 fb2k 啟動後重新掃描到的新檔。
+// 怎麼判斷是同一首（照 2026-11-24 主環境 97 個斷掉的路徑實測訂的，2026-12-14 整批搬移接錯 89 個路徑後改，
+// docs\計畫書\聆聽紀錄與紀錄頁\搬檔接回不再接錯計畫書.md）：
+// 1. 檔名一樣（不分大小寫）、子音軌一樣、歌長差 1 秒內，候選自己沒有任何紀錄。
+// 2. 對不到同檔名的才比歌名＋藝人一樣、歌長差 1 秒內，候選自己沒有任何紀錄（例如 04. Crow Song.wav 改成 01.）。
+// 每一組配得上的再看資料夾（去掉「01. 」這種編號）：從最後一層往上連續幾層同名，或只差最後一層改名（上一層一樣）。
+// 分把握：同名 2 層以上或只差最後一層改名的同檔名，啟動那輪就接；同名 1 層（或比歌名＋藝人時同名 1 層以上）
+// 執行中停 3 秒就接；資料夾一層都對不上的，等待接的紀錄快到期那次才接（那時自己的檔多半已經到了、先被配走）。
+// 整輪一起排：分數高的先配（同檔名高於歌名＋藝人，同名層數多的高），每個候選只給一筆；同分分不出來的紀錄和候選都不動。
+// 接回時把每個紀錄檔裡的舊路徑（JSON 字串）整串換成新路徑，其他內容一個字都不動，
+// 每一組記進 nocturne-stats\relink.jsonl（時間、舊路徑、新路徑、規則；快到期才接的規則是 name-late／tags-late），
+// 要還原就照它反過來換。
 
 struct RecordInfo {
     std::string title;
@@ -806,16 +811,22 @@ std::vector<std::string> folder_names(std::string_view path)
     return out;
 }
 
-// 兩個路徑從最後一層資料夾往上數，連續幾層名稱相同
-size_t tail_score(std::string_view a, std::string_view b)
+// 兩串資料夾（folder_names）從最後一層往上數，連續幾層名稱相同
+size_t tail_layers(const std::vector<std::string>& left, const std::vector<std::string>& right)
 {
-    const auto left = folder_names(a);
-    const auto right = folder_names(b);
     size_t score = 0;
     while (score < left.size() && score < right.size()
         && left[left.size() - 1 - score] == right[right.size() - 1 - score])
         ++score;
     return score;
+}
+
+// 只差最後一層資料夾改名：層數一樣、最後一層以外都相同（例如執行中改專輯資料夾名）。
+// 上一層至少要有磁碟以外的一層：磁碟根目錄底下的兩個資料夾不算
+bool only_last_folder_renamed(const std::vector<std::string>& left, const std::vector<std::string>& right)
+{
+    return left.size() >= 3 && left.size() == right.size() && left.back() != right.back()
+        && std::equal(left.begin(), left.end() - 1, right.begin());
 }
 
 bool length_close(double record, double candidate)
@@ -865,8 +876,21 @@ titleformat_object::ptr candidate_script()
     return script;
 }
 
-std::vector<Relink> match_orphans(
-    const std::vector<Orphan>& orphans, const std::vector<Candidate>& candidates, std::vector<Orphan>* unresolved)
+// 配對的把握：low 執行中等待接的紀錄快到期才接；high 執行中停 3 秒就接；
+// startup 啟動那輪也接（那時媒體庫還是上次關掉時的樣子，fb2k 關著時搬的新檔還不在裡面，能比的只有別處的複本）
+enum class Confidence { low, high, startup };
+enum class MatchMode { startup, live };
+
+// 低把握的配對：待接的紀錄到期前 15 秒那次比對才接
+constexpr int64_t relink_late_lead_ms = 15 * 1000;
+
+struct MatchResult {
+    std::vector<Relink> relinks;
+    int64_t next_late_ms{};   // 執行中：還有低把握的配對在等，最早一筆該在這個時間（UNIX 毫秒）再比一次；0 表示沒有
+};
+
+MatchResult match_orphans(const std::vector<Orphan>& orphans, const std::vector<Candidate>& candidates,
+    MatchMode mode, std::vector<Orphan>* unresolved)
 {
     std::unordered_map<std::string, std::vector<size_t>> by_name;
     std::unordered_map<std::string, std::vector<size_t>> by_tags;
@@ -886,64 +910,134 @@ std::vector<Relink> match_orphans(
         return it->second;
     };
 
-    std::vector<bool> used(candidates.size());
-    std::vector<Relink> out;
-    std::unordered_map<std::string, std::string> target_of;   // 同一個舊路徑的每個子音軌要接到同一個新路徑
-    for (const auto& orphan : orphans) {
-        std::vector<size_t> picks;
-        const char* rule = "name";
+    // 1. 列出每一組配得上的「待接紀錄 × 候選」，給分數和把握。有紀錄的候選不配：
+    //    接過去兩首的紀錄就併在一起，分不開（2026-12-14 星街すいせい、安全地帯 6 個路徑就是這樣）
+    struct Pairing {
+        size_t orphan{};
+        size_t candidate{};
+        size_t score{};   // 同檔名 1000 起、歌名＋藝人 0 起，再加資料夾同名層數 × 2（只差最後一層改名算 1 層）
+        Confidence confidence{};
+        bool by_name{};
+    };
+    std::vector<Pairing> pairs;
+    std::unordered_map<size_t, std::vector<std::string>> folders_cache;
+    const auto folders_of = [&](size_t index) -> const std::vector<std::string>& {
+        const auto [it, inserted] = folders_cache.try_emplace(index);
+        if (inserted)
+            it->second = folder_names(candidates[index].path);
+        return it->second;
+    };
+    for (size_t orphan_index = 0; orphan_index < orphans.size(); ++orphan_index) {
+        const auto& orphan = orphans[orphan_index];
+        const auto orphan_folders = folder_names(orphan.path);
+        bool named = false;
         if (const auto it = by_name.find(ascii_lower(file_name(orphan.path))); it != by_name.end()) {
             for (const auto index : it->second) {
                 const auto& candidate = candidates[index];
-                if (!used[index] && candidate.subsong == orphan.subsong && candidate.path != orphan.path
-                    && length_close(orphan.info.length, candidate.length) && exists(index))
-                    picks.push_back(index);
+                if (candidate.has_records || candidate.subsong != orphan.subsong || candidate.path == orphan.path
+                    || !length_close(orphan.info.length, candidate.length) || !exists(index))
+                    continue;
+                const auto& folders = folders_of(index);
+                const auto tail = tail_layers(orphan_folders, folders);
+                const bool renamed = tail == 0 && only_last_folder_renamed(orphan_folders, folders);
+                auto confidence = Confidence::low;
+                if (tail >= 2 || renamed)
+                    confidence = Confidence::startup;
+                else if (tail == 1)
+                    confidence = Confidence::high;
+                pairs.push_back({orphan_index, index, 1000 + 2 * tail + (renamed ? 2 : 0), confidence, true});
+                named = true;
             }
         }
-        if (picks.size() > 1) {
-            size_t best_score = 0;
-            size_t best_count = 0;
-            size_t best = 0;
-            for (const auto index : picks) {
-                const auto score = tail_score(orphan.path, candidates[index].path);
-                if (score > best_score) {
-                    best_score = score;
-                    best_count = 1;
-                    best = index;
-                } else if (score == best_score) {
-                    ++best_count;
-                }
+        if (named || orphan.info.length <= 0 || orphan.info.title.empty())
+            continue;
+        const auto key = ascii_lower(orphan.info.title) + '\x01' + ascii_lower(orphan.info.artist);
+        if (const auto it = by_tags.find(key); it != by_tags.end()) {
+            for (const auto index : it->second) {
+                const auto& candidate = candidates[index];
+                if (candidate.has_records || candidate.subsong != orphan.subsong || candidate.path == orphan.path
+                    || std::abs(orphan.info.length - candidate.length) > 1.0 || !exists(index))
+                    continue;
+                const auto tail = tail_layers(orphan_folders, folders_of(index));
+                pairs.push_back(
+                    {orphan_index, index, 2 * tail, tail >= 1 ? Confidence::high : Confidence::low, false});
             }
-            picks.clear();
-            if (best_count == 1 && best_score > 0)
-                picks.push_back(best);
-        } else if (picks.empty() && orphan.info.length > 0 && !orphan.info.title.empty()) {
-            rule = "tags";
-            const auto key = ascii_lower(orphan.info.title) + '\x01' + ascii_lower(orphan.info.artist);
-            if (const auto it = by_tags.find(key); it != by_tags.end()) {
-                for (const auto index : it->second) {
-                    const auto& candidate = candidates[index];
-                    if (!used[index] && !candidate.has_records && candidate.subsong == orphan.subsong
-                        && candidate.path != orphan.path && std::abs(orphan.info.length - candidate.length) <= 1.0
-                        && exists(index))
-                        picks.push_back(index);
-                }
-            }
-            if (picks.size() != 1)
-                picks.clear();
         }
+    }
 
-        const auto target = picks.size() == 1 ? candidates[picks[0]].path : std::string{};
-        if (!target.empty()) {
-            const auto [it, inserted] = target_of.try_emplace(orphan.path, target);
-            if (inserted || it->second == target) {
-                used[picks[0]] = true;
-                out.push_back({orphan.path, target, orphan.subsong, rule});
-                continue;
+    // 2. 分數高的先配。同一個分數裡，待接的紀錄和候選都只出現一次才配；出現不只一次（分不出來）的，
+    //    那幾筆紀錄和候選都不再往低分配，免得被次一等的拿走或拿到次一等的
+    std::ranges::stable_sort(pairs, std::ranges::greater{}, &Pairing::score);
+    enum class Slot : char { open, taken, blocked };
+    std::vector<Slot> orphan_state(orphans.size(), Slot::open);
+    std::vector<Slot> candidate_state(candidates.size(), Slot::open);
+    const auto is_open = [&](const Pairing& pair) {
+        return orphan_state[pair.orphan] == Slot::open && candidate_state[pair.candidate] == Slot::open;
+    };
+    std::vector<const Pairing*> chosen;
+    for (size_t begin = 0; begin < pairs.size();) {
+        auto end = begin;
+        while (end < pairs.size() && pairs[end].score == pairs[begin].score)
+            ++end;
+        std::unordered_map<size_t, size_t> orphan_hits;
+        std::unordered_map<size_t, size_t> candidate_hits;
+        for (auto index = begin; index < end; ++index) {
+            if (is_open(pairs[index])) {
+                ++orphan_hits[pairs[index].orphan];
+                ++candidate_hits[pairs[index].candidate];
             }
         }
-        if (unresolved)
-            unresolved->push_back(orphan);
+        std::vector<const Pairing*> picked;
+        std::vector<const Pairing*> tied;
+        for (auto index = begin; index < end; ++index) {
+            const auto& pair = pairs[index];
+            if (is_open(pair))
+                (orphan_hits[pair.orphan] == 1 && candidate_hits[pair.candidate] == 1 ? picked : tied).push_back(&pair);
+        }
+        for (const auto* pair : picked) {
+            orphan_state[pair->orphan] = Slot::taken;
+            candidate_state[pair->candidate] = Slot::taken;
+            chosen.push_back(pair);
+        }
+        for (const auto* pair : tied) {
+            orphan_state[pair->orphan] = Slot::blocked;
+            candidate_state[pair->candidate] = Slot::blocked;
+        }
+        begin = end;
+    }
+
+    // 3. 配到的看把握夠不夠現在接：啟動那輪只接 startup；執行中接 high，待接的快到期了才連 low 也接。
+    //    還不能接的，候選照樣留給它（上面已經不給別人），快到期那次再比
+    const auto now = now_unix_ms();
+    MatchResult out;
+    std::vector<bool> linked(orphans.size());
+    std::unordered_map<std::string, std::string> target_of;   // 同一個舊路徑的每個子音軌要接到同一個新路徑
+    for (const auto* pair : chosen) {
+        const auto& orphan = orphans[pair->orphan];
+        const auto late_at = orphan.expires_ms - relink_late_lead_ms;
+        auto needed = Confidence::high;
+        if (mode == MatchMode::startup)
+            needed = Confidence::startup;
+        else if (now >= late_at)
+            needed = Confidence::low;
+        if (pair->confidence < needed) {
+            if (mode == MatchMode::live && (!out.next_late_ms || late_at < out.next_late_ms))
+                out.next_late_ms = late_at;
+            continue;
+        }
+        const auto& target = candidates[pair->candidate].path;
+        const auto [it, inserted] = target_of.try_emplace(orphan.path, target);
+        if (!inserted && it->second != target)
+            continue;
+        linked[pair->orphan] = true;
+        const bool late = pair->confidence == Confidence::low;
+        const char* rule = pair->by_name ? (late ? "name-late" : "name") : (late ? "tags-late" : "tags");
+        out.relinks.push_back({orphan.path, target, orphan.subsong, rule});
+    }
+    if (unresolved) {
+        for (size_t index = 0; index < orphans.size(); ++index)
+            if (!linked[index])
+                unresolved->push_back(orphans[index]);
     }
     return out;
 }
@@ -1088,6 +1182,9 @@ std::unordered_map<std::string, RecordInfo> read_recorded()
 std::vector<Orphan> pending_orphans;
 std::vector<std::pair<int64_t, Candidate>> recent_added;   // 到期時間、新加進來的歌
 uint64_t relink_generation{};
+int64_t late_check_at{};   // 已經排好的「快到期」比對時間（UNIX 毫秒），0 表示沒排
+
+void schedule_late_relink(int64_t at);
 
 void run_live_relink()
 {
@@ -1109,7 +1206,10 @@ void run_live_relink()
             candidates.back().has_records = recorded.contains(count_key(candidate.path, candidate.subsong));
         }
     }
-    auto relinks = match_orphans(pending_orphans, candidates, nullptr);
+    auto result = match_orphans(pending_orphans, candidates, MatchMode::live, nullptr);
+    if (result.next_late_ms)
+        schedule_late_relink(result.next_late_ms);
+    auto relinks = std::move(result.relinks);
     if (relinks.empty())
         return;
     std::erase_if(pending_orphans, [&](const Orphan& orphan) {
@@ -1130,6 +1230,27 @@ void schedule_live_relink()
         fb2k::inMainThread([generation] {
             if (generation == relink_generation && !core_api::is_shutting_down())
                 run_live_relink();
+        });
+    }).detach();
+}
+
+// 低把握的配對：在待接的紀錄快到期時再比一次（平常只有收到媒體庫通知才比）。
+// 只留最早的一次，那次比完會再排下一筆；被更早的取代、晚一點醒來的那次多比一次也沒關係
+void schedule_late_relink(int64_t at)
+{
+    if (late_check_at && late_check_at <= at)
+        return;
+    late_check_at = at;
+    std::thread([at] {
+        // 一次睡到底會卡住關閉中的 fb2k，分段睡
+        while (now_unix_ms() < at && !core_api::is_shutting_down())
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        fb2k::inMainThread([at] {
+            if (core_api::is_shutting_down())
+                return;
+            if (late_check_at == at)
+                late_check_at = 0;
+            run_live_relink();
         });
     }).detach();
 }
@@ -1316,7 +1437,8 @@ public:
         if (!relink_ready || items.get_count() == 0 || items.get_count() > 20000)
             return;
         static const auto script = candidate_script();
-        const auto expires = now_unix_ms() + 5 * 60 * 1000;
+        // 候選留得比待接的紀錄久（待接 5 分鐘、啟動時沒接的 10 分鐘）：低把握的配對在待接快到期時才接，那時候選還要在
+        const auto expires = now_unix_ms() + 10 * 60 * 1000;
         for (size_t index = 0; index < items.get_count(); ++index)
             recent_added.emplace_back(expires, make_candidate(items[index], script));
         if (recent_added.size() > 20000)
@@ -1403,7 +1525,9 @@ void relink_at_startup(const std::shared_ptr<metadb_handle_list>& items)
             candidates.push_back(make_candidate(items->get_item_ref(index), script));
             candidates.back().has_records = known.contains(count_key(candidates.back().path, candidates.back().subsong));
         }
-        relinks = match_orphans(orphans, candidates, &unresolved);
+        // 這時的媒體庫是上次關掉時的樣子：fb2k 關著時搬的新檔還不在裡面，同檔名的多半是別處的複本
+        // （2026-12-14 開機那輪接錯 8 筆，4 筆接到動畫／Vtuber 區），所以只接很有把握的，其他等重新掃描
+        relinks = match_orphans(orphans, candidates, MatchMode::startup, &unresolved).relinks;
     }
     {
         // 啟動後馬上播完的歌可能已經先記進來了，留著
@@ -1415,7 +1539,7 @@ void relink_at_startup(const std::shared_ptr<metadb_handle_list>& items)
     apply_relinks(relinks, "startup");
 
     fb2k::inMainThread([unresolved = std::move(unresolved)]() mutable {
-        // 對不到的留 10 分鐘，等 fb2k 啟動後重新掃描到的新檔
+        // 對不到、或把握不夠在啟動那輪接的，留 10 分鐘，等 fb2k 啟動後重新掃描到的新檔（走執行中的比對）
         const auto expires = now_unix_ms() + 10 * 60 * 1000;
         for (auto& orphan : unresolved) {
             orphan.expires_ms = expires;
