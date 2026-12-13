@@ -982,12 +982,8 @@ std::optional<std::string> text_for(metadb_handle* handle)
 // 標題格式可能在別的執行緒算，所以展開狀態讀 atomic，不碰分割面板本身；樣式只是單一 32 位元整數設定值，直接讀
 class NowPlayingViewFieldProvider : public metadb_display_field_provider {
 public:
-#ifdef NOCTURNE_PUBLIC_BUILD
-    // 公開版沒有聆聽紀錄（listening_log.cpp），最後三個新播放次數欄位（%cui_play_count% 等，Step 8）不提供
-    t_uint32 get_field_count() override { return 22; }
-#else
+    // 公開版 2.1 起也有聆聽紀錄（listening_log.cpp），欄位跟個人版一樣多（聆聽紀錄公開版計畫書 Step 7）
     t_uint32 get_field_count() override { return 27; }
-#endif
     void get_field_name(t_uint32 index, pfc::string_base& out) override
     {
         constexpr const char* names[]{"cui_now_playing_expanded", "cui_now_playing_style", "cui_paused_position_ms",
@@ -1013,7 +1009,7 @@ public:
 
         // %cui_counts_ready%：新播放次數的次數表載入完為 1、還沒為 0（2026-12-02）。
         // 開機時標頭先用 foo_playcount 的舊值算「共播放 N 次」，載入完要重取；標頭網頁每秒讀一次這個欄位，變成 1 才重取。
-        // 跟歌無關，沒有 handle 也回答。公開版沒有聆聽紀錄，欄位數只到 22，不會走到這裡
+        // 跟歌無關，沒有 handle 也回答
         if (index == 25) {
             const bool ready = cui::listening_log::counts_ready();
             out->write(titleformat_inputtypes::meta, ready ? "1" : "0");

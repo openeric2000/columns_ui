@@ -18,43 +18,11 @@
 
 #pragma comment(lib, "shlwapi.lib")
 
-// 公開版（build_columns_ui.ps1 -Public 定義 NOCTURNE_PUBLIC_BUILD）不放聆聽紀錄（使用者 2026-11-23 決定，Step 8 也不放）：
-// 不記播放、不寫 nocturne-stats、不存縮圖、不註冊 play_callback／initquit。
-// 對外的函式只留空殼：次數、最後播放、聆聽秒數一律傳回 nullopt，呼叫端（menu_items.cpp）就照舊用 foo_playcount；
-// 「連續第 N 次」照 fb2k 原本的 60 秒門檻算（比 60 秒短的歌播到倒數 1 秒）。
-#ifdef NOCTURNE_PUBLIC_BUILD
-
-namespace cui::listening_log {
-
-bool is_counted(double length, uint32_t listened)
-{
-    const auto at = length > 0 && length < 60.0 ? std::max(1.0, length - 1.0) : 60.0;
-    return listened >= at;
-}
-
-std::optional<uint32_t> play_count(metadb_handle*)
-{
-    return {};
-}
-
-std::optional<std::string> last_played(metadb_handle*)
-{
-    return {};
-}
-
-std::optional<double> listened_seconds(metadb_handle*)
-{
-    return {};
-}
-
-bool counts_ready()
-{
-    return false;
-}
-
-} // namespace cui::listening_log
-
-#else
+// 公開版（build_columns_ui.ps1 -Public 定義 NOCTURNE_PUBLIC_BUILD）：2.1 起也記聆聽紀錄、播放器上的次數也用新門檻
+// （工作區 docs\計畫書\聆聽紀錄與紀錄頁\聆聽紀錄公開版計畫書.md Step 7，取代 2026-11-23「公開版不放」）。
+// 只拿掉筆電用的：「筆電的聆聽紀錄」「主環境的次數給筆電」兩段，和開著時每 10 秒看筆電的檢查（start_laptop_watch）。
+// 公開版沒有筆電版，沒有 laptop-merge.json、main-counts.jsonl 這些本來就不會動，拿掉是少一份程式和字串。
+// 次數表的資料結構（MainCounts、Lookup 的 from_main）兩邊共用：公開版 main_counts 一直是空的，筆電那條分支走不到。
 
 // 聆聽紀錄（2026-11-23，工作區 docs\計畫書\聆聽紀錄計畫書.md 的 Step 2、Step 3）
 //
@@ -1970,6 +1938,7 @@ void save_library_tracks()
     }).detach();
 }
 
+#ifndef NOCTURNE_PUBLIC_BUILD
 // ---------- 筆電的聆聽紀錄（2026-11-27） ----------
 // 計畫書：工作區 docs\計畫書\筆電聆聽紀錄併入主環境計畫書.md（Step 3～5）。使用者在筆電上聽的也要算進主環境的紀錄頁與播放次數。
 // 筆電的啟動器把筆電自己的 plays-年.jsonl 整份送到主電腦（E:\fb2k-report\plays\筆電版-<電腦名稱>\）。
@@ -2190,7 +2159,18 @@ std::string file_signature(const std::wstring& path)
     return fmt::format("{}:{}", size, std::filesystem::last_write_time(path, error).time_since_epoch().count());
 }
 
+#else
+
+// 公開版沒有筆電版：啟動流程照樣呼叫，什麼都不做
+bool merge_laptop()
+{
+    return false;
+}
+
+#endif // NOCTURNE_PUBLIC_BUILD（筆電的兩段）
+
 // 「…\音樂\01. 日文歌\…」→「01. 日文歌\…」（小寫）。路徑裡沒有這一層傳回空的
+// 筆電對主環境的次數表用；resolve 也呼叫，所以公開版照樣編（公開版沒有那份表，走不到）
 std::string relative_lower(std::string_view path, std::string_view root_name)
 {
     const auto marker = ascii_lower(fmt::format("\\{}\\", root_name));
@@ -2295,6 +2275,7 @@ double seconds_of(const Lookup& found, metadb_handle* handle)
     return found.base * std::max(0.0, handle->get_length()) + found.entry.listened + found.live;
 }
 
+#ifndef NOCTURNE_PUBLIC_BUILD
 void export_counts()
 {
     std::scoped_lock lock(laptop_mutex);
@@ -2431,6 +2412,13 @@ void start_laptop_watch()
     }).detach();
 }
 
+#else
+
+// 公開版沒有筆電版：沒有筆電的檔要看，也不用輸出次數表
+void start_laptop_watch() {}
+
+#endif // NOCTURNE_PUBLIC_BUILD
+
 // ---------- 新的播放次數：讀檔與快照 ----------
 
 void load_counts()
@@ -2459,11 +2447,13 @@ void load_counts()
 
     // 筆電：有主環境的次數表就用它（lookup 先看它），這台的播放只算主環境還沒收到的（開始時間晚於 upTo）
     std::shared_ptr<const MainCounts> main;
+#ifndef NOCTURNE_PUBLIC_BUILD
     {
         std::scoped_lock lock(laptop_mutex);
         main_counts_seen = file_signature(main_counts_path());
         main = read_main_counts();
     }
+#endif
     const int64_t count_from = main ? main->up_to + 1 : switch_ms;
 
     std::error_code error;
@@ -2519,8 +2509,10 @@ void load_counts()
         panels::playlist_view::PlaylistView::s_update_all_items();
         if (playing.is_valid())
             metadb_io::get()->dispatch_refresh(playing);
+#ifndef NOCTURNE_PUBLIC_BUILD
         // 主環境：給筆電的次數表跟著更新（沒有輸出設定就什麼都不做）
         std::thread(export_counts).detach();
+#endif
     });
 }
 
@@ -2685,5 +2677,3 @@ bool counts_ready()
 }
 
 } // namespace cui::listening_log
-
-#endif // NOCTURNE_PUBLIC_BUILD
