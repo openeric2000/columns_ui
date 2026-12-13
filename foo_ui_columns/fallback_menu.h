@@ -6,6 +6,7 @@ struct FallbackMenuRootItem {
     std::string name_with_accelerator;
     std::optional<wchar_t> accelerator;
     uint32_t sort_priority{};
+    GUID guid{};   // 自編版（2026-12-14）：排序同值時分辨是不是 fb2k 內建的頂層
     mainmenu_manager::ptr manager;
 };
 

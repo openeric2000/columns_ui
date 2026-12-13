@@ -14,7 +14,9 @@
 #include <unordered_set>
 
 #include "listening_log.h"
+#include "dark_mode_dialog.h"
 #include "ng_playlist/ng_playlist.h"
+#include "nocturne_text.h"
 
 #pragma comment(lib, "shlwapi.lib")
 
@@ -2664,6 +2666,40 @@ bool counts_ready()
 {
     std::shared_lock lock(counts_mutex);
     return counts_loaded;
+}
+
+// 主選單 Nocturne/開啟聆聽紀錄（2026-12-14，聆聽紀錄公開版計畫書 Step 8）：公開版使用者不知道紀錄頁在哪，從選單直接開。
+// 先問 http 的預設瀏覽器（Windows 設定裡的「網頁瀏覽器」），把 file:/// 網址交給它：.html 可能被關聯到編輯器
+// （例如 VS Code），照副檔名開會打開原始碼。問不到、或那支程式開不起來，才退回照 .html 的關聯開
+void open_stats_page(HWND wnd)
+{
+    const auto page = profile_dir() + L"\\webview\\default\\stats.html";
+    if (!PathFileExistsW(page.c_str())) {
+        dark::modeless_info_box(wnd, nocturne_text::listening_history_error_title,
+            fmt::format(fmt::runtime(nocturne_text::listening_history_missing), narrow(page.c_str())).c_str(),
+            uih::InfoBoxType::Error);
+        return;
+    }
+
+    bool opened{};
+    std::array<wchar_t, MAX_PATH> browser{};
+    auto browser_size = static_cast<DWORD>(browser.size());
+    std::array<wchar_t, 4096> url{};
+    auto url_size = static_cast<DWORD>(url.size());
+    if (SUCCEEDED(AssocQueryStringW(
+            ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, L"http", L"open", browser.data(), &browser_size))
+        && SUCCEEDED(UrlCreateFromPathW(page.c_str(), url.data(), &url_size, 0))) {
+        const auto argument = L"\"" + std::wstring(url.data()) + L"\"";
+        opened = reinterpret_cast<INT_PTR>(
+                     ShellExecuteW(wnd, nullptr, browser.data(), argument.c_str(), nullptr, SW_SHOWNORMAL))
+            > 32;
+    }
+    if (!opened)
+        opened = reinterpret_cast<INT_PTR>(ShellExecuteW(wnd, nullptr, page.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+    if (!opened)
+        dark::modeless_info_box(wnd, nocturne_text::listening_history_error_title,
+            fmt::format(fmt::runtime(nocturne_text::listening_history_open_failed), narrow(page.c_str())).c_str(),
+            uih::InfoBoxType::Error);
 }
 
 } // namespace cui::listening_log

@@ -22,4 +22,8 @@ bool counts_ready();
 // 算不算一次播放（新門檻）：歌長 30 秒以上，實際聽了一半或滿 4 分鐘；不到 30 秒要播完（差 1 秒內算播完）
 bool is_counted(double length, uint32_t listened);
 
+// 用預設瀏覽器打開紀錄頁 profile\webview\default\stats.html（主選單 Nocturne/開啟聆聽紀錄，2026-12-14）。
+// 找不到頁面、開不起來時跳訊息框
+void open_stats_page(HWND wnd);
+
 } // namespace cui::listening_log
