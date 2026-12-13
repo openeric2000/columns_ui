@@ -569,6 +569,8 @@ private:
     service_ptr_t<titleformat_object> m_script_global, m_script_global_style;
     service_ptr_t<playlist_manager_v4> m_playlist_api;
     bool m_ignore_callback{false};
+    // Nocturne：清單事件排在一般元件前面收得到（見 notify_on_create），空清單一次加進整批時加完立刻畫
+    bool m_early_playlist_callback{false};
     mmh::EventToken::Ptr m_metadb_io_change_token;
     std::optional<playlist_search::PlaylistSearch> m_playlist_search;
 
