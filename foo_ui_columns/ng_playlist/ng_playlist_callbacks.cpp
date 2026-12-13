@@ -14,6 +14,12 @@ void PlaylistView::on_items_added(size_t playlist, size_t start,
     get_insert_items(start, p_data.get_count(), items);
     insert_items(start, items.get_count(), items.get_ptr());
     refresh_all_items_text();
+
+    // Nocturne：空清單一次加進整批（Album list 先清空再整批加入的送法）時立刻畫，不等其他元件處理完這個事件。
+    // 加到既有清單後面的不這樣做：別的元件一首一首加歌時會變成每加一首畫一次。
+    if (m_early_playlist_callback && start == 0
+        && m_playlist_api->playlist_get_item_count(playlist) == p_data.get_count())
+        RedrawWindow(get_wnd(), nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
 }
 
 void PlaylistView::on_items_reordered(size_t playlist, const size_t* p_order, size_t p_count) noexcept
