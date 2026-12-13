@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include "menu_helpers.h"
 #include "menu_mnemonics.h"
 #include "win32.h"
 
@@ -27,7 +28,11 @@ public:
 
     static auto g_compare(const MainMenuRootGroup& p_item1, const MainMenuRootGroup& p_item2)
     {
-        return pfc::compare_t(p_item1.m_sort_priority, p_item2.m_sort_priority);
+        if (const auto result = pfc::compare_t(p_item1.m_sort_priority, p_item2.m_sort_priority))
+            return result;
+        // 自編版（2026-12-14）：排序值一樣時 fb2k 內建的排前面（Nocturne 那組跟媒體庫同值，要接在它後面）
+        return pfc::compare_t(menu_helpers::is_core_main_menu_root(p_item2.m_guid),
+            menu_helpers::is_core_main_menu_root(p_item1.m_guid));
     }
 
     static void g_get_root_items(pfc::list_base_t<MainMenuRootGroup>& p_out)

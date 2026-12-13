@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "fallback_menu.h"
+#include "menu_helpers.h"
 #include "menu_mnemonics.h"
 #include "win32.h"
 
@@ -97,14 +98,19 @@ void FallbackMenu::initialise()
         root_item.accelerator = mnemonic_manager.process_string(name.c_str(), adapted_name_with_accelerator);
 
         root_item.sort_priority = popup_group->get_sort_priority();
+        root_item.guid = popup_group->get_guid();
         root_item.manager = mainmenu_manager::get();
         root_item.manager->instantiate(popup_group->get_guid());
 
         m_root_items.emplace_back(std::move(root_item));
     }
 
-    std::ranges::sort(
-        m_root_items, [](const auto& left, const auto& right) { return left.sort_priority < right.sort_priority; });
+    // 自編版（2026-12-14）：排序值一樣時 fb2k 內建的排前面（Nocturne 那組跟媒體庫同值，要接在它後面，見 menu_items.cpp）
+    std::ranges::sort(m_root_items, [](const auto& left, const auto& right) {
+        if (left.sort_priority != right.sort_priority)
+            return left.sort_priority < right.sort_priority;
+        return menu_helpers::is_core_main_menu_root(left.guid) && !menu_helpers::is_core_main_menu_root(right.guid);
+    });
 
     m_base_id_increment = (UINT16_MAX - 1) / gsl::narrow<uint16_t>(m_root_items.size());
 }

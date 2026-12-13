@@ -10,6 +10,8 @@ namespace cui::nocturne_text {
 // 產品名稱與版本號（設定頁「關於」分頁顯示；中英文版共用，發布新版時只改這一行版本號）
 inline constexpr wchar_t about_product_name[] = L"Nocturne for foobar2000";
 inline constexpr wchar_t nocturne_version[] = L"2.0";
+// 主選單的「Nocturne」那一組（2026-12-14，聆聽紀錄公開版計畫書 Step 8；中英文同名）
+inline constexpr auto menu_group_name = "Nocturne";
 
 #ifdef NOCTURNE_LANG_EN
 
@@ -88,6 +90,12 @@ inline constexpr wchar_t update_tooltip[] = L"Nocturne v{} is available";
 inline constexpr wchar_t update_menu_item[] = L"Nocturne v{} is available — Download";
 inline constexpr wchar_t about_update_link[] = L"<a>New version v{} — download</a>";
 inline constexpr wchar_t about_update_check[] = L"Check for updates at startup";
+// 主選單 Nocturne/開啟聆聽紀錄（2026-12-14）：名稱要跟紀錄頁空狀態寫的（stats.html 的 nfMenu）一樣。{} 是 stats.html 的完整路徑
+inline constexpr auto open_listening_history_name = "Open listening history";
+inline constexpr auto open_listening_history_description = "Opens the listening history page in your default browser.";
+inline constexpr auto listening_history_error_title = "Open listening history";
+inline constexpr auto listening_history_missing = "The listening history page was not found:\n{}\n\nReinstall Nocturne to restore it.";
+inline constexpr auto listening_history_open_failed = "Could not open the listening history page in your browser:\n{}";
 // 「介面」分頁（2026-11-08）：原本的「外觀」「展開頁」「啟動」三個各只有一個設定的分頁合併成一頁，各自一個小標題
 inline constexpr auto interface_tab_name = "Interface";
 // 捲軸：細捲軸開關
@@ -340,6 +348,12 @@ inline constexpr wchar_t update_tooltip[] = L"Nocturne v{} 已推出";
 inline constexpr wchar_t update_menu_item[] = L"Nocturne v{} 已推出：前往下載";
 inline constexpr wchar_t about_update_link[] = L"<a>有新版 v{}，前往下載</a>";
 inline constexpr wchar_t about_update_check[] = L"啟動時檢查更新";
+// 主選單 Nocturne/開啟聆聽紀錄（2026-12-14）：名稱要跟紀錄頁空狀態寫的（stats.html 的 nfMenu）一樣。{} 是 stats.html 的完整路徑
+inline constexpr auto open_listening_history_name = "開啟聆聽紀錄";
+inline constexpr auto open_listening_history_description = "用預設瀏覽器打開聆聽紀錄頁。";
+inline constexpr auto listening_history_error_title = "開啟聆聽紀錄";
+inline constexpr auto listening_history_missing = "找不到聆聽紀錄頁：\n{}\n\n重新安裝 Nocturne 就會補回來。";
+inline constexpr auto listening_history_open_failed = "沒辦法用瀏覽器打開聆聽紀錄頁：\n{}";
 // 「介面」分頁（2026-11-08）：原本的「外觀」「展開頁」「啟動」三個各只有一個設定的分頁合併成一頁，各自一個小標題
 inline constexpr auto interface_tab_name = "介面";
 // 捲軸：細捲軸開關
