@@ -17,7 +17,135 @@ constexpr COLORREF underline_tab_accent_colour = RGB(229, 38, 43);
 constexpr int underline_tab_padding_x = 14;
 constexpr int underline_tab_padding_y = 5;
 
+// ---- 大資料夾專用清單（2026-12-14，說明見 playlist_tabs.h）----
+// 專用清單標記（值是 Album list 的節點路徑）、主清單標記。兩個 GUID 跟自編版 Album list 的 playlist_utils.cpp 共用
+constexpr GUID folder_playlist_property{0x5b1c6f0e, 0x3a47, 0x4c92, {0x9d, 0x15, 0x6e, 0x2a, 0x80, 0xc4, 0x71, 0xf3}};
+constexpr GUID main_playlist_property{0xc8e2a4d7, 0x60b9, 0x4f31, {0xb2, 0x7c, 0x19, 0x5d, 0xe3, 0x0a, 0x46, 0x8e}};
+
+// 資料夾清單（主清單加上所有專用清單）最後看的是哪一份：專用清單記它標記裡的節點路徑，主清單是空字串。
+// 記路徑不記索引：清單的索引會因為增刪、拖動而變
+std::string g_last_folder_playlist_path;
+
+bool is_folder_playlist(size_t playlist)
+{
+    return playlist != pfc_infinite
+        && playlist_manager_v2::get()->playlist_have_property(playlist, folder_playlist_property);
+}
+
+bool get_folder_playlist_path(size_t playlist, std::string& out)
+{
+    pfc::array_t<uint8_t> data;
+    if (playlist == pfc_infinite
+        || !playlist_manager_v2::get()->playlist_get_property(playlist, folder_playlist_property, data))
+        return false;
+    out.assign(reinterpret_cast<const char*>(data.get_ptr()), data.get_size());
+    return true;
+}
+
+size_t find_main_folder_playlist()
+{
+    const auto api = playlist_manager_v2::get();
+    const auto count = api->get_playlist_count();
+    for (size_t i = 0; i < count; i++) {
+        if (api->playlist_have_property(i, main_playlist_property)
+            && !api->playlist_have_property(i, folder_playlist_property))
+            return i;
+    }
+    return pfc_infinite;
+}
+
+void note_active_playlist(size_t playlist)
+{
+    std::string path;
+    if (get_folder_playlist_path(playlist, path))
+        g_last_folder_playlist_path = std::move(path);
+    else if (playlist != pfc_infinite && playlist == find_main_folder_playlist())
+        g_last_folder_playlist_path.clear();
+}
+
 } // namespace
+
+size_t tab_to_playlist(size_t tab)
+{
+    const auto count = playlist_manager::get()->get_playlist_count();
+    size_t visible = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (is_folder_playlist(i))
+            continue;
+        if (visible == tab)
+            return i;
+        visible++;
+    }
+    return pfc_infinite;
+}
+
+size_t playlist_to_tab(size_t playlist)
+{
+    if (is_folder_playlist(playlist))
+        playlist = find_main_folder_playlist();
+
+    if (playlist == pfc_infinite || playlist >= playlist_manager::get()->get_playlist_count())
+        return pfc_infinite;
+
+    size_t tab = 0;
+    for (size_t i = 0; i < playlist; i++) {
+        if (!is_folder_playlist(i))
+            tab++;
+    }
+    return tab;
+}
+
+size_t get_tab_playlist_count()
+{
+    const auto count = playlist_manager::get()->get_playlist_count();
+    size_t visible = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!is_folder_playlist(i))
+            visible++;
+    }
+    return visible;
+}
+
+size_t resolve_tab_activation(size_t playlist)
+{
+    if (playlist == pfc_infinite || g_last_folder_playlist_path.empty() || playlist != find_main_folder_playlist())
+        return playlist;
+
+    const auto count = playlist_manager::get()->get_playlist_count();
+    std::string path;
+    for (size_t i = 0; i < count; i++) {
+        if (get_folder_playlist_path(i, path) && path == g_last_folder_playlist_path)
+            return i;
+    }
+    return playlist;
+}
+
+void move_playlist(size_t from, size_t to)
+{
+    const auto api = playlist_manager::get();
+    const auto count = api->get_playlist_count();
+
+    if (from >= count || to >= count || from == to)
+        return;
+
+    order_helper order(count);
+    auto n = from;
+    while (n < to) {
+        order.swap(n, n + 1);
+        n++;
+    }
+    while (n > to) {
+        order.swap(n, n - 1);
+        n--;
+    }
+    api->reorder(order.get_ptr(), count);
+}
+
+void init_folder_playlists()
+{
+    SetEnvironmentVariableW(L"NOCTURNE_TABS_HIDE_FOLDER_LISTS", L"1");
+    note_active_playlist(playlist_manager::get()->get_active_playlist());
+}
 
 cfg_guid cfg_default_playlist(
     GUID{0x68527c89, 0xb0f7, 0xf653, {0x00, 0x53, 0x8c, 0xeb, 0x47, 0xe7, 0xa3, 0xb3}}, guid_playlist_view_v2);
@@ -30,7 +158,16 @@ void remove_playlist_helper(size_t index)
 {
     const auto api = playlist_manager::get();
     if (index == api->get_active_playlist()) {
-        if (index && index + 1 == api->get_playlist_count())
+        if (get_tab_playlist_count() != api->get_playlist_count()) {
+            // Nocturne（2026-12-14）：有沒分頁的專用清單時，移除後落在旁邊看得到的那一份
+            // （後面那個分頁，沒有就前面那個）。交給核心選的話可能落到專用清單上
+            const auto tab = playlist_to_tab(index);
+            auto neighbour = tab == pfc_infinite ? pfc_infinite : tab_to_playlist(tab + 1);
+            if (neighbour == pfc_infinite && tab != pfc_infinite && tab > 0)
+                neighbour = tab_to_playlist(tab - 1);
+            if (neighbour != pfc_infinite)
+                api->set_active_playlist(resolve_tab_activation(neighbour));
+        } else if (index && index + 1 == api->get_playlist_count())
             api->set_active_playlist(index - 1);
     }
     api->remove_playlist_switch(index);
@@ -115,7 +252,7 @@ void PlaylistTabs::kill_switch_timer()
     }
 }
 
-void PlaylistTabs::switch_to_playlist_delayed2(unsigned idx)
+void PlaylistTabs::switch_to_playlist_delayed2(size_t idx)
 {
     // if have a timer already and idxs re same dont bother
     if (!(m_switch_timer && idx == m_switch_playlist)) {
@@ -180,17 +317,18 @@ bool PlaylistTabs::create_tabs()
 
     const auto playlist_api = playlist_manager::get();
 
+    // Nocturne（2026-12-14）：算有分頁的清單數（專用清單不算）
     if (cfg_pl_autohide) {
-        force_close = (playlist_api->get_playlist_count() <= 1);
+        force_close = (get_tab_playlist_count() <= 1);
     }
 
     if (wnd_tabs && force_close) {
         DestroyWindow(wnd_tabs);
         wnd_tabs = nullptr;
+        m_tab_names.clear();
         rv = true;
     } else if (!wnd_tabs && !force_close) {
-        const auto t = playlist_api->get_playlist_count();
-        pfc::string8 temp;
+        const auto t = get_tab_playlist_count();
 
         int x = 0;
         int y = 0;
@@ -215,13 +353,8 @@ bool PlaylistTabs::create_tabs()
 
             tabproc = (WNDPROC)SetWindowLongPtr(wnd_tabs, GWLP_WNDPROC, (LPARAM)main_hook);
 
-            pfc::string8 temp2;
-            for (size_t i = 0; i < t; i++) {
-                playlist_api->playlist_get_name(i, temp);
-                uTabCtrl_InsertItemText(wnd_tabs, gsl::narrow<int>(i), temp);
-            }
-
-            TabCtrl_SetCurSel(wnd_tabs, playlist_api->get_active_playlist());
+            m_tab_names.clear();
+            sync_tabs();
             set_styles();
 
             RECT rc;
@@ -351,28 +484,16 @@ LRESULT WINAPI PlaylistTabs::hook(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             hittest.pt.y = GET_Y_LPARAM(lp);
             const auto hit_test_index = TabCtrl_HitTest(wnd_tabs, &hittest);
             if (hit_test_index >= 0 && !PtInRect(&m_dragging_rect, hittest.pt)) {
-                const auto cur_idx = m_dragging_idx;
-                const auto playlist_api = playlist_manager::get();
-                const auto count = playlist_api->get_playlist_count();
-                const auto target_index = gsl::narrow<size_t>(hit_test_index);
+                // Nocturne（2026-12-14）：分頁索引換成清單索引再移（中間可能隔著沒分頁的專用清單）；
+                // m_dragging_idx、m_dragging_rect 記的是分頁
+                const auto target_tab = gsl::narrow<size_t>(hit_test_index);
+                const auto from = tab_to_playlist(m_dragging_idx);
+                const auto to = tab_to_playlist(target_tab);
 
-                auto n = cur_idx;
-                order_helper order(count);
-                if (n < target_index) {
-                    while (n < target_index && n < count) {
-                        order.swap(n, n + 1);
-                        n++;
-                    }
-                } else if (n > target_index) {
-                    while (n > target_index && n > 0) {
-                        order.swap(n, n - 1);
-                        n--;
-                    }
-                }
-                if (n != cur_idx) {
-                    TabCtrl_GetItemRect(wnd, gsl::narrow<int>(n), &m_dragging_rect);
-                    playlist_api->reorder(order.get_ptr(), count);
-                    m_dragging_idx = n;
+                if (target_tab != m_dragging_idx && from != pfc_infinite && to != pfc_infinite) {
+                    TabCtrl_GetItemRect(wnd, hit_test_index, &m_dragging_rect);
+                    move_playlist(from, to);
+                    m_dragging_idx = target_tab;
                 }
             }
         } else
@@ -389,9 +510,13 @@ LRESULT WINAPI PlaylistTabs::hook(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MBUTTONUP: {
         TCHITTESTINFO hittest{};
         hittest.pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        const auto index = TabCtrl_HitTest(wnd_tabs, &hittest);
+        const auto tab_index = TabCtrl_HitTest(wnd_tabs, &hittest);
         const auto playlist_api = playlist_manager::get();
-        if (index >= 0) {
+        if (tab_index >= 0) {
+            // Nocturne（2026-12-14）：分頁索引換成清單索引
+            const auto index = tab_to_playlist(gsl::narrow<size_t>(tab_index));
+            if (index == pfc_infinite)
+                break;
             if (config::cfg_playlist_tabs_middle_click && msg == WM_MBUTTONUP) {
                 remove_playlist_helper(index);
             }
@@ -739,72 +864,90 @@ void PlaylistTabs::set_styles(bool visible)
     }
 }
 
-void PlaylistTabs::on_playlist_renamed(size_t p_index, const char* p_new_name, size_t p_new_name_len) noexcept
+// Nocturne（2026-12-14）：下面五個清單回呼原本直接拿清單索引去增刪、改名、選取分頁；
+// 有了沒分頁的專用清單之後兩種索引對不上，改成一律「照現在的清單把分頁列對一次」（sync_tabs）
+void PlaylistTabs::sync_tabs()
 {
-    if (wnd_tabs) {
-        uTabCtrl_InsertItemText(wnd_tabs, gsl::narrow<int>(p_index), pfc::string8(p_new_name, p_new_name_len), false);
+    if (!wnd_tabs)
+        return;
+
+    const auto playlist_api = playlist_manager::get();
+    const auto count = playlist_api->get_playlist_count();
+
+    std::vector<std::string> names;
+    pfc::string8 name;
+    for (size_t i = 0; i < count; i++) {
+        if (is_folder_playlist(i))
+            continue;
+        playlist_api->playlist_get_name(i, name);
+        names.emplace_back(name.c_str());
+    }
+
+    if (names != m_tab_names) {
+        if (names.size() == m_tab_names.size()) {
+            // 改名、重排：分頁數沒變，只改名稱不同的那幾頁
+            for (size_t i = 0; i < names.size(); i++) {
+                if (names[i] != m_tab_names[i])
+                    uTabCtrl_InsertItemText(wnd_tabs, gsl::narrow<int>(i), names[i].c_str(), false);
+            }
+        } else {
+            // 新增、移除：整列重建（十個左右的分頁），前後關掉重畫
+            SendMessage(wnd_tabs, WM_SETREDRAW, FALSE, 0);
+            TabCtrl_DeleteAllItems(wnd_tabs);
+            for (size_t i = 0; i < names.size(); i++)
+                uTabCtrl_InsertItemText(wnd_tabs, gsl::narrow<int>(i), names[i].c_str());
+            SendMessage(wnd_tabs, WM_SETREDRAW, TRUE, 0);
+            RedrawWindow(wnd_tabs, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+
+        m_tab_names = std::move(names);
+        set_styles();
         if (cfg_tabs_multiline)
             on_size();
     }
+
+    // 亮哪一頁：專用清單作用中時是主清單那一頁；沒有對應的分頁就都不亮
+    const auto tab = playlist_to_tab(playlist_api->get_active_playlist());
+    const auto wanted = tab == pfc_infinite ? -1 : gsl::narrow<int>(tab);
+    if (TabCtrl_GetCurSel(wnd_tabs) != wanted)
+        TabCtrl_SetCurSel(wnd_tabs, wanted);
+}
+
+void PlaylistTabs::on_playlists_changed()
+{
+    // create_tabs 只管自動隱藏：分頁列該出現或該拿掉時才做事（做了會回傳 true，新建的分頁列已經填好分頁）
+    if (create_tabs())
+        on_size();
+    else
+        sync_tabs();
+}
+
+void PlaylistTabs::on_playlist_renamed(size_t p_index, const char* p_new_name, size_t p_new_name_len) noexcept
+{
+    sync_tabs();
 }
 
 void PlaylistTabs::on_playlists_removed(const bit_array& p_mask, size_t p_old_count, size_t p_new_count) noexcept
 {
-    bool need_move = false;
-
-    if (create_tabs())
-        need_move = true;
-    else if (wnd_tabs) {
-        auto n = p_old_count;
-        for (; n > 0; n--) {
-            if (p_mask[n - 1])
-                TabCtrl_DeleteItem(wnd_tabs, n - 1);
-        }
-        set_styles();
-        if (cfg_tabs_multiline)
-            on_size();
-        // RedrawWindow(wnd_tabs, NULL, NULL, RDW_ERASE|RDW_INVALIDATE);
-    }
-
-    if (need_move)
-        on_size();
+    on_playlists_changed();
 }
 
 void PlaylistTabs::on_playlist_created(size_t p_index, const char* p_name, size_t p_name_len) noexcept
 {
-    if (wnd_tabs) {
-        uTabCtrl_InsertItemText(wnd_tabs, gsl::narrow<int>(p_index), pfc::string8(p_name, p_name_len));
-        set_styles();
-        if (cfg_tabs_multiline)
-            on_size();
-    } else if (create_tabs())
-        on_size();
+    // Album list 新建專用清單的當下還沒寫上標記，這裡會先替它建一頁；它接著馬上切過去，
+    // on_playlist_activate 再對一次就把那一頁拿掉（同一輪訊息裡，中間不會畫出來）
+    on_playlists_changed();
 }
 
 void PlaylistTabs::on_playlists_reorder(const size_t* p_order, size_t p_count) noexcept
 {
-    if (wnd_tabs) {
-        const auto playlist_api = playlist_manager::get();
-        const auto sel = playlist_api->get_active_playlist();
-
-        for (size_t n = 0; n < p_count; n++) {
-            if (n != p_order[n]) {
-                pfc::string8 temp;
-                pfc::string8 temp2;
-                playlist_api->playlist_get_name(n, temp);
-
-                uTabCtrl_InsertItemText(wnd_tabs, gsl::narrow<int>(n), temp, false);
-            }
-        }
-        TabCtrl_SetCurSel(wnd_tabs, sel);
-    }
+    sync_tabs();
 }
 
 void PlaylistTabs::on_playlist_activate(size_t p_old, size_t p_new) noexcept
 {
-    if (wnd_tabs) {
-        TabCtrl_SetCurSel(wnd_tabs, p_new);
-    }
+    note_active_playlist(p_new);
+    sync_tabs();
 }
 
 void g_on_autohide_tabs_change()
