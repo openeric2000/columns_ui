@@ -44,11 +44,15 @@ constexpr GUID view_layout_presets{0xc36ef588, 0xabdf, 0x495e, {0xa7, 0xd4, 0xd0
 constexpr GUID view_mode_popup{0x7859ac67, 0xf8b4, 0x461c, {0x9b, 0xc3, 0xd1, 0x33, 0x62, 0xa1, 0x60, 0x7e}};
 constexpr GUID view_mode_toggle_part{0xe3924405, 0x484d, 0x468c, {0x87, 0xdf, 0xc9, 0x46, 0xd1, 0x42, 0xe1, 0xab}};
 constexpr GUID view_mode_modes_part{0xdb6a0be7, 0x45b3, 0x47b7, {0xb0, 0x26, 0xf7, 0x6b, 0x9c, 0xf4, 0x36, 0x7e}};
-// 自編版新增（2026-12-14，聆聽紀錄公開版計畫書 Step 8）：主選單頂層的「Nocturne」，放在「說明」前面
+// 自編版新增（2026-12-14，聆聽紀錄公開版計畫書 Step 8）：主選單頂層的「Nocturne」，放在「說明」前面。
+// 只有公開版有：這是給公開版使用者找紀錄頁的入口，個人版、開發版、朋友版不加（使用者 2026-12-14：自己用 Firefox 書籤）
+#ifdef NOCTURNE_PUBLIC_BUILD
 constexpr GUID nocturne_popup{0x19017c78, 0x2915, 0x484b, {0xbc, 0x67, 0x66, 0xb2, 0xe5, 0x33, 0x43, 0x8b}};
+#endif
 
 namespace {
 
+#ifdef NOCTURNE_PUBLIC_BUILD
 // fb2k 內建的頂層是連號（2026-12-14 在 219 實測 v2.26.1：檔案 0、編輯 1、檢視 2、播放 3、媒體庫 4、說明 5），中間插不進去。
 // 所以跟「媒體庫」同值，排序同值時 fb2k 內建的排前面（menu_helpers::is_core_main_menu_root），就接在媒體庫後面、說明前面。
 // 排序值每次照媒體庫現在的值給，以後 fb2k 改了數字也跟得上；找不到媒體庫就排最後
@@ -66,6 +70,7 @@ public:
 };
 
 service_factory_single_t<NocturneMenuGroup> _mainmenu_group_nocturne_popup;
+#endif // NOCTURNE_PUBLIC_BUILD
 
 mainmenu_group_factory _mainmenu_group_view_columns_part(
     view_columns_part, mainmenu_groups::view, mainmenu_commands::sort_priority_base + 1);
@@ -1350,11 +1355,13 @@ const MainMenuCommand show_now_playing_cover{show_now_playing_cover_id, nocturne
                 album_art_ids::cover_front);
     }};
 
-// 自編版新增（2026-12-14，聆聽紀錄公開版計畫書 Step 8）：Nocturne/開啟聆聽紀錄，用預設瀏覽器開紀錄頁
+// 自編版新增（2026-12-14，聆聽紀錄公開版計畫書 Step 8）：Nocturne/開啟聆聽紀錄，用預設瀏覽器開紀錄頁（只有公開版有）
+#ifdef NOCTURNE_PUBLIC_BUILD
 constexpr GUID open_listening_history_id{0xe61252e0, 0xd149, 0x4cdd, {0x8e, 0xc3, 0x12, 0x40, 0x95, 0xb5, 0x92, 0x39}};
 const MainMenuCommand open_listening_history{open_listening_history_id, nocturne_text::open_listening_history_name,
     nocturne_text::open_listening_history_description,
     [] { cui::listening_log::open_stats_page(core_api::get_main_window()); }};
+#endif
 
 // 自編版新增：主題字型。2026-11-12 起打開設定頁的「字型」分頁（舊對話框退休；命令名稱與 GUID 不變，綁過的快速鍵照用）
 const MainMenuCommand theme_font{theme_font_id, nocturne_text::theme_font_name, nocturne_text::theme_font_description,
@@ -1570,8 +1577,10 @@ service_factory_single_t<MainMenuCommands> _mainmenu_commands_playlist_font(
 service_factory_single_t<MainMenuCommands> _mainmenu_commands_view_misc(
     mainmenu_groups::view, mainmenu_commands::sort_priority_dontcare, focus_filter_search);
 
+#ifdef NOCTURNE_PUBLIC_BUILD
 service_factory_single_t<MainMenuCommands> _mainmenu_commands_nocturne(
     groups::nocturne_popup, mainmenu_commands::sort_priority_base, open_listening_history);
+#endif
 
 service_factory_single_t<MainMenuCommands> _mainmenu_commands_view_mode_toggle(
     groups::view_mode_toggle_part, mainmenu_commands::sort_priority_dontcare, toggle_mode);
