@@ -4,6 +4,7 @@
 #include <ws2tcpip.h>
 
 #include <atomic>
+#include <mutex>
 #include <thread>
 
 #include "../core/lyric_library.h"
@@ -24,6 +25,8 @@
 //   ESLyric 內建本機來源會拿它多比「演出者 - 標題」「標題」（2026-12-12 Step 6 實測），所以轉給核心的 alt_title／alt_artist。
 //   回應：{"results":[{"path":"…","text":"…"}]}，非 ASCII 字一律寫成 \uXXXX，不受 ESLyric 解讀回應的編碼影響。
 // 連接埠被佔用時在 Console 寫一行，只有轉接不作用，核心照常；腳本連不上會照 Step 1 的結果快速放棄。
+// 連接埠固定，219 和主環境同時開時後開的那個會綁不到；之後每 30 秒重試，先開的關掉後就接手
+// （2026-12-13，不然後開的要重開 fb2k 才有本機歌詞）。
 
 namespace local_lyrics {
 namespace {
@@ -31,6 +34,7 @@ namespace {
 constexpr unsigned short bridge_port = 47361;
 constexpr size_t max_request_size = 64 * 1024;
 constexpr DWORD socket_timeout_ms = 3000;
+constexpr DWORD bind_retry_ms = 30 * 1000;
 
 void log_line(const char* message)
 {
@@ -268,46 +272,32 @@ public:
         }
         m_wsa = true;
 
-        m_listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (m_listener == INVALID_SOCKET) {
-            log_line("cannot create socket; ESLyric bridge disabled.");
+        m_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!m_stop_event) {
+            log_line("cannot create stop event; ESLyric bridge disabled.");
             return;
         }
-        // 不讓別的程式搶同一個連接埠（只綁本機位址也一樣）
-        BOOL exclusive = TRUE;
-        setsockopt(m_listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive),
-            sizeof(exclusive));
-
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(bridge_port);
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (bind(m_listener, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0
-            || listen(m_listener, 8) != 0) {
-            pfc::string8 message;
-            message << "port 127.0.0.1:" << bridge_port << " is not available (error " << WSAGetLastError()
-                    << "); ESLyric bridge disabled, lyric library core still works.";
-            log_line(message);
-            closesocket(m_listener);
-            m_listener = INVALID_SOCKET;
-            return;
-        }
-
-        m_thread = std::thread([this] { serve(); });
-        pfc::string8 message;
-        message << "ESLyric bridge listening on 127.0.0.1:" << bridge_port;
-        log_line(message);
+        m_thread = std::thread([this] { run(); });
     }
 
     void on_quit() override
     {
         m_stopping = true;
-        if (m_listener != INVALID_SOCKET) {
-            closesocket(m_listener); // 讓 accept 回來
-            m_listener = INVALID_SOCKET;
+        if (m_stop_event)
+            SetEvent(m_stop_event); // 叫醒等重試的執行緒
+        {
+            std::scoped_lock lock(m_listener_mutex);
+            if (m_listener != INVALID_SOCKET) {
+                closesocket(m_listener); // 讓 accept 回來
+                m_listener = INVALID_SOCKET;
+            }
         }
         if (m_thread.joinable())
             m_thread.join();
+        if (m_stop_event) {
+            CloseHandle(m_stop_event);
+            m_stop_event = nullptr;
+        }
         if (m_wsa) {
             WSACleanup();
             m_wsa = false;
@@ -316,9 +306,68 @@ public:
     }
 
 private:
-    void serve()
+    //! 開一個只聽 127.0.0.1 的連接埠；失敗回 INVALID_SOCKET，錯誤碼放 error。
+    static SOCKET open_listener(int& error)
     {
-        const SOCKET listener = m_listener;
+        const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) {
+            error = WSAGetLastError();
+            return INVALID_SOCKET;
+        }
+        // 不讓別的程式搶同一個連接埠（只綁本機位址也一樣）
+        BOOL exclusive = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(bridge_port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 || listen(s, 8) != 0) {
+            error = WSAGetLastError();
+            closesocket(s);
+            return INVALID_SOCKET;
+        }
+        return s;
+    }
+
+    void run()
+    {
+        bool reported = false;
+        while (!m_stopping) {
+            int error = 0;
+            const SOCKET listener = open_listener(error);
+            if (listener != INVALID_SOCKET) {
+                {
+                    std::scoped_lock lock(m_listener_mutex);
+                    if (m_stopping) {
+                        closesocket(listener);
+                        return;
+                    }
+                    m_listener = listener;
+                }
+                pfc::string8 message;
+                message << "ESLyric bridge listening on 127.0.0.1:" << bridge_port;
+                if (reported)
+                    message << " (port became free)";
+                log_line(message);
+                serve(listener);
+                return;
+            }
+            if (!reported) {
+                pfc::string8 message;
+                message << "port 127.0.0.1:" << bridge_port << " is not available (error " << error
+                        << "); retrying every " << bind_retry_ms / 1000
+                        << " s, lyric library core still works.";
+                log_line(message);
+                reported = true;
+            }
+            if (WaitForSingleObject(m_stop_event, bind_retry_ms) != WAIT_TIMEOUT)
+                return;
+        }
+    }
+
+    void serve(SOCKET listener)
+    {
         while (!m_stopping) {
             const SOCKET client = accept(listener, nullptr, nullptr);
             if (client == INVALID_SOCKET)
@@ -332,6 +381,8 @@ private:
 
     lyric_library::ptr m_library;
     bool m_wsa{};
+    HANDLE m_stop_event{};
+    std::mutex m_listener_mutex;
     SOCKET m_listener{INVALID_SOCKET};
     std::atomic<bool> m_stopping{};
     std::thread m_thread;
