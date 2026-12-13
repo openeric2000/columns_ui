@@ -139,8 +139,6 @@ wil::unique_hbitmap create_menu_dot_bitmap()
     return bitmap;
 }
 
-constexpr UINT_PTR hold_timer_id = 1;
-constexpr UINT hold_timer_interval_ms = 15;
 constexpr UINT_PTR tip_timer_id = 2;
 
 enum class Button {
@@ -503,6 +501,9 @@ private:
     float m_bar_opacity{};
     bool m_is_bar_fading{};
     std::chrono::steady_clock::time_point m_bar_fade_start{};
+    // 底線的動畫時脈（2026-12-13 使用者說底線幀數偏低：原本 15 ms 計時器在預設計時精度下只有約 32～64 格，
+    // 改成跟其他動畫一樣每次畫面合成一格，240 Hz 螢幕就是 240 格）；按住或淡掉時才開
+    nocturne_segment::FrameClock m_hold_clock;
     TreeFade m_tree_fade;
     // 提示：等著要出現的是哪顆、目前畫著的是不是自己叫出來的
     Button m_tip_button{Button::none};
@@ -827,12 +828,17 @@ void MenuButton::start_hold()
     m_bar_progress = 0.f;
     m_bar_opacity = 0.f;
     m_is_bar_fading = false;
-    SetTimer(get_wnd(), hold_timer_id, hold_timer_interval_ms, nullptr);
+    m_hold_clock.ensure(get_wnd());
 }
 
-// 按住期間：滿 hold_bar_delay_ms 開始畫底線，滿 hold_full_ms 全部收合；之後只剩底線淡掉
+// 按住期間（時脈每格一次）：滿 hold_bar_delay_ms 開始畫底線，滿 hold_full_ms 全部收合；之後只剩底線淡掉
 void MenuButton::on_hold_timer()
 {
+    // 時脈停掉之前已經送出的那一則：不處理
+    if (!m_hold_clock.active())
+        return;
+    m_hold_clock.frame_done();
+
     const auto now = std::chrono::steady_clock::now();
     const auto wnd = get_wnd();
     const auto collapse_rect = get_button_rect(Button::collapse);
@@ -860,7 +866,7 @@ void MenuButton::on_hold_timer()
     }
 
     if (!m_is_holding && !m_is_bar_fading)
-        KillTimer(wnd, hold_timer_id);
+        m_hold_clock.stop();
 
     InvalidateRect(wnd, &collapse_rect, FALSE);
 }
@@ -874,7 +880,7 @@ void MenuButton::end_hold()
     m_is_holding = false;
     start_bar_fade();
     if (!m_is_bar_fading)
-        KillTimer(get_wnd(), hold_timer_id);
+        m_hold_clock.stop();
 
     const auto collapse_rect = get_button_rect(Button::collapse);
     InvalidateRect(get_wnd(), &collapse_rect, FALSE);
@@ -897,7 +903,7 @@ void MenuButton::start_bar_fade()
 
     m_is_bar_fading = true;
     m_bar_fade_start = std::chrono::steady_clock::now();
-    SetTimer(get_wnd(), hold_timer_id, hold_timer_interval_ms, nullptr);
+    m_hold_clock.ensure(get_wnd());
 }
 
 // 滑到另一顆（或離開）就重新等；同一顆不重來
@@ -947,6 +953,14 @@ void MenuButton::hide_tip()
 
 LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    // 收合底線的時脈：每次畫面合成一則
+    if (msg == nocturne_segment::FrameClock::message()) {
+        // 全部收合可能走備案（重建整棵樹），先留住自己
+        ptr self{this};
+        on_hold_timer();
+        return 0;
+    }
+
     switch (msg) {
     case WM_CREATE: {
         m_buffered_paint_initialiser.emplace();
@@ -993,7 +1007,7 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         m_play_state_callback.reset();
         m_dark_mode_notifier.reset();
         hide_tip();
-        KillTimer(wnd, hold_timer_id);
+        m_hold_clock.stop();
         m_is_holding = false;
         m_is_bar_fading = false;
         m_tree_fade.destroy();
@@ -1107,12 +1121,6 @@ LRESULT MenuButton::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_TIMER:
-        if (wp == hold_timer_id) {
-            // 全部收合可能走備案（重建整棵樹），先留住自己
-            ptr self{this};
-            on_hold_timer();
-            return 0;
-        }
         if (wp == tip_timer_id) {
             show_tip();
             return 0;
