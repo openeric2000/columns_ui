@@ -409,6 +409,54 @@ std::wstring widen(const char* text)
     return std::wstring(pfc::stringcvt::string_wide_from_utf8(text).get_ptr());
 }
 
+uint64_t filetime_value(const FILETIME& time)
+{
+    return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+}
+
+// ---- 暫時的計時輸出（計畫書 Step 5，給 Step 8 量；量完拿掉）----
+// Console 每行開頭「[header_thumb]」，時間 t= 跟標頭 [tm] 的 e0、measure_click.ps1 的 epoch 一樣是
+// 1970 年起的毫秒（這裡多帶一位小數）。不在拿著鎖的時候印
+
+constexpr bool timing_log = true;
+// 同一首連著回 wait，只印頭幾次
+constexpr size_t wait_log_max = 3;
+
+double epoch_ms()
+{
+    FILETIME now{};
+    GetSystemTimePreciseAsFileTime(&now);
+    return static_cast<double>(filetime_value(now) - 116444736000000000ull) / 10000.0;
+}
+
+std::string_view file_part(std::string_view path)
+{
+    const auto slash = path.find_last_of("\\/");
+    return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
+void log_line(const std::string& text)
+{
+    if (timing_log)
+        console::print(("[header_thumb] " + text).c_str());
+}
+
+// 背景做一首的各段時間（ms，-1＝沒走到這段）
+struct JobLog {
+    double queued{-1};
+    double list{-1};
+    double open{-1};
+    double read{-1};
+    double decode{-1};
+    double write{-1};
+    size_t source_bytes{};
+    size_t out_bytes{};
+    bool first_layer{};
+    // 結果：folder+memory、folder+disk（第一層命中）、open+memory、open+disk（讀了原圖、指紋命中）、
+    // decode（重縮）、none、error、bad（以前解不開過）、aborted
+    const char* layer = "";
+};
+
 // 加上 \\?\，資料夾路徑超過 260 字也列得到
 std::wstring long_path(const std::wstring& path)
 {
@@ -419,11 +467,6 @@ std::wstring long_path(const std::wstring& path)
     if (path.size() >= 2 && path[1] == L':')
         return LR"(\\?\)" + path;
     return path;
-}
-
-uint64_t filetime_value(const FILETIME& time)
-{
-    return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
 }
 
 int64_t unix_seconds()
@@ -765,10 +808,21 @@ void delete_files(const std::wstring& dir, const std::vector<std::wstring>& name
 // 第一次有工作時在背景載入對照表（兩條背景執行緒都會叫，後到的等先到的載完）
 void load_disk()
 {
+    const auto started = epoch_ms();
+    std::string summary;
+    auto log_loaded = wil::scope_exit([&] {
+        if (!summary.empty())
+            log_line(summary);
+    });
     {
         std::scoped_lock lock(disk_mutex);
         if (disk.loaded)
             return;
+        auto set_summary = wil::scope_exit([&] {
+            summary = fmt::format("index t={:.1f} usable={} F={} T={} total={:.1f}MB load={:.2f}ms", started,
+                disk.usable ? 1 : 0, disk.thumbs.size(), disk.folders.size(), disk.total / 1048576.0,
+                epoch_ms() - started);
+        });
         disk.loaded = true;
         FILETIME now{};
         GetSystemTimeAsFileTime(&now);
@@ -804,12 +858,16 @@ void flush_index()
         path = disk.dir + L"\\" + index_name;
     }
     // 寫不進去（硬碟滿了之類）不重試，下次有變動再寫
-    write_file_atomic(path, text.data(), text.size());
+    const auto started = epoch_ms();
+    const auto ok = write_file_atomic(path, text.data(), text.size());
+    log_line(fmt::format(
+        "flush t={:.1f} ok={} bytes={} write={:.2f}ms", started, ok ? 1 : 0, text.size(), epoch_ms() - started));
 }
 
 // 載入後整理一次：表上有、檔案不見的拿掉；不在表上的縮圖檔、留下來的 .tmp 刪掉；超過上限就修剪
 void maintain_disk()
 {
+    const auto started = epoch_ms();
     std::wstring dir;
     uint64_t session_start{};
     {
@@ -865,6 +923,8 @@ void maintain_disk()
     delete_files(dir, remove);
     if (changed)
         mark_index_dirty();
+    log_line(fmt::format("maintain files={} removed={} changed={} took={:.2f}ms", on_disk.size(), remove.size(),
+        changed ? 1 : 0, epoch_ms() - started));
 }
 
 // 封面設定在 fb2k 開著時改了：舊設定記的 T 行都用不到了
@@ -1002,6 +1062,8 @@ struct Job {
     metadb_handle_ptr track;
     std::string key;
     size_t tier{};
+    // 排進來的時間（epoch_ms，計時輸出用）
+    double queued_at{};
 };
 
 std::deque<Job> queue;
@@ -1060,7 +1122,8 @@ void record_locked(const std::string& key, Kind kind, uint64_t fingerprint)
 // ---- 背景執行緒 ----
 
 // 記憶體或硬碟已經有這張原圖這一檔的縮圖：記成確認過，傳回 true
-bool finish_from_cache(const Job& job, uint64_t fingerprint)
+bool finish_from_cache(const Job& job, uint64_t fingerprint, JobLog& log, const char* memory_layer,
+    const char* disk_layer)
 {
     bool in_memory{};
     {
@@ -1072,12 +1135,17 @@ bool finish_from_cache(const Job& job, uint64_t fingerprint)
     }
     if (in_memory) {
         touch_disk_thumb(fingerprint, job.tier);
+        log.layer = memory_layer;
         return true;
     }
 
+    const auto read_started = epoch_ms();
     const auto image = read_disk_thumb(fingerprint, job.tier);
+    log.read = epoch_ms() - read_started;
     if (!image)
         return false;
+    log.layer = disk_layer;
+    log.out_bytes = image->bytes.size();
     auto answer = std::make_shared<const std::string>(make_answer(fingerprint, *image));
     std::scoped_lock lock(state_mutex);
     add_thumb_locked(fingerprint, job.tier, std::move(answer));
@@ -1085,19 +1153,25 @@ bool finish_from_cache(const Job& job, uint64_t fingerprint)
     return true;
 }
 
-void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
+void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort, JobLog& log)
 {
     // 第一層：資料夾跟上次 open 之前一樣，就用記下的指紋，不 open
+    const auto list_started = epoch_ms();
     const auto config = read_art_config();
     note_config(config.hash);
     std::optional<uint64_t> state;
     if (config.same_folder)
         state = folder_state(job.track->get_path(), config.hash);
+    log.list = epoch_ms() - list_started;
     if (state) {
-        if (const auto fingerprint = match_folder(job.key, *state); fingerprint && finish_from_cache(job, *fingerprint))
+        if (const auto fingerprint = match_folder(job.key, *state);
+            fingerprint && finish_from_cache(job, *fingerprint, log, "folder+memory", "folder+disk")) {
+            log.first_layer = true;
             return;
+        }
     }
 
+    const auto open_started = epoch_ms();
     album_art_data_ptr data;
     try {
         const pfc::list_single_ref_t<metadb_handle_ptr> items(job.track);
@@ -1106,49 +1180,60 @@ void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
         if (!instance->query(album_art_ids::cover_front, data, abort))
             data.release();
     } catch (const exception_aborted&) {
+        log.layer = "aborted";
         return;
     } catch (const exception_album_art_not_found&) {
         data.release();
     } catch (...) {
+        log.layer = "error";
         std::scoped_lock lock(state_mutex);
         record_locked(job.key, Kind::error, 0);
         return;
     }
+    log.open = epoch_ms() - open_started;
 
     if (!data.is_valid() || data->get_size() == 0) {
+        log.layer = "none";
         std::scoped_lock lock(state_mutex);
         record_locked(job.key, Kind::none, 0);
         return;
     }
+    log.source_bytes = data->get_size();
 
     const auto fingerprint = sample_fingerprint(data->get_ptr(), data->get_size());
     {
         std::scoped_lock lock(state_mutex);
         if (bad_images.contains(fingerprint)) {
+            log.layer = "bad";
             record_locked(job.key, Kind::error, fingerprint);
             return;
         }
     }
 
     // 第二層：原圖沒換（例如內嵌封面的音檔只改了標籤），記憶體或硬碟照樣有
-    if (finish_from_cache(job, fingerprint)) {
+    if (finish_from_cache(job, fingerprint, log, "open+memory", "open+disk")) {
         if (state)
             remember_folder(job.key, *state, fingerprint);
         return;
     }
 
+    const auto decode_started = epoch_ms();
     std::optional<Encoded> image;
     try {
         image = make_thumb(factory, data->get_ptr(), data->get_size(), tier_sizes[job.tier]);
     } catch (...) {
     }
+    log.decode = epoch_ms() - decode_started;
 
     if (!image) {
+        log.layer = "error";
         std::scoped_lock lock(state_mutex);
         bad_images.insert(fingerprint);
         record_locked(job.key, Kind::error, fingerprint);
         return;
     }
+    log.layer = "decode";
+    log.out_bytes = image->bytes.size();
 
     // 先交給欄位，再存硬碟
     {
@@ -1157,9 +1242,28 @@ void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
         add_thumb_locked(fingerprint, job.tier, std::move(answer));
         record_locked(job.key, Kind::art, fingerprint);
     }
+    const auto write_started = epoch_ms();
     store_disk_thumb(fingerprint, job.tier, *image);
+    log.write = epoch_ms() - write_started;
     if (state)
         remember_folder(job.key, *state, fingerprint);
+}
+
+void log_job(const Job& job, double started, const JobLog& log)
+{
+    std::string text = fmt::format("job t={:.1f} tier={} layer={} queued={:.2f} list={:.2f}", started,
+        tier_sizes[job.tier], log.layer, log.queued, log.list);
+    auto add = [&](const char* name, double value) {
+        if (value >= 0)
+            fmt::format_to(std::back_inserter(text), " {}={:.2f}", name, value);
+    };
+    add("open", log.open);
+    add("read", log.read);
+    add("decode", log.decode);
+    add("write", log.write);
+    fmt::format_to(std::back_inserter(text), " total={:.2f} src={} out={} file={}", epoch_ms() - started,
+        log.source_bytes, log.out_bytes, file_part(job.key));
+    log_line(text);
 }
 
 void worker_main(size_t index)
@@ -1226,12 +1330,18 @@ void worker_main(size_t index)
             continue;
         }
 
+        const auto started = epoch_ms();
+        JobLog log;
+        log.queued = started - job.queued_at;
         if (factory) {
-            run_job(job, factory.get(), *aborts[index]);
+            run_job(job, factory.get(), *aborts[index], log);
         } else {
+            log.layer = "error";
             std::scoped_lock lock(state_mutex);
             record_locked(job.key, Kind::error, 0);
         }
+        if (timing_log)
+            log_job(job, started, log);
 
         std::scoped_lock lock(state_mutex);
         const auto it = std::ranges::find(running, std::pair{job.key, job.tier});
@@ -1249,6 +1359,7 @@ void enqueue_locked(Job job)
         return;
     // 排隊中還沒開始的舊要求丟掉，新的排最前面
     queue.clear();
+    job.queued_at = epoch_ms();
     queue.push_back(std::move(job));
     if (workers.empty()) {
         for (size_t i = 0; i < worker_count; ++i) {
@@ -1281,14 +1392,22 @@ void prefetch()
     auto key = make_key(track);
     const auto size_index = static_cast<size_t>(tier);
 
-    std::scoped_lock lock(state_mutex);
-    // 剛確認過、欄位直接答得出來的，或已經排著的，不用再排
-    if (const auto it = records.find(key); it != records.end() && GetTickCount64() - it->second.confirmed <= fresh_ms
-        && (it->second.kind != Kind::art || find_thumb_locked(it->second.fingerprint, size_index)))
-        return;
-    if (std::ranges::any_of(queue, [&](const Job& job) { return job.key == key && job.tier == size_index; }))
-        return;
-    enqueue_locked(Job{std::move(track), std::move(key), size_index});
+    const auto started = epoch_ms();
+    std::string log_file(file_part(key));
+    const char* outcome = "queued";
+    {
+        std::scoped_lock lock(state_mutex);
+        // 剛確認過、欄位直接答得出來的，或已經排著的，不用再排
+        if (const auto it = records.find(key); it != records.end()
+            && GetTickCount64() - it->second.confirmed <= fresh_ms
+            && (it->second.kind != Kind::art || find_thumb_locked(it->second.fingerprint, size_index)))
+            outcome = "fresh";
+        else if (std::ranges::any_of(queue, [&](const Job& job) { return job.key == key && job.tier == size_index; }))
+            outcome = "already";
+        else
+            enqueue_locked(Job{std::move(track), std::move(key), size_index});
+    }
+    log_line(fmt::format("prefetch t={:.1f} {} row={} file={}", started, outcome, item, log_file));
 }
 
 void queue_prefetch()
@@ -1394,20 +1513,50 @@ std::string field_text(size_t tier, const metadb_handle_ptr& track)
     if (tier >= tier_sizes.size() || !track.is_valid())
         return "error";
     last_tier = static_cast<int>(tier);
+    const auto started = epoch_ms();
     auto key = make_key(track);
 
-    std::scoped_lock lock(state_mutex);
-    if (const auto it = records.find(key); it != records.end() && GetTickCount64() - it->second.confirmed <= fresh_ms) {
-        const auto& record = it->second;
-        if (record.kind == Kind::none)
-            return "none";
-        if (record.kind == Kind::error)
-            return "error";
-        if (const auto answer = find_thumb_locked(record.fingerprint, tier))
-            return *answer;
+    std::string text;
+    std::string log_text;
+    {
+        std::scoped_lock lock(state_mutex);
+        if (const auto it = records.find(key);
+            it != records.end() && GetTickCount64() - it->second.confirmed <= fresh_ms) {
+            const auto& record = it->second;
+            if (record.kind == Kind::none)
+                text = "none";
+            else if (record.kind == Kind::error)
+                text = "error";
+            else if (const auto answer = find_thumb_locked(record.fingerprint, tier))
+                text = *answer;
+        }
+
+        // 計時輸出：同一首連著回 wait 只印頭幾次，交出答案時帶上前面 wait 了幾次
+        static std::string wait_key;
+        static size_t wait_count{};
+        const auto same = wait_key == key;
+        if (text.empty()) {
+            wait_count = same ? wait_count + 1 : 1;
+            if (!same)
+                wait_key = key;
+            if (wait_count <= wait_log_max)
+                log_text = fmt::format("ask t={:.1f} tier={} wait#{} file={}", started, tier_sizes[tier], wait_count,
+                    file_part(key));
+            enqueue_locked(Job{track, std::move(key), tier});
+            text = "wait";
+        } else {
+            const auto kind = text.starts_with(format_version) ? "art" : text.c_str();
+            log_text = fmt::format("ask t={:.1f} tier={} {} chars={} after_waits={} took={:.2f} file={}", started,
+                tier_sizes[tier], kind, text.size(), same ? wait_count : 0, epoch_ms() - started, file_part(key));
+            if (same) {
+                wait_key.clear();
+                wait_count = 0;
+            }
+        }
     }
-    enqueue_locked(Job{track, std::move(key), tier});
-    return "wait";
+    if (!log_text.empty())
+        log_line(log_text);
+    return text;
 }
 
 } // namespace cui::header_thumb
