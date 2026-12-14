@@ -29,9 +29,16 @@ namespace {
 // 跟標頭的 PLAYS_SCRIPT 同一段
 constexpr auto plays_script = "$if2(%cui_play_count%,0)|[%first_played%]|%length_seconds%";
 
-// 清單這邊每變一次加一：哪一份是作用中、清單的增刪換、曲目資訊變動（第一次播放時間是 foo_playcount 寫的，
-// 它改了會發曲目資訊變動的通知）。任何執行緒都可能讀
+// 清單這邊每變一次加一：哪一份是作用中、清單的增刪換、一次超過 few_modified_max 首的曲目資訊變動。任何執行緒都可能讀
 std::atomic<uint64_t> content_gen{1};
+
+// 一次只改這麼多首以內的曲目資訊變動不算「內容變了」，跟標頭的 VIEW_STALE_MAX 同一個數（2026-12-14）。
+// 原本每次都算過期：主環境播原生 DSD 時每秒有 1 首被通知修改（時間文字的通知，已改成只叫 ESLyric，見
+// now_playing_lyric_early.h 的 notify_track_edited），5 萬首要算 1 秒以上，永遠在算完前被作廢。
+// 播歌過門檻記次數、別的元件改一兩首，照樣會送少數幾首的修改，所以這條規則留著。播放次數另外看次數表的世代，不靠這個。
+// 代價：只改幾首標籤時，算好的那份裡那幾首是改之前的值，等下次清單或曲庫大一點的變動才補正；
+// 標頭對這種修改本來就不整份重算
+constexpr size_t few_modified_max = 4;
 
 struct Result {
     bool valid{};
@@ -238,7 +245,13 @@ public:
 
     void on_items_added(size_t, size_t, metadb_handle_list_cref, const bit_array&) override { ++content_gen; }
     void on_items_removed(size_t, const bit_array&, size_t, size_t) override { ++content_gen; }
-    void on_items_modified(size_t, const bit_array&) override { ++content_gen; }
+    void on_items_modified(size_t playlist, const bit_array& mask) override
+    {
+        // 數到超過門檻就停，不用整份清單掃完
+        const auto total = playlist_manager::get()->playlist_get_item_count(playlist);
+        if (mask.calc_count(true, 0, total, few_modified_max + 1) > few_modified_max)
+            ++content_gen;
+    }
     void on_items_replaced(size_t, const bit_array&, const pfc::list_base_const_t<t_on_items_replaced_entry>&) override
     {
         ++content_gen;
