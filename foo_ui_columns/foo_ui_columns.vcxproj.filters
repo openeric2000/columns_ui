@@ -749,6 +749,9 @@
     <ClCompile Include="nocturne_list_rows.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
+    <ClCompile Include="nocturne_header_thumb.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
     <ClCompile Include="thin_scrollbar.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
@@ -1224,6 +1227,9 @@
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="nocturne_list_rows.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_header_thumb.h">
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="thin_scrollbar.h">
