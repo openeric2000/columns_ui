@@ -15,6 +15,7 @@
 #include "expanded_cover_bg.h"
 #include "menu_items.h"
 #include "next_track_toast.h"
+#include "wic.h"
 
 #pragma comment(lib, "shlwapi.lib")
 
@@ -202,10 +203,28 @@ std::optional<std::string> generate(const metadb_handle_ptr& track, uint32_t cap
         if (!stream)
             return std::nullopt;
 
-        Gdiplus::Bitmap source(stream.get());
-        const auto source_width = static_cast<int>(source.GetWidth());
-        const auto source_height = static_cast<int>(source.GetHeight());
-        if (source.GetLastStatus() != Gdiplus::Ok || source_width <= 0 || source_height <= 0)
+        auto source = std::make_unique<Gdiplus::Bitmap>(stream.get());
+        // GDI+ 讀不了的格式改用 WIC 解碼（2026-12-15：偽物語 OP2、OP3 的 WAV 嵌的是 WebP、標籤寫 image/jpeg，
+        // GDI+ 不支援 WebP，背景整片變成底色；封面面板走 WIC，所以封面照樣看得到）。
+        // WIC 解出來是 32 位元 BGRA、不預乘，跟 GDI+ 的 PixelFormat32bppARGB 排列一樣，包成點陣圖後面照舊處理。
+        // 像素記憶體由 wic_pixels 持有，要活得比 source 久
+        wic::BitmapData wic_pixels;
+        if (source->GetLastStatus() != Gdiplus::Ok || source->GetWidth() == 0 || source->GetHeight() == 0) {
+            source.reset();
+            {
+                // 這是自己開的背景執行緒，用 WIC 前要先初始化 COM；解完就只剩一般記憶體，離開這個區塊就可以結束 COM
+                const auto com = wil::CoInitializeEx(COINIT_MULTITHREADED);
+                wic_pixels = wic::decode_image_data(data->get_ptr(), data->get_size());
+            }
+            if (wic_pixels.width == 0 || wic_pixels.height == 0)
+                return std::nullopt;
+            source = std::make_unique<Gdiplus::Bitmap>(gsl::narrow<INT>(wic_pixels.width),
+                gsl::narrow<INT>(wic_pixels.height), gsl::narrow<INT>(wic_pixels.stride), PixelFormat32bppARGB,
+                wic_pixels.data.data());
+        }
+        const auto source_width = static_cast<int>(source->GetWidth());
+        const auto source_height = static_cast<int>(source->GetHeight());
+        if (source->GetLastStatus() != Gdiplus::Ok || source_width <= 0 || source_height <= 0)
             return std::nullopt;
 
         // 取封面中間一條 2:1 的橫帶（面板用「填充」鋪滿比 2:1 更寬的展開頁，本來就只看得到中間這一段）
@@ -225,7 +244,7 @@ std::optional<std::string> generate(const metadb_handle_ptr& track, uint32_t cap
             graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
             // 有透明的封面墊深色，不要變黑洞或白洞
             graphics.Clear(Gdiplus::Color(255, 10, 10, 10));
-            graphics.DrawImage(&source, Gdiplus::Rect(0, 0, work_width, work_height), crop_x, crop_y, crop_width,
+            graphics.DrawImage(source.get(), Gdiplus::Rect(0, 0, work_width, work_height), crop_x, crop_y, crop_width,
                 crop_height, Gdiplus::UnitPixel);
         }
 
