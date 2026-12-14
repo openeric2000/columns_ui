@@ -295,6 +295,7 @@
     <ClCompile Include="nocturne_update_check.cpp" />
     <ClCompile Include="nocturne_list_plays.cpp" />
     <ClCompile Include="nocturne_list_rows.cpp" />
+    <ClCompile Include="nocturne_header_thumb.cpp" />
     <ClCompile Include="thin_scrollbar.cpp" />
     <ClCompile Include="expanded_cover_bg.cpp" />
     <ClCompile Include="listening_log.cpp" />
@@ -540,6 +541,7 @@
     <ClInclude Include="nocturne_update_check.h" />
     <ClInclude Include="nocturne_list_plays.h" />
     <ClInclude Include="nocturne_list_rows.h" />
+    <ClInclude Include="nocturne_header_thumb.h" />
     <ClInclude Include="thin_scrollbar.h" />
     <ClInclude Include="expanded_cover_bg.h" />
     <ClInclude Include="nocturne_text.h" />
