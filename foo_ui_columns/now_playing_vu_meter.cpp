@@ -606,8 +606,9 @@ std::optional<RECT> band_rect_in_stage(int stage_width, int stage_height)
     if (!base)
         return {};
 
+    // 最左不能壓到看得到的封面右緣（封面比欄寬時 ESLyric 只露出欄裡那一段，2026-12-14）
     auto min_left = 0;
-    if (const auto cover = cover_zoom::cover_rect_in_stage(stage_width, stage_height))
+    if (const auto cover = cover_zoom::cover_visible_rect_in_stage(stage_width, stage_height))
         min_left = cover->right + uih::scale_dpi_value(min_cover_gap_dip);
     min_left = std::min(min_left, static_cast<int>(base->left));
     const auto max_right = std::max(stage_width - uih::scale_dpi_value(min_right_gap_dip), static_cast<int>(base->right));

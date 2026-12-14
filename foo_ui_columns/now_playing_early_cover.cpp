@@ -40,6 +40,8 @@ float dip_scale()
 struct Popup {
     HWND wnd{};
     RECT rect{};
+    // 圖在這個視窗裡的位置和大小（視窗座標）；封面比欄寬時圖比視窗寬、往左超出（2026-12-14），其他時候同整個視窗
+    RECT image{};
     float radius{};
     nocturne_layered::Buffer buffer;
     bool painted{};
@@ -67,6 +69,7 @@ void destroy(Popup& popup)
         DestroyWindow(popup.wnd);
     popup.wnd = nullptr;
     popup.rect = {};
+    popup.image = {};
     popup.buffer.reset();
     popup.painted = false;
 }
@@ -122,15 +125,22 @@ void paint(Popup& popup, BYTE alpha)
             g.FillPath(&placeholder, &path);
             return;
         }
-        // 先縮到這一格的大小，再用材質筆刷填圓角路徑：邊緣才有反鋸齒（SetClip 的邊是鋸齒）
-        Gdiplus::Bitmap scaled(width, height, PixelFormat32bppPARGB);
+        // 先縮到圖的大小（完整正方形），再用材質筆刷填這一格的圓角路徑：邊緣才有反鋸齒（SetClip 的邊是鋸齒）。
+        // 封面比欄寬時這一格只是欄裡那一段，材質往左平移，露出的跟 ESLyric 一樣（圖不縮放、只切兩邊）
+        const auto image_width = static_cast<int>(popup.image.right - popup.image.left);
+        const auto image_height = static_cast<int>(popup.image.bottom - popup.image.top);
+        if (image_width <= 0 || image_height <= 0)
+            return;
+        Gdiplus::Bitmap scaled(image_width, image_height, PixelFormat32bppPARGB);
         {
             Gdiplus::Graphics sg(&scaled);
             sg.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
             sg.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-            sg.DrawImage(g_cover.get(), box);
+            sg.DrawImage(g_cover.get(),
+                Gdiplus::RectF(0.f, 0.f, static_cast<float>(image_width), static_cast<float>(image_height)));
         }
         Gdiplus::TextureBrush brush(&scaled);
+        brush.TranslateTransform(static_cast<float>(popup.image.left), static_cast<float>(popup.image.top));
         g.FillPath(&brush, &path);
     });
 
@@ -140,19 +150,29 @@ void paint(Popup& popup, BYTE alpha)
     popup.painted = true;
 }
 
-// 放到 rect（螢幕座標）；沒有 rect 就拿掉。大小變了要重畫
-void place(Popup& popup, const std::optional<RECT>& rect, float radius, HWND owner)
+// 一格：視窗放在哪（螢幕座標）、圖照哪個方框畫（螢幕座標，沒給就是整個視窗）
+struct Placement {
+    RECT window{};
+    RECT image{};
+};
+
+// 放到 placement；沒有就拿掉。大小或圖的位置變了要重畫
+void place(Popup& popup, const std::optional<Placement>& placement, float radius, HWND owner)
 {
-    if (!rect || rect->right <= rect->left || rect->bottom <= rect->top) {
+    if (!placement || placement->window.right <= placement->window.left
+        || placement->window.bottom <= placement->window.top) {
         destroy(popup);
         return;
     }
+    const auto* rect = &placement->window;
     if (popup.wnd && GetWindow(popup.wnd, GW_OWNER) != owner)
         destroy(popup);
 
+    auto image = placement->image;
+    OffsetRect(&image, -rect->left, -rect->top);
     const auto resized = !popup.wnd || popup.rect.right - popup.rect.left != rect->right - rect->left
-        || popup.rect.bottom - popup.rect.top != rect->bottom - rect->top;
-    const auto moved = !EqualRect(&popup.rect, &*rect);
+        || popup.rect.bottom - popup.rect.top != rect->bottom - rect->top || !EqualRect(&popup.image, &image);
+    const auto moved = !EqualRect(&popup.rect, rect);
 
     if (!popup.wnd) {
         if (!register_class())
@@ -166,6 +186,7 @@ void place(Popup& popup, const std::optional<RECT>& rect, float radius, HWND own
         DwmSetWindowAttribute(popup.wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
     }
     popup.rect = *rect;
+    popup.image = image;
     popup.radius = radius;
 
     if (resized || !popup.painted)
@@ -181,7 +202,7 @@ void place(Popup& popup, const std::optional<RECT>& rect, float radius, HWND own
     }
 }
 
-std::optional<RECT> small_rect(const RECT& bar)
+std::optional<Placement> small_rect(const RECT& bar)
 {
     const auto s = dip_scale();
     const auto row_top = static_cast<float>(bar.top) + bar_row_top * s;
@@ -189,10 +210,11 @@ std::optional<RECT> small_rect(const RECT& bar)
     const auto side = small_cover * s;
     const auto left = static_cast<float>(bar.left) + small_left * s;
     const auto top = row_mid - side / 2.f;
-    return RECT{std::lround(left), std::lround(top), std::lround(left + side), std::lround(top + side)};
+    const RECT rect{std::lround(left), std::lround(top), std::lround(left + side), std::lround(top + side)};
+    return Placement{rect, rect};
 }
 
-std::optional<RECT> big_rect(const RECT& stage)
+std::optional<Placement> big_rect(const RECT& stage)
 {
     // 資訊卡模式沒有封面
     if (main_menu::get_now_playing_style() == 3)
@@ -203,8 +225,13 @@ std::optional<RECT> big_rect(const RECT& stage)
     auto rect = solo ? cover_zoom::solo_cover_rect_in_stage(width, height) : cover_zoom::cover_rect_in_stage(width, height);
     if (!rect)
         return {};
+    // 視窗只開看得到的那一塊（封面比欄寬時是欄裡那一段，2026-12-14），圖照完整正方形
+    auto visible = solo ? rect : cover_zoom::cover_visible_rect_in_stage(width, height);
+    if (!visible)
+        return {};
     OffsetRect(&*rect, stage.left, stage.top);
-    return rect;
+    OffsetRect(&*visible, stage.left, stage.top);
+    return Placement{*visible, *rect};
 }
 
 void layout()
@@ -226,7 +253,7 @@ void layout()
 
     RECT stage{};
     HWND stage_owner{};
-    std::optional<RECT> big;
+    std::optional<Placement> big;
     if (panels::splitter::FlatSplitterPanel::s_get_now_playing_stage(stage, stage_owner) && stage_owner == owner)
         big = big_rect(stage);
     place(g_big, big, big_radius * s, owner);

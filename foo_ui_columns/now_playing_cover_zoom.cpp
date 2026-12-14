@@ -506,8 +506,9 @@ private:
         // 展開頁＝分割面板扣掉底部播放列那一段（播放列視窗跟分割面板一樣大、在 (0, 0)）
         const auto stage_width = m_bar_rect.right - m_bar_rect.left;
         const auto stage_height = m_bar_rect.top;
-        const auto cover_rect
-            = solo ? solo_cover_rect_in_stage(stage_width, stage_height) : cover_rect_in_stage(stage_width, stage_height);
+        // 封面比欄寬時（169 系列 16:9）照看得到的那一塊放，不然按鈕右緣會凸出 ESLyric 露出的封面（2026-12-14）
+        const auto cover_rect = solo ? solo_cover_rect_in_stage(stage_width, stage_height)
+                                     : cover_visible_rect_in_stage(stage_width, stage_height);
         if (!cover_rect)
             return {};
 
