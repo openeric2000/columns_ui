@@ -25,6 +25,13 @@ void on_cancel(bool switch_back);
 // 主執行緒：fb2k 的換歌通知到了（提早期間結束）
 void on_handoff();
 
+// 主執行緒（2026-12-14）：只叫 ESLyric 重算正在播那首的標題格式，做法是直接呼叫它的 on_playback_edited
+// （跟 fb2k 通知它「正在播的檔案被改了」一樣），不經過 metadb_io::dispatch_refresh。
+// dispatch_refresh 會把「這首被修改」廣播給所有元件（Album list、標頭網頁、播放清單…），原生 DSD 的時間文字每秒要重算一次，
+// 等於播放中每秒都有一首被修改：標頭在沒封面的資料夾每秒重找封面（主環境實測每秒卡 17～30 ms），大清單的分批計算一直被作廢。
+// 沒接到 ESLyric（沒裝、vtable 沒換成）或沒在播時傳回 false，呼叫端自己決定要不要退回 dispatch_refresh
+bool notify_track_edited();
+
 // 任何執行緒：呼叫端是 ESLyric、而且歌詞已經提早換過時，傳回要給它的值（見 now_playing_position_fix.cpp）
 std::optional<double> position_for_caller(void* return_address);
 bool now_playing_for_caller(void* return_address, metadb_handle_ptr& out);

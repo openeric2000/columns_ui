@@ -30,6 +30,7 @@
 #include "nocturne_list_rows.h"
 #include "now_playing_dsd_source.h"
 #include "now_playing_early_switch.h"
+#include "now_playing_lyric_early.h"
 
 namespace cui::main_menu {
 
@@ -1777,7 +1778,10 @@ void set_seek_preview(std::optional<double> seconds)
     shown_second = second;
     shown_left_second = left_second;
     last_refresh_tick = now;
-    commands::refresh_now_playing_track();
+    // %cui_time_text%、%cui_time_left% 只有 ESLyric 的版面在用：直接叫它重算，不對所有元件廣播「這首被修改」
+    // （2026-12-14，原因見 now_playing_lyric_early.h 的 notify_track_edited）。接不到 ESLyric 才照舊廣播
+    if (!lyric_early::notify_track_edited())
+        commands::refresh_now_playing_track();
 }
 
 void refresh_layout_fields()
