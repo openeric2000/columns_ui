@@ -77,7 +77,8 @@ constexpr BYTE text_bar_sub = 170;
 constexpr BYTE icon_alpha_on = 219;
 constexpr BYTE icon_alpha_off = 115;
 
-// 字型：版面檔的 txt 用華康硬筆，圖示用 Segoe MDL2
+// 字型：照版面檔 <props id="txt"> 的字型（2026-12-14，cover_zoom::layout_text()）；版面檔沒寫時用 219 的華康硬筆。
+// 圖示用 Segoe MDL2
 constexpr wchar_t text_face[] = L"DFHanziPen-W5";
 constexpr wchar_t icon_face[] = L"Segoe MDL2 Assets";
 
@@ -186,7 +187,8 @@ struct StageLayout {
     bool valid{};
     bool solo{};                          // 純封面：歌名在封面下面置中；其他模式：歌名在歌詞欄
     Gdiplus::RectF stage;                 // 展開頁在這一頁裡的位置
-    Gdiplus::RectF cover;                 // 大封面
+    Gdiplus::RectF cover;                 // 大封面（完整正方形：圖的位置和大小）
+    Gdiplus::RectF visible;               // 大封面看得到的那一塊（封面比欄寬時是封面跟欄的交集，其他時候同 cover）
     std::optional<Gdiplus::RectF> column; // 歌詞欄（整個展開頁高）
 };
 
@@ -215,7 +217,12 @@ StageLayout stage_layout(HWND page)
     layout.stage = Gdiplus::RectF(static_cast<float>(stage.left), static_cast<float>(stage.top),
         static_cast<float>(stage_width), static_cast<float>(stage_height));
     layout.cover = to_page(*cover);
+    layout.visible = layout.cover;
     if (!layout.solo) {
+        // 封面比欄寬時（169 系列 16:9）ESLyric 只露出欄裡那一段（2026-12-14 Step 1 實測：內容不縮放只切兩邊、
+        // 裁過的四角都是圓角、陰影沿著這一塊畫），這裡照同樣的樣子畫
+        if (const auto visible = cover_zoom::cover_visible_rect_in_stage(stage_width, stage_height))
+            layout.visible = to_page(*visible);
         if (const auto column = cover_zoom::lyrics_column_in_stage(stage_width, stage_height))
             layout.column = to_page(*column);
     }
@@ -228,13 +235,14 @@ void add_rounded(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float 
     nocturne_surface::add_rounded(path, rect, radius);
 }
 
-void draw_cover(Gdiplus::Graphics& g, const Gdiplus::RectF& box, float radius, Gdiplus::Bitmap* cover)
+// 圖照 image（完整正方形）的位置和大小畫，只露出 clip 那一塊（圓角）；clip 跟 image 一樣時就是整張
+void draw_cover(Gdiplus::Graphics& g, const Gdiplus::RectF& image, const Gdiplus::RectF& clip, float radius, Gdiplus::Bitmap* cover)
 {
     Gdiplus::GraphicsPath path;
-    add_rounded(path, box, radius);
+    add_rounded(path, clip, radius);
     if (cover) {
         g.SetClip(&path);
-        g.DrawImage(cover, box);
+        g.DrawImage(cover, image);
         g.ResetClip();
     } else {
         const Gdiplus::SolidBrush placeholder(Gdiplus::Color(255, 48, 48, 48));
@@ -242,8 +250,34 @@ void draw_cover(Gdiplus::Graphics& g, const Gdiplus::RectF& box, float radius, G
     }
 }
 
+void draw_cover(Gdiplus::Graphics& g, const Gdiplus::RectF& box, float radius, Gdiplus::Bitmap* cover)
+{
+    draw_cover(g, box, box, radius, cover);
+}
+
+// 一行字的字級、字框上緣（相對各自的基準：純封面是大封面下緣、播放列是那排中線）、框高，單位 DIP。
+// 標記有寫（2026-12-14，cover_zoom::layout_text()）時照標記，而且字框不留 GDI+ 預設的左右空白（tight），
+// 這樣靠左的字起點才跟 ESLyric 一樣（Step 1 實測播放列的字起點多 4～5 px）；沒寫照 DLL 原本的值，畫面不變
+struct TextLine {
+    float size{};
+    float top{};
+    float box{};
+    bool tight{};
+};
+
+TextLine resolve_line(const cover_zoom::TextMetric& metric, float size, float top, float box)
+{
+    if (!metric.size && !metric.top)
+        return {size, top, box, false};
+    const auto marked_size = metric.size.value_or(size);
+    // 字框只用來裁切（靠上排、不換行），放寬到字級的兩倍，換大字級或別的字型也不會切到
+    return {marked_size, metric.top.value_or(top), std::max(box, marked_size * 2.f), true};
+}
+
+// tight：拿掉 GDI+ 預設在字串兩端各加的 1/6 em 空白（框往外擴同樣的量，字起點就落在框原本的左緣；
+// 置中的字位置不變）。不改用 GenericTypographic，是因為它會連帶拿掉裁切和刪節號
 void draw_text(Gdiplus::Graphics& g, const std::wstring& text, const Gdiplus::FontFamily& family, Gdiplus::FontStyle style,
-    float size, const Gdiplus::RectF& box, BYTE grey, Gdiplus::StringAlignment align)
+    float size, Gdiplus::RectF box, BYTE grey, Gdiplus::StringAlignment align, bool tight = false)
 {
     if (text.empty() || box.Width <= 0)
         return;
@@ -252,6 +286,11 @@ void draw_text(Gdiplus::Graphics& g, const std::wstring& text, const Gdiplus::Fo
     format.SetAlignment(align);
     format.SetLineAlignment(Gdiplus::StringAlignmentNear);
     format.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    if (tight) {
+        const auto padding = size / 6.f;
+        box.X -= padding;
+        box.Width += padding * 2.f;
+    }
     const Gdiplus::SolidBrush brush(Gdiplus::Color(255, grey, grey, grey));
     g.DrawString(text.c_str(), -1, &font, box, &format, &brush);
 }
@@ -291,9 +330,10 @@ void draw_background(Gdiplus::Graphics& g, const std::wstring& path, int width, 
     g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
 }
 
-std::unique_ptr<Gdiplus::FontFamily> text_family()
+// 版面檔的字型（沒寫時用華康硬筆）；這台電腦沒裝就退回 Columns UI 的標籤字型
+std::unique_ptr<Gdiplus::FontFamily> text_family(const std::wstring& layout_face)
 {
-    auto family = std::make_unique<Gdiplus::FontFamily>(text_face);
+    auto family = std::make_unique<Gdiplus::FontFamily>(layout_face.empty() ? text_face : layout_face.c_str());
     if (family->GetLastStatus() != Gdiplus::Ok)
         return nocturne_surface::theme_family();
     return family;
@@ -306,6 +346,7 @@ void draw_page(Gdiplus::Graphics& g, int width, int height, const Content& conte
     const auto h = static_cast<float>(height);
     const auto bar_top = h - bar_height * s;
     auto* cover = content.has_track ? g_cover.get() : nullptr;
+    const auto layout_text = cover_zoom::layout_text();
 
     g.Clear(Gdiplus::Color(255, bar_grey, bar_grey, bar_grey));
     if (content.has_track)
@@ -316,7 +357,7 @@ void draw_page(Gdiplus::Graphics& g, int width, int height, const Content& conte
     std::unique_ptr<Gdiplus::FontFamily> text;
     std::unique_ptr<Gdiplus::FontFamily> icons;
     if (fonts_ready) {
-        text = text_family();
+        text = text_family(layout_text.font_family);
         icons = std::make_unique<Gdiplus::FontFamily>(icon_face);
         if (icons->GetLastStatus() != Gdiplus::Ok)
             icons.reset();
@@ -326,23 +367,26 @@ void draw_page(Gdiplus::Graphics& g, int width, int height, const Content& conte
     // ===== 展開頁那一塊：照進入暫停前的模式，大封面放在 ESLyric 畫的同一個位置 =====
     if (content.has_track && layout.valid) {
         const auto& box = layout.cover;
-        nocturne_surface::paint_shadow(g, box, solo_cover_radius * s, static_cast<int>(std::lround(14 * s)));
-        draw_cover(g, box, solo_cover_radius * s, cover);
+        // 陰影和圓角照看得到的那一塊，圖照完整正方形（純封面、沒比欄寬時兩個一樣）
+        nocturne_surface::paint_shadow(g, layout.visible, solo_cover_radius * s, static_cast<int>(std::lround(14 * s)));
+        draw_cover(g, box, layout.visible, solo_cover_radius * s, cover);
 
         if (text && layout.solo) {
-            // 純封面：歌名與「藝人 · 年份」在封面下面置中（同下面的後備排法）
+            // 純封面：歌名與「藝人 · 年份」在封面下面置中（同下面的後備排法）；字級、離封面下緣多遠照標記，沒寫照原本的值
             const auto text_width = layout.stage.Width * solo_text_width;
             const auto text_left = layout.stage.X + (layout.stage.Width - text_width) / 2.f;
-            const auto title_top = box.GetBottom() + solo_title_gap * s;
-            draw_text(g, content.title, *text, text_style, solo_title_size * s,
-                Gdiplus::RectF(text_left, title_top, text_width, solo_title_box * s), text_bright,
-                Gdiplus::StringAlignmentCenter);
-            const auto sub_top = title_top + (solo_title_box + solo_title_after + solo_sub_gap) * s;
-            draw_text(g, content.solo_sub, *text, text_style, solo_sub_size * s,
-                Gdiplus::RectF(text_left, sub_top, text_width, solo_sub_box * s), text_solo_sub,
-                Gdiplus::StringAlignmentCenter);
+            const auto title = resolve_line(layout_text.solo_title, solo_title_size, solo_title_gap, solo_title_box);
+            const auto sub = resolve_line(layout_text.solo_sub, solo_sub_size,
+                solo_title_gap + solo_title_box + solo_title_after + solo_sub_gap, solo_sub_box);
+            draw_text(g, content.title, *text, text_style, title.size * s,
+                Gdiplus::RectF(text_left, box.GetBottom() + title.top * s, text_width, title.box * s), text_bright,
+                Gdiplus::StringAlignmentCenter, title.tight);
+            draw_text(g, content.solo_sub, *text, text_style, sub.size * s,
+                Gdiplus::RectF(text_left, box.GetBottom() + sub.top * s, text_width, sub.box * s), text_solo_sub,
+                Gdiplus::StringAlignmentCenter, sub.tight);
         } else if (text) {
-            // 封面在左：歌名與「藝人 · 專輯 · 年份」放在歌詞欄、靠左，整組對齊封面的垂直中心
+            // 封面在左：歌名與「藝人 · 專輯 · 年份」放在歌詞欄、靠左，整組對齊封面的垂直中心。
+            // 這裡 ESLyric 畫的是歌詞，沒有要對齊的字，字級維持原本的（只有字型跟著版面檔換）
             const auto column = layout.column.value_or(Gdiplus::RectF(layout.stage.X + layout.stage.Width * column_fallback_left,
                 layout.stage.Y, layout.stage.Width * (1.f - column_fallback_left - column_fallback_right), layout.stage.Height));
             const auto block = (solo_title_box + solo_title_after + solo_sub_gap + solo_sub_box) * s;
@@ -394,15 +438,18 @@ void draw_page(Gdiplus::Graphics& g, int width, int height, const Content& conte
             const auto left_column = (w - mid_width * s) / 2.f;
             const auto text_left = small_box.GetRight() + info_gap * s;
             const auto text_width = left_column * 0.8f - (text_left - info_left * s);
-            const auto block = (bar_title_box - 2.f - 4.f + 1.f + bar_sub_box) * s;
-            const auto title_top = row_mid - block / 2.f - 2.f * s;
-            draw_text(g, content.title, *text, text_style, bar_title_size * s,
-                Gdiplus::RectF(text_left, title_top, text_width, bar_title_box * s), text_bright,
-                Gdiplus::StringAlignmentNear);
-            const auto sub_top = title_top + (bar_title_box - 4.f + 1.f) * s;
-            draw_text(g, content.bar_sub, *text, text_style, bar_sub_size * s,
-                Gdiplus::RectF(text_left, sub_top, text_width, bar_sub_box * s), text_bar_sub,
-                Gdiplus::StringAlignmentNear);
+            // 原本的排法換算成「離那排中線」：整組（歌名框 27、上 -2、下 -4，第二行上 1、框 24）上下置中
+            const auto block = bar_title_box - 2.f - 4.f + 1.f + bar_sub_box;
+            const auto default_title_top = -block / 2.f - 2.f;
+            const auto title = resolve_line(layout_text.bar_title, bar_title_size, default_title_top, bar_title_box);
+            const auto sub = resolve_line(
+                layout_text.bar_sub, bar_sub_size, default_title_top + bar_title_box - 4.f + 1.f, bar_sub_box);
+            draw_text(g, content.title, *text, text_style, title.size * s,
+                Gdiplus::RectF(text_left, row_mid + title.top * s, text_width, title.box * s), text_bright,
+                Gdiplus::StringAlignmentNear, title.tight);
+            draw_text(g, content.bar_sub, *text, text_style, sub.size * s,
+                Gdiplus::RectF(text_left, row_mid + sub.top * s, text_width, sub.box * s), text_bar_sub,
+                Gdiplus::StringAlignmentNear, sub.tight);
         }
     }
 
