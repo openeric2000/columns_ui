@@ -134,7 +134,37 @@ struct CoverGeometry {
     Length column;
     bool has_compact_column{};
     Length compact_column;
+    // 靜態頁面的字（2026-12-14，可省略；見 cover_zoom::LayoutText）
+    LayoutText text;
 };
+
+// 標記裡字的值：DIP、可以是負的、可以有小數（不認 % 與 %h）
+std::optional<float> parse_dip(std::string_view text)
+{
+    double value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value))
+        return {};
+    return static_cast<float>(value);
+}
+
+// main.xml 裡 <props id="txt" font-family="…"> 的字型名稱；找不到傳回空字串
+std::wstring parse_text_font(const std::string& text)
+{
+    const auto props = text.find("<props id=\"txt\"");
+    if (props == std::string::npos)
+        return {};
+    const auto tag_end = text.find('>', props);
+    constexpr std::string_view attribute = "font-family=\"";
+    const auto start = text.find(attribute, props);
+    if (start == std::string::npos || (tag_end != std::string::npos && start > tag_end))
+        return {};
+    const auto value_start = start + attribute.size();
+    const auto value_end = text.find('"', value_start);
+    if (value_end == std::string::npos)
+        return {};
+    return pfc::stringcvt::string_wide_from_utf8(text.substr(value_start, value_end - value_start).c_str()).get_ptr();
+}
 
 std::wstring layout_file_path()
 {
@@ -193,6 +223,21 @@ CoverGeometry parse_geometry(const std::string& text)
             continue;
 
         const auto key = token.substr(0, equals);
+
+        // 靜態頁面的字（2026-12-14）：數字可以是負的，另外解析
+        const std::pair<std::string_view, std::optional<float>*> text_keys[] = {
+            {"solo-title-size", &geometry.text.solo_title.size}, {"solo-title-top", &geometry.text.solo_title.top},
+            {"solo-sub-size", &geometry.text.solo_sub.size}, {"solo-sub-top", &geometry.text.solo_sub.top},
+            {"bar-title-size", &geometry.text.bar_title.size}, {"bar-title-top", &geometry.text.bar_title.top},
+            {"bar-sub-size", &geometry.text.bar_sub.size}, {"bar-sub-top", &geometry.text.bar_sub.top}};
+        if (const auto it = std::ranges::find(text_keys, key, &std::pair<std::string_view, std::optional<float>*>::first);
+            it != std::end(text_keys)) {
+            if (const auto number = parse_dip(token.substr(equals + 1));
+                number && (!key.ends_with("-size") || *number > 0))
+                *it->second = *number;
+            continue;
+        }
+
         const auto value = parse_length(token.substr(equals + 1));
         if (!value)
             continue;
@@ -318,6 +363,7 @@ const CoverGeometry& layout_geometry()
                 text.append(buffer, read);
             fclose(file);
             g_probe.geometry = parse_geometry(text);
+            g_probe.geometry.text.font_family = parse_text_font(text);
         } else {
             g_probe.geometry = {};
         }
@@ -701,6 +747,32 @@ std::optional<RECT> cover_rect_in_stage(int stage_width, int stage_height)
         return {};
 
     return RECT{cover_left, cover_top, cover_left + cover, cover_top + cover};
+}
+
+std::optional<RECT> cover_visible_rect_in_stage(int stage_width, int stage_height)
+{
+    auto cover = cover_rect_in_stage(stage_width, stage_height);
+    if (!cover)
+        return {};
+
+    // 封面比欄寬時 ESLyric 只露出欄裡那一段（2026-12-14 Step 1 實測：169 精簡 860 px 的封面在 816 px 的欄裡，左右各切 22 px，
+    // 邊界跟欄差不到 1 px；圖不縮放，四角是圓角，陰影沿著這一塊畫）。欄從 left 開始、寬照 column／compact-column
+    const auto& geometry = layout_geometry();
+    const auto column = active_cover_column(geometry);
+    if (column.has_width) {
+        const auto column_left = resolve_length(geometry.left, stage_width, stage_height);
+        const auto column_right = column_left + resolve_length(column.width, stage_width, stage_height);
+        cover->left = std::max(cover->left, static_cast<LONG>(column_left));
+        cover->right = std::min(cover->right, static_cast<LONG>(column_right));
+        if (cover->right <= cover->left)
+            return {};
+    }
+    return cover;
+}
+
+LayoutText layout_text()
+{
+    return layout_geometry().text;
 }
 
 std::optional<RECT> solo_cover_rect_in_stage(int stage_width, int stage_height)
