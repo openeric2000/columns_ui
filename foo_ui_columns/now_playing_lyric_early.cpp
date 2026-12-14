@@ -364,6 +364,24 @@ void on_handoff()
         g_count_position.load(), g_count_now_playing.load(), g_count_format.load()));
 }
 
+bool notify_track_edited()
+{
+    if (g_targets.empty())
+        return false;
+    metadb_handle_ptr playing;
+    playback_control::get()->get_now_playing(playing);
+    bool sent{};
+    for (auto& target : g_targets) {
+        // 提早期間 ESLyric 那邊正在播的是提早送過去的那首
+        const auto track = target.fed.is_valid() ? target.fed : playing;
+        if (!track.is_valid())
+            continue;
+        call_original<void (play_callback::*)(metadb_handle_ptr)>(target.callback, slot_edited, track);
+        sent = true;
+    }
+    return sent;
+}
+
 std::optional<double> position_for_caller(void* return_address)
 {
     if (!g_fed_flag || !caller_is_eslyric(return_address))
