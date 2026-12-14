@@ -513,7 +513,8 @@ RECT compute_layout(const RECT& bar_rect)
 
     const auto stage_width = bar_rect.right - bar_rect.left;
     const auto stage_height = bar_rect.top;
-    const auto cover = cover_zoom::cover_rect_in_stage(stage_width, stage_height);
+    // 左右照看得到的封面（封面比欄寬時是欄裡那一段，2026-12-14），不然點到欄外也會跳挑選卡
+    const auto cover = cover_zoom::cover_visible_rect_in_stage(stage_width, stage_height);
     const auto top = cover_zoom::info_top_in_stage(stage_width, stage_height);
     const auto bottom = cover_zoom::info_bottom_in_stage(stage_width, stage_height);
     if (!cover || !top || !bottom)

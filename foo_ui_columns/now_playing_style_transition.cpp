@@ -757,11 +757,13 @@ void run(std::function<void()> apply)
         return;
     }
 
-    // 純封面模式（2026-11-22 起也能點封面切資訊卡）：動畫範圍是置中的大封面
+    // 純封面模式（2026-11-22 起也能點封面切資訊卡）：動畫範圍是置中的大封面。
+    // 歌詞模式照看得到的封面（2026-12-14）：封面比欄寬時 ESLyric 只露出欄裡那一段、陰影沿著那一段畫，
+    // 截圖和縮放中心都照它（欄裡置中，中心跟完整正方形一樣），不然蓋層會多截到欄外、左右比 ESLyric 寬
     const auto solo = main_menu::get_now_playing_mode() == main_menu::NowPlayingMode::cover;
     const auto cover_in_stage = solo
         ? cover_zoom::solo_cover_rect_in_stage(wil::rect_width(stage), wil::rect_height(stage))
-        : cover_zoom::cover_rect_in_stage(wil::rect_width(stage), wil::rect_height(stage));
+        : cover_zoom::cover_visible_rect_in_stage(wil::rect_width(stage), wil::rect_height(stage));
     if (!cover_in_stage) {
         apply();
         return;
