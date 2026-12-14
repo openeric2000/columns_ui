@@ -26,6 +26,8 @@
 //   已經在做的做完照樣記起來
 // - 欄位只查記憶體：背景 fresh_ms 內確認過這一首才直接交圖，不然先回「wait」再排背景確認（封面可能剛換過）
 // - 縮好的小圖也存在硬碟上（profile\nocturne-header-art，見下面「硬碟快取」），重開 fb2k 後看過的封面不用再解
+// - 清單一變就先準備：作用中清單加了歌、換了清單、焦點換了，就把焦點那首排進背景（用最近一次被問的那一檔）；
+//   曲目資訊改了，那幾首的確認紀錄丟掉
 //
 // 背景確認一首的順序（run_job）：
 // 1. 列一次音檔所在的資料夾算「資料夾狀態」，跟對照表記的一樣，就直接用記下的原圖指紋，不呼叫 open
@@ -1014,6 +1016,11 @@ bool stopping{};
 std::vector<std::thread> workers;
 std::array<std::unique_ptr<abort_callback_impl>, worker_count> aborts;
 
+// 最近一次被問的檔（-1＝還沒被問過，清單變了也不先準備）。任何執行緒都可能寫
+std::atomic<int> last_tier{-1};
+// 已經排了一個「先準備」到主執行緒、還沒輪到
+std::atomic<bool> prefetch_queued{};
+
 std::string make_key(const metadb_handle_ptr& track)
 {
     std::string key = track->get_path();
@@ -1252,10 +1259,107 @@ void enqueue_locked(Job job)
     wake.notify_one();
 }
 
+// 清單一變就先準備（計畫書 Step 4）：作用中清單焦點那首（沒有焦點時第一首）排進背景，標頭還沒來問就開始做
+// （Album list 送完歌，標頭要到 +10～50 ms 才問）。只在主執行緒，由 queue_prefetch 排進來：
+// Album list 送歌是先清空、再加入、核心再動焦點，都在同一段裡，整段做完才看焦點在哪
+void prefetch()
+{
+    prefetch_queued = false;
+    const auto tier = last_tier.load();
+    if (tier < 0 || core_api::is_shutting_down())
+        return;
+    const auto api = playlist_manager::get();
+    const auto active = api->get_active_playlist();
+    if (active == pfc_infinite)
+        return;
+    auto item = api->playlist_get_focus_item(active);
+    if (item == pfc_infinite)
+        item = 0;
+    metadb_handle_ptr track;
+    if (!api->playlist_get_item_handle(track, active, item))
+        return;
+    auto key = make_key(track);
+    const auto size_index = static_cast<size_t>(tier);
+
+    std::scoped_lock lock(state_mutex);
+    // 剛確認過、欄位直接答得出來的，或已經排著的，不用再排
+    if (const auto it = records.find(key); it != records.end() && GetTickCount64() - it->second.confirmed <= fresh_ms
+        && (it->second.kind != Kind::art || find_thumb_locked(it->second.fingerprint, size_index)))
+        return;
+    if (std::ranges::any_of(queue, [&](const Job& job) { return job.key == key && job.tier == size_index; }))
+        return;
+    enqueue_locked(Job{std::move(track), std::move(key), size_index});
+}
+
+void queue_prefetch()
+{
+    if (last_tier.load() >= 0 && !prefetch_queued.exchange(true))
+        fb2k::inMainThread([] { prefetch(); });
+}
+
+bool is_active_playlist(size_t playlist)
+{
+    return playlist == playlist_manager::get()->get_active_playlist();
+}
+
+class PlaylistCallback : public playlist_callback_impl_base {
+public:
+    PlaylistCallback()
+        : playlist_callback_impl_base(flag_on_items_added | flag_on_playlist_activate | flag_on_item_focus_change)
+    {
+    }
+
+    void on_items_added(size_t playlist, size_t, metadb_handle_list_cref, const bit_array&) override
+    {
+        if (is_active_playlist(playlist))
+            queue_prefetch();
+    }
+    void on_playlist_activate(size_t, size_t) override { queue_prefetch(); }
+    void on_item_focus_change(size_t playlist, size_t, size_t) override
+    {
+        if (is_active_playlist(playlist))
+            queue_prefetch();
+    }
+};
+
+// 曲目資訊改了（改標籤、換內嵌圖）：那幾首的確認紀錄丟掉，欄位下次先回「wait」、背景重新確認。
+// 從 hook 來的（播放統計這類，不改檔案）不管，封面不會因此換
+class MetadbIoCallback : public metadb_io_callback_dynamic_impl_base {
+public:
+    void on_changed_sorted(metadb_handle_list_cref items, bool fromhook) noexcept override
+    {
+        if (fromhook)
+            return;
+        const auto count = items.get_count();
+        std::scoped_lock lock(state_mutex);
+        if (records.empty())
+            return;
+        // 一次改很多首（重新掃描曲庫這類）：全部重新確認，不一首一首組 key
+        if (count > 1000) {
+            records.clear();
+            return;
+        }
+        for (size_t i = 0; i < count; ++i)
+            records.erase(make_key(items[i]));
+    }
+};
+
+std::unique_ptr<PlaylistCallback> playlist_callback;
+std::unique_ptr<MetadbIoCallback> metadb_callback;
+
 class HeaderThumbInitQuit : public initquit {
 public:
+    void on_init() override
+    {
+        playlist_callback = std::make_unique<PlaylistCallback>();
+        metadb_callback = std::make_unique<MetadbIoCallback>();
+    }
+
     void on_quit() override
     {
+        playlist_callback.reset();
+        metadb_callback.reset();
+
         std::vector<std::thread> joining;
         {
             std::scoped_lock lock(state_mutex);
@@ -1289,6 +1393,7 @@ std::string field_text(size_t tier, const metadb_handle_ptr& track)
 {
     if (tier >= tier_sizes.size() || !track.is_valid())
         return "error";
+    last_tier = static_cast<int>(tier);
     auto key = make_key(track);
 
     std::scoped_lock lock(state_mutex);
