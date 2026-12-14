@@ -28,6 +28,7 @@
 #include "listening_log.h"
 #include "nocturne_list_plays.h"
 #include "nocturne_list_rows.h"
+#include "nocturne_header_thumb.h"
 #include "now_playing_dsd_source.h"
 #include "now_playing_early_switch.h"
 #include "now_playing_lyric_early.h"
@@ -1011,7 +1012,7 @@ std::optional<std::string> text_for(metadb_handle* handle)
 class NowPlayingViewFieldProvider : public metadb_display_field_provider {
 public:
     // 公開版 2.1 起也有聆聽紀錄（listening_log.cpp），欄位跟個人版一樣多（聆聽紀錄公開版計畫書 Step 7）
-    t_uint32 get_field_count() override { return 29; }
+    t_uint32 get_field_count() override { return 32; }
     void get_field_name(t_uint32 index, pfc::string_base& out) override
     {
         constexpr const char* names[]{"cui_now_playing_expanded", "cui_now_playing_style", "cui_paused_position_ms",
@@ -1020,12 +1021,23 @@ public:
             "cui_cover_line", "cui_next_title", "cui_next_artist", "cui_last_played_ago", "cui_repeat_streak",
             "cui_play_rank", "cui_list_marquee", "cui_time_remaining", "cui_time_left", "cui_quality_tier",
             "cui_play_count", "cui_last_played", "cui_listened_seconds", "cui_counts_ready", "cui_focus_stand_in",
-            "cui_list_plays", "cui_list_rows"};
+            "cui_list_plays", "cui_list_rows", "cui_header_thumb_400", "cui_header_thumb_600", "cui_header_thumb_800"};
         out = names[index];
     }
 
     bool process_field(t_uint32 index, metadb_handle* handle, titleformat_text_out* out) override
     {
+        // %cui_header_thumb_400%／_600%／_800%（2026-12-14）：這一列的歌的封面，背景縮好的小圖（短邊 400／600／800）；
+        // 「t1|指紋|寬|高|格式|base64」、「none」、「wait」（隔 15 ms 再問）、「error」，見 nocturne_header_thumb.h。
+        // 標頭網頁原本要整張原圖的 base64，大封面主執行緒卡 100～250 ms。只查記憶體、排背景工作，不碰硬碟
+        if (index >= 29 && index <= 31) {
+            if (!handle)
+                return false;
+            const auto text = cui::header_thumb::field_text(index - 29, metadb_handle_ptr(handle));
+            out->write(titleformat_inputtypes::meta, text.c_str(), text.size());
+            return true;
+        }
+
         // %cui_list_rows%（2026-12-14）：作用中清單每一首的 7 個欄位（標頭整份重算用），每讀一次給下一段；
         // 還沒算好寫「wait」，同時開始分批算（nocturne_list_rows.h）。標頭網頁原本一次取完，5 萬首卡 0.46 秒。
         // 跟歌無關，沒有 handle 也回答
