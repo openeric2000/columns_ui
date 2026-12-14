@@ -26,6 +26,7 @@
 #include "playlist_item_helpers.h"
 #include "cover_line.h"
 #include "listening_log.h"
+#include "nocturne_list_plays.h"
 #include "now_playing_dsd_source.h"
 #include "now_playing_early_switch.h"
 
@@ -1008,7 +1009,7 @@ std::optional<std::string> text_for(metadb_handle* handle)
 class NowPlayingViewFieldProvider : public metadb_display_field_provider {
 public:
     // 公開版 2.1 起也有聆聽紀錄（listening_log.cpp），欄位跟個人版一樣多（聆聽紀錄公開版計畫書 Step 7）
-    t_uint32 get_field_count() override { return 27; }
+    t_uint32 get_field_count() override { return 28; }
     void get_field_name(t_uint32 index, pfc::string_base& out) override
     {
         constexpr const char* names[]{"cui_now_playing_expanded", "cui_now_playing_style", "cui_paused_position_ms",
@@ -1016,12 +1017,21 @@ public:
             "cui_now_playing_mode", "cui_now_playing_mode_toast", "cui_queue_allow_duplicates", "cui_expanded_compact",
             "cui_cover_line", "cui_next_title", "cui_next_artist", "cui_last_played_ago", "cui_repeat_streak",
             "cui_play_rank", "cui_list_marquee", "cui_time_remaining", "cui_time_left", "cui_quality_tier",
-            "cui_play_count", "cui_last_played", "cui_listened_seconds", "cui_counts_ready", "cui_focus_stand_in"};
+            "cui_play_count", "cui_last_played", "cui_listened_seconds", "cui_counts_ready", "cui_focus_stand_in",
+            "cui_list_plays"};
         out = names[index];
     }
 
     bool process_field(t_uint32 index, metadb_handle* handle, titleformat_text_out* out) override
     {
+        // %cui_list_plays%（2026-12-14）：作用中清單的「共播放」總和，寫「總和|首數|清單位置」；還沒算好寫「wait」，
+        // 同時開始分批算（nocturne_list_plays.h）。標頭網頁原本自己取整份清單每一首的次數來加，5 萬首卡 0.2 秒。
+        // 跟歌無關，沒有 handle 也回答
+        if (index == 27) {
+            out->write(titleformat_inputtypes::meta, cui::list_plays::field_text().c_str());
+            return true;
+        }
+
         // %cui_focus_stand_in%（2026-12-08）：換資料夾後的歌尾，孤立播放處理替核心把焦點移到下一列（orphan_playback.h）時，
         // 寫「清單|代移的那列|正在播那首」（從 0 起算），標頭的封面照正在播那首；沒有代移時不存在。跟歌無關，沒有 handle 也回答
         if (index == 26) {

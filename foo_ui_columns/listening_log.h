@@ -19,6 +19,10 @@ std::optional<double> listened_seconds(metadb_handle* handle);
 // 標頭網頁開機後靠它知道什麼時候該重取「共播放 N 次」（2026-12-02）
 bool counts_ready();
 
+// 次數表每變一次加一（記了一次播放、一首播完、次數表載入完或重讀）。nocturne_list_plays.cpp 靠它知道
+// 算好的「共播放」總和過期了沒（2026-12-14）
+uint64_t counts_change_generation();
+
 // 算不算一次播放（新門檻）：歌長 30 秒以上，實際聽了一半或滿 4 分鐘；不到 30 秒要播完（差 1 秒內算播完）
 bool is_counted(double length, uint32_t listened);
 

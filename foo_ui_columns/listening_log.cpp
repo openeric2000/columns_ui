@@ -2809,6 +2809,11 @@ bool counts_ready()
     return counts_loaded;
 }
 
+uint64_t counts_change_generation()
+{
+    return counts_generation.load();
+}
+
 // 主選單 Nocturne/開啟聆聽紀錄（2026-12-14，聆聽紀錄公開版計畫書 Step 8）：公開版使用者不知道紀錄頁在哪，從選單直接開。
 // 先問 http 的預設瀏覽器（Windows 設定裡的「網頁瀏覽器」），把 file:/// 網址交給它：.html 可能被關聯到編輯器
 // （例如 VS Code），照副檔名開會打開原始碼。問不到、或那支程式開不起來，才退回照 .html 的關聯開
