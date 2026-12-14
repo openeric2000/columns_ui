@@ -26,14 +26,12 @@ namespace cui::list_plays {
 
 namespace {
 
-// 每一批最多佔主執行緒多久
-constexpr double slice_ms = 4.0;
 // 跟標頭的 PLAYS_SCRIPT 同一段
 constexpr auto plays_script = "$if2(%cui_play_count%,0)|[%first_played%]|%length_seconds%";
 
 // 清單這邊每變一次加一：哪一份是作用中、清單的增刪換、曲目資訊變動（第一次播放時間是 foo_playcount 寫的，
 // 它改了會發曲目資訊變動的通知）。任何執行緒都可能讀
-std::atomic<uint64_t> content_generation{1};
+std::atomic<uint64_t> content_gen{1};
 
 struct Result {
     bool valid{};
@@ -152,7 +150,7 @@ void start()
         return;
 
     auto& j = job();
-    const auto content = content_generation.load();
+    const auto content = content_gen.load();
     const auto counts = listening_log::counts_change_generation();
     if (j.running && j.content == content && j.counts == counts)
         return;
@@ -192,7 +190,7 @@ void run_slice()
         return;
     }
     // 算到一半清單或次數變了：這一輪作廢，照新的狀態重來
-    if (j.content != content_generation.load() || j.counts != listening_log::counts_change_generation()) {
+    if (j.content != content_gen.load() || j.counts != listening_log::counts_change_generation()) {
         j.running = false;
         start();
         return;
@@ -238,17 +236,17 @@ public:
     {
     }
 
-    void on_items_added(size_t, size_t, metadb_handle_list_cref, const bit_array&) override { ++content_generation; }
-    void on_items_removed(size_t, const bit_array&, size_t, size_t) override { ++content_generation; }
-    void on_items_modified(size_t, const bit_array&) override { ++content_generation; }
+    void on_items_added(size_t, size_t, metadb_handle_list_cref, const bit_array&) override { ++content_gen; }
+    void on_items_removed(size_t, const bit_array&, size_t, size_t) override { ++content_gen; }
+    void on_items_modified(size_t, const bit_array&) override { ++content_gen; }
     void on_items_replaced(size_t, const bit_array&, const pfc::list_base_const_t<t_on_items_replaced_entry>&) override
     {
-        ++content_generation;
+        ++content_gen;
     }
-    void on_playlist_activate(size_t, size_t) override { ++content_generation; }
-    void on_playlist_created(size_t, const char*, size_t) override { ++content_generation; }
-    void on_playlists_reorder(const size_t*, size_t) override { ++content_generation; }
-    void on_playlists_removed(const bit_array&, size_t, size_t) override { ++content_generation; }
+    void on_playlist_activate(size_t, size_t) override { ++content_gen; }
+    void on_playlist_created(size_t, const char*, size_t) override { ++content_gen; }
+    void on_playlists_reorder(const size_t*, size_t) override { ++content_gen; }
+    void on_playlists_removed(const bit_array&, size_t, size_t) override { ++content_gen; }
 };
 
 std::unique_ptr<PlaylistCallback> g_playlist_callback;
@@ -270,9 +268,14 @@ initquit_factory_t<ListPlaysInitQuit> list_plays_initquit;
 
 } // namespace
 
+uint64_t content_generation()
+{
+    return content_gen.load();
+}
+
 std::string field_text()
 {
-    const auto content = content_generation.load();
+    const auto content = content_gen.load();
     const auto counts = listening_log::counts_change_generation();
     {
         std::scoped_lock lock(result_mutex);

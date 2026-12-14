@@ -5,6 +5,13 @@
 
 namespace cui::list_plays {
 
+// 分批計算每一批最多佔主執行緒多久（毫秒）。標頭整份欄位（nocturne_list_rows）也用這個，要調一起調
+inline constexpr double slice_ms = 4.0;
+
+// 清單這邊每變一次加一：哪一份是作用中、清單的增刪換、曲目資訊變動。任何執行緒都可以讀。
+// 標頭整份欄位（nocturne_list_rows）用它判斷算好的結果過期了沒
+uint64_t content_generation();
+
 // 欄位 %cui_list_plays% 的內容（menu_items.cpp）。可以在任何執行緒呼叫。
 // 有沒過期的結果：「總和|首數|清單位置」（位置從 0 起算）。
 // 沒有結果或已過期：傳回「wait」，並排到主執行緒開始算；標頭過一下再讀
