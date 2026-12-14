@@ -1,5 +1,7 @@
 #include "pch.h"
 
+#include <charconv>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -23,6 +25,14 @@
 // - 背景執行緒最多兩條、優先度調低；新的要求排最前面，排隊中還沒開始的丟掉（連點時只有最後一個是使用者在等的），
 //   已經在做的做完照樣記起來
 // - 欄位只查記憶體：背景 fresh_ms 內確認過這一首才直接交圖，不然先回「wait」再排背景確認（封面可能剛換過）
+// - 縮好的小圖也存在硬碟上（profile\nocturne-header-art，見下面「硬碟快取」），重開 fb2k 後看過的封面不用再解
+//
+// 背景確認一首的順序（run_job）：
+// 1. 列一次音檔所在的資料夾算「資料夾狀態」，跟對照表記的一樣，就直接用記下的原圖指紋，不呼叫 open
+//    （fb2k 的 open 會把整張原圖讀進來，冷的 55～163 ms，Step 1 實測）
+// 2. 用指紋查記憶體、再查硬碟的縮圖檔，有就交出
+// 3. 都沒有才 open 讀原圖、算指紋，再查一次記憶體和硬碟（內嵌封面的音檔改過標籤，封面沒換的話這裡就命中）
+// 4. 還是沒有才縮，存進記憶體和硬碟，並記下這次（open 之前列的）資料夾狀態
 
 namespace cui::header_thumb {
 
@@ -48,7 +58,34 @@ constexpr float jpeg_quality = 0.9f;
 // ICC 色彩設定檔的色彩空間「RGB 」
 constexpr uint32_t icc_rgb_signature = 0x52474220u;
 
+// 硬碟快取：profile 底下的資料夾名、對照表檔名、對照表開頭那行
+constexpr auto disk_folder = L"nocturne-header-art";
+constexpr auto index_name = L"index.txt";
+constexpr auto index_magic = "nocturne-header-art";
+constexpr int index_version = 1;
+// 縮圖檔加起來超過 500 MB，就把最久沒用到的刪到 400 MB（一張約 23～74 KB，看過 1 萬張約 300～500 MB）
+constexpr uint64_t disk_max_bytes = 500ull * 1024 * 1024;
+constexpr uint64_t disk_trim_bytes = 400ull * 1024 * 1024;
+// 「最後用到」隔這麼久才更新一次，一般命中不弄髒對照表
+constexpr int64_t touch_interval_s = 3600;
+// 對照表變動停這麼久才寫回硬碟（連點時合併成一次寫）
+constexpr ULONGLONG flush_delay_ms = 4000;
+
+// fb2k 的封面設定（Preferences → Display → Album art；2.x 存在 configStore，任何執行緒都能讀）。
+// 正面封面的外部檔名規則用 \r\n 分隔；預設值沒存進設定時讀到空字串（推測預設規則都在音檔同一個資料夾）
+constexpr auto front_pattern_key = "albumArt.F1E66F4E-FE09-4B94-91A3-67C23ED1445E.pattern";
+constexpr const char* art_int_keys[]{
+    "albumArt.preferEmbedded", "albumArt.preferExternal", "albumArt.preferLarger", "albumArt.maxSizeMB"};
+
+// 音檔的副檔名（小寫）。同資料夾的其他音檔不算進資料夾狀態：改別首的標籤不會換掉這首的封面。
+// 不在這張表上的一律算進去，寧可多 open 一次，也不要用到舊圖
+constexpr std::wstring_view audio_extensions[]{L"flac", L"mp3", L"m4a", L"m4b", L"mp4", L"aac",
+    L"ogg", L"oga", L"opus", L"wav", L"w64", L"rf64", L"wv", L"ape", L"dsf", L"dff", L"aif", L"aiff", L"aifc", L"alac",
+    L"tak", L"tta", L"wma", L"mpc", L"mp2", L"mka", L"ac3", L"dts"};
+
 // ---- 指紋 ----
+
+constexpr uint64_t fnv_basis = 14695981039346656037ull;
 
 // FNV-1a 64 位元。指紋＝原圖大小（8 bytes little-endian）＋頭、中、尾各 4 KB（不超過 12 KB 就整份），
 // 同標頭 artSig 的想法；算法寫在計畫書 Step 4「欄位規格」，標頭要算出一樣的值就照那裡
@@ -61,13 +98,19 @@ uint64_t fnv1a(const uint8_t* data, size_t size, uint64_t hash)
     return hash;
 }
 
+template <class Value>
+uint64_t fnv1a_value(const Value& value, uint64_t hash)
+{
+    return fnv1a(reinterpret_cast<const uint8_t*>(&value), sizeof(value), hash);
+}
+
 uint64_t sample_fingerprint(const void* data, size_t size)
 {
     const auto* bytes = static_cast<const uint8_t*>(data);
     uint8_t length[8]{};
     for (size_t i = 0; i < 8; ++i)
         length[i] = static_cast<uint8_t>(static_cast<uint64_t>(size) >> (8 * i));
-    auto hash = fnv1a(length, sizeof(length), 14695981039346656037ull);
+    auto hash = fnv1a(length, sizeof(length), fnv_basis);
     constexpr size_t part = 4096;
     if (size <= part * 3)
         return fnv1a(bytes, size, hash);
@@ -357,6 +400,585 @@ std::string make_answer(uint64_t fingerprint, const Encoded& image)
     return text;
 }
 
+// ---- 檔案 ----
+
+std::wstring widen(const char* text)
+{
+    return std::wstring(pfc::stringcvt::string_wide_from_utf8(text).get_ptr());
+}
+
+// 加上 \\?\，資料夾路徑超過 260 字也列得到
+std::wstring long_path(const std::wstring& path)
+{
+    if (path.starts_with(LR"(\\?\)"))
+        return path;
+    if (path.starts_with(LR"(\\)"))
+        return LR"(\\?\UNC\)" + path.substr(2);
+    if (path.size() >= 2 && path[1] == L':')
+        return LR"(\\?\)" + path;
+    return path;
+}
+
+uint64_t filetime_value(const FILETIME& time)
+{
+    return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+}
+
+int64_t unix_seconds()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::optional<std::string> read_file(const std::wstring& path)
+{
+    wil::unique_hfile file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!file)
+        return {};
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file.get(), &size) || size.QuadPart > 256ll * 1024 * 1024)
+        return {};
+    std::string data(gsl::narrow<size_t>(size.QuadPart), '\0');
+    size_t done{};
+    while (done < data.size()) {
+        DWORD read{};
+        const auto chunk = static_cast<DWORD>(std::min<size_t>(data.size() - done, 1u << 24));
+        if (!ReadFile(file.get(), data.data() + done, chunk, &read, nullptr) || !read)
+            return {};
+        done += read;
+    }
+    return data;
+}
+
+// 先寫「檔名.執行緒.tmp」再改名，fb2k 中途被關掉也不會留下半個檔；兩條背景執行緒寫同一個檔也不會撞名
+bool write_file_atomic(const std::wstring& path, const void* data, size_t size)
+{
+    const auto temp = path + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+    {
+        wil::unique_hfile file(
+            CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!file)
+            return false;
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        size_t done{};
+        while (done < size) {
+            DWORD written{};
+            const auto chunk = static_cast<DWORD>(std::min<size_t>(size - done, 1u << 24));
+            if (!WriteFile(file.get(), bytes + done, chunk, &written, nullptr) || !written) {
+                file.reset();
+                DeleteFileW(temp.c_str());
+                return false;
+            }
+            done += written;
+        }
+    }
+    if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+        return true;
+    DeleteFileW(temp.c_str());
+    return false;
+}
+
+bool is_audio_name(std::wstring_view name)
+{
+    const auto dot = name.rfind(L'.');
+    if (dot == std::wstring_view::npos || name.size() - dot - 1 > 5)
+        return false;
+    std::wstring extension(name.substr(dot + 1));
+    for (auto& c : extension)
+        c = static_cast<wchar_t>(std::towlower(c));
+    return std::ranges::find(audio_extensions, extension) != std::end(audio_extensions);
+}
+
+// ---- fb2k 的封面設定 ----
+
+struct ArtConfig {
+    uint64_t hash{};
+    // 檔名規則都在音檔同一個資料夾（規則裡沒有 \ 或 /）：只有這樣，看資料夾才看得出封面換沒換
+    bool same_folder{};
+};
+
+ArtConfig read_art_config()
+{
+    ArtConfig config;
+    try {
+        const auto store = fb2k::configStore::get();
+        const auto pattern = store->getConfigString(front_pattern_key, "");
+        const std::string_view text = pattern.is_valid() ? pattern->c_str() : "";
+        auto hash = fnv1a(reinterpret_cast<const uint8_t*>(text.data()), text.size(), fnv_basis);
+        for (const auto* key : art_int_keys)
+            hash = fnv1a_value(store->getConfigInt(key, -1), hash);
+        config.hash = hash;
+        config.same_folder = text.find_first_of("\\/") == std::string_view::npos;
+    } catch (...) {
+    }
+    return config;
+}
+
+// 音檔所在資料夾的狀態（第一層）：音檔本身，加上同資料夾裡除了子資料夾、其他音檔之外每個檔的名稱、大小、修改時間，
+// 再混進封面設定。改內嵌圖、改標籤會改音檔的大小或時間，加、刪、換封面檔會改檔案清單，所以 fb2k 會挑哪張圖，
+// 這個值都跟著變。列一次資料夾就拿得到（Step 1 實測 0.01～0.10 ms），不對音檔個別取屬性（冷的 12～17 ms）。
+// 音檔本身不是認得的音檔（.cue 這類，封面可能在別的檔裡）就把同資料夾每個檔都算進去。
+// 不是本機檔案（壓縮檔裡的歌、網路串流）、列不出來、音檔不在清單上，就是 nullopt（不走第一層）
+std::optional<uint64_t> folder_state(const char* path, uint64_t config)
+{
+    if (_strnicmp(path, "file://", 7) != 0)
+        return {};
+    const auto native = widen(path + 7);
+    const auto slash = native.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || slash + 1 >= native.size())
+        return {};
+    const auto own_name = native.substr(slash + 1);
+    const auto skip_audio = is_audio_name(own_name);
+
+    WIN32_FIND_DATAW data{};
+    const auto pattern = long_path(native.substr(0, slash)) + L"\\*";
+    wil::unique_hfind find(FindFirstFileExW(
+        pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH));
+    if (!find)
+        return {};
+
+    // 每個檔各算一個雜湊再相加，跟列出來的順序無關
+    uint64_t sum{};
+    uint64_t count{};
+    bool own_found{};
+    do {
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        const auto own = CompareStringOrdinal(data.cFileName, -1, own_name.c_str(), -1, TRUE) == CSTR_EQUAL;
+        if (own)
+            own_found = true;
+        else if (skip_audio && is_audio_name(data.cFileName))
+            continue;
+        auto hash = fnv1a(reinterpret_cast<const uint8_t*>(data.cFileName), wcslen(data.cFileName) * sizeof(wchar_t),
+            fnv_basis);
+        hash = fnv1a_value(data.nFileSizeHigh, hash);
+        hash = fnv1a_value(data.nFileSizeLow, hash);
+        hash = fnv1a_value(filetime_value(data.ftLastWriteTime), hash);
+        sum += hash;
+        ++count;
+    } while (FindNextFileW(find.get(), &data));
+
+    if (!own_found)
+        return {};
+    auto hash = fnv1a_value(config, fnv_basis);
+    hash = fnv1a_value(sum, hash);
+    return fnv1a_value(count, hash);
+}
+
+// ---- 硬碟快取（只在背景執行緒和 on_quit 碰；受 disk_mutex 保護）----
+//
+// profile\nocturne-header-art 底下：
+// - 縮圖檔「指紋16位_短邊.jpg|png」（例如 0123456789abcdef_400.jpg）
+// - 對照表 index.txt，第一行「nocturne-header-art、格式版本、封面設定的雜湊」，之後兩種行，欄位用 tab 隔開：
+//   「T 資料夾狀態 指紋 音檔」：第一層，音檔是「路徑|子曲目」，放在最後（只記 file:// 的路徑，Windows 檔名沒有 tab）
+//   「F 指紋 檔 是否PNG 位元組 寬 高 最後用到」：第二層。記寬高，命中時不用再讀圖頭
+//   封面設定的雜湊對不上（改過封面設定）就丟掉所有 T 行；F 行照指紋找，照樣能用
+// - 對照表在背景讀進記憶體；變動停 flush_delay_ms 之後合併成一次寫，關 fb2k 時再寫一次
+// - 縮圖檔超過 disk_max_bytes 就把最久沒用到的刪到 disk_trim_bytes；「用到」記在對照表裡，不改檔案時間
+// - 載入後閒下來時，把不在表上的縮圖檔、留下來的 .tmp 刪掉（只刪這次開 fb2k 之前的檔，正在寫的不會被刪）
+// - 沒封面、解不開的不記（沒封面照 11/18 的設計每次都重找）
+// - 怎麼清：fb2k 關著時刪掉整個資料夾，下次開會重建
+
+struct FolderMatch {
+    uint64_t state{};
+    uint64_t fingerprint{};
+};
+
+struct DiskThumb {
+    uint64_t bytes{};
+    unsigned width{};
+    unsigned height{};
+    bool png{};
+    int64_t last_used{};
+    // 從對照表讀進來、還沒確認檔案在不在
+    bool unverified{};
+};
+
+using DiskKey = std::pair<uint64_t, size_t>;
+
+// 欄位、排工作、背景執行緒共用的鎖和叫醒用的條件變數（受它保護的東西在下面「共用狀態」）。
+// 硬碟快取用自己的 disk_mutex；兩把鎖不會同時拿
+std::mutex state_mutex;
+std::condition_variable wake;
+
+struct Disk {
+    bool loaded{};
+    bool usable{};
+    std::wstring dir;
+    uint64_t config{};
+    // 開始載入的時間（FILETIME）：比這早的 .tmp、不在表上的檔才刪
+    uint64_t session_start{};
+    std::unordered_map<std::string, FolderMatch> folders;
+    std::map<DiskKey, DiskThumb> thumbs;
+    uint64_t total{};
+};
+
+std::mutex disk_mutex;
+Disk disk;
+// 對照表最後一次變動的時間（GetTickCount64），0＝跟硬碟上的一樣
+std::atomic<ULONGLONG> index_dirty_at{};
+// 載入完、等閒下來時整理一次快取資料夾
+std::atomic<bool> maintenance_wanted{};
+
+std::wstring thumb_file_name(uint64_t fingerprint, size_t tier, bool png)
+{
+    wchar_t name[48]{};
+    swprintf_s(name, L"%016llx_%u.%ls", static_cast<unsigned long long>(fingerprint), tier_sizes[tier],
+        png ? L"png" : L"jpg");
+    return name;
+}
+
+std::vector<std::string_view> split_tabs(std::string_view line)
+{
+    std::vector<std::string_view> fields;
+    for (;;) {
+        const auto tab = line.find('\t');
+        fields.push_back(line.substr(0, tab));
+        if (tab == std::string_view::npos)
+            return fields;
+        line.remove_prefix(tab + 1);
+    }
+}
+
+template <class Value>
+bool parse_number(std::string_view text, Value& value, int base = 10)
+{
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, base);
+    return error == std::errc{} && end == text.data() + text.size() && !text.empty();
+}
+
+void parse_index_locked(std::string_view text, uint64_t config)
+{
+    bool header = true;
+    bool keep_folders = false;
+    while (!text.empty()) {
+        const auto end = text.find('\n');
+        auto line = text.substr(0, end);
+        text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        const auto fields = split_tabs(line);
+
+        if (header) {
+            header = false;
+            int version{};
+            uint64_t saved_config{};
+            // 不認得的格式：整份不用，縮圖檔等整理時當成不在表上的刪掉
+            if (fields.size() != 3 || fields[0] != index_magic || !parse_number(fields[1], version)
+                || version != index_version || !parse_number(fields[2], saved_config, 16))
+                return;
+            keep_folders = saved_config == config;
+            continue;
+        }
+
+        if (fields.size() == 4 && fields[0] == "T") {
+            FolderMatch match;
+            if (keep_folders && parse_number(fields[1], match.state, 16)
+                && parse_number(fields[2], match.fingerprint, 16) && !fields[3].empty())
+                disk.folders[std::string(fields[3])] = match;
+        } else if (fields.size() == 8 && fields[0] == "F") {
+            uint64_t fingerprint{};
+            size_t tier{};
+            int png{};
+            DiskThumb thumb;
+            if (parse_number(fields[1], fingerprint, 16) && parse_number(fields[2], tier) && tier < tier_sizes.size()
+                && parse_number(fields[3], png) && parse_number(fields[4], thumb.bytes)
+                && parse_number(fields[5], thumb.width) && parse_number(fields[6], thumb.height)
+                && parse_number(fields[7], thumb.last_used)) {
+                thumb.png = png != 0;
+                thumb.unverified = true;
+                auto& slot = disk.thumbs[{fingerprint, tier}];
+                disk.total -= std::min(disk.total, slot.bytes);
+                slot = thumb;
+                disk.total += thumb.bytes;
+            }
+        }
+    }
+}
+
+std::string serialize_index_locked()
+{
+    std::string text = fmt::format("{}\t{}\t{:016x}\n", index_magic, index_version, disk.config);
+    text.reserve(text.size() + disk.thumbs.size() * 64 + disk.folders.size() * 160);
+    for (const auto& [key, thumb] : disk.thumbs)
+        fmt::format_to(std::back_inserter(text), "F\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\n", key.first, key.second,
+            thumb.png ? 1 : 0, thumb.bytes, thumb.width, thumb.height, thumb.last_used);
+    for (const auto& [track, match] : disk.folders)
+        fmt::format_to(
+            std::back_inserter(text), "T\t{:016x}\t{:016x}\t{}\n", match.state, match.fingerprint, track);
+    return text;
+}
+
+// 標成要存檔。從乾淨變髒時叫醒第一條背景執行緒排存檔的時間
+// （先拿一下 state_mutex 再叫，背景執行緒不會在「看過沒髒、還沒開始等」的空檔漏掉這次）
+void mark_index_dirty()
+{
+    if (index_dirty_at.exchange(GetTickCount64()) == 0) {
+        { std::scoped_lock lock(state_mutex); }
+        wake.notify_all();
+    }
+}
+
+// T 行指的指紋一張縮圖都沒有了，留著也省不了 open，丟掉
+void prune_folders_locked()
+{
+    std::unordered_set<uint64_t> fingerprints;
+    for (const auto& item : disk.thumbs)
+        fingerprints.insert(item.first.first);
+    std::erase_if(disk.folders, [&](const auto& item) { return !fingerprints.contains(item.second.fingerprint); });
+}
+
+// 超過上限：最久沒用到的先從表上拿掉，傳回要刪的檔名（出了鎖再刪）
+std::vector<std::wstring> trim_locked()
+{
+    std::vector<std::wstring> remove;
+    if (disk.total <= disk_max_bytes)
+        return remove;
+    std::vector<std::map<DiskKey, DiskThumb>::iterator> order;
+    order.reserve(disk.thumbs.size());
+    for (auto it = disk.thumbs.begin(); it != disk.thumbs.end(); ++it)
+        order.push_back(it);
+    std::ranges::sort(order, {}, [](const auto& it) { return it->second.last_used; });
+    for (const auto& it : order) {
+        if (disk.total <= disk_trim_bytes)
+            break;
+        remove.push_back(thumb_file_name(it->first.first, it->first.second, it->second.png));
+        disk.total -= std::min(disk.total, it->second.bytes);
+        disk.thumbs.erase(it);
+    }
+    prune_folders_locked();
+    return remove;
+}
+
+void delete_files(const std::wstring& dir, const std::vector<std::wstring>& names)
+{
+    for (const auto& name : names) {
+        if (core_api::is_shutting_down())
+            return;
+        DeleteFileW((dir + L"\\" + name).c_str());
+    }
+}
+
+// 第一次有工作時在背景載入對照表（兩條背景執行緒都會叫，後到的等先到的載完）
+void load_disk()
+{
+    {
+        std::scoped_lock lock(disk_mutex);
+        if (disk.loaded)
+            return;
+        disk.loaded = true;
+        FILETIME now{};
+        GetSystemTimeAsFileTime(&now);
+        disk.session_start = filetime_value(now);
+        try {
+            const pfc::string8 profile = ::filesystem::g_get_native_path(core_api::get_profile_path());
+            disk.dir = long_path(widen(profile.c_str()) + L"\\" + disk_folder);
+        } catch (...) {
+            return;
+        }
+        if (!CreateDirectoryW(disk.dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+            return;
+        disk.usable = true;
+        disk.config = read_art_config().hash;
+        if (const auto text = read_file(disk.dir + L"\\" + index_name))
+            parse_index_locked(*text, disk.config);
+    }
+    maintenance_wanted = true;
+    { std::scoped_lock lock(state_mutex); }
+    wake.notify_all();
+}
+
+void flush_index()
+{
+    std::string text;
+    std::wstring path;
+    {
+        std::scoped_lock lock(disk_mutex);
+        index_dirty_at = 0;
+        if (!disk.usable)
+            return;
+        text = serialize_index_locked();
+        path = disk.dir + L"\\" + index_name;
+    }
+    // 寫不進去（硬碟滿了之類）不重試，下次有變動再寫
+    write_file_atomic(path, text.data(), text.size());
+}
+
+// 載入後整理一次：表上有、檔案不見的拿掉；不在表上的縮圖檔、留下來的 .tmp 刪掉；超過上限就修剪
+void maintain_disk()
+{
+    std::wstring dir;
+    uint64_t session_start{};
+    {
+        std::scoped_lock lock(disk_mutex);
+        if (!disk.usable)
+            return;
+        dir = disk.dir;
+        session_start = disk.session_start;
+    }
+
+    std::unordered_map<std::wstring, uint64_t> on_disk;
+    WIN32_FIND_DATAW data{};
+    wil::unique_hfind find(FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch,
+        nullptr, FIND_FIRST_EX_LARGE_FETCH));
+    if (!find)
+        return;
+    do {
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            on_disk.emplace(data.cFileName, filetime_value(data.ftLastWriteTime));
+    } while (FindNextFileW(find.get(), &data) && !core_api::is_shutting_down());
+    find.reset();
+
+    std::vector<std::wstring> remove;
+    bool changed{};
+    {
+        std::scoped_lock lock(disk_mutex);
+        std::unordered_set<std::wstring> known;
+        for (auto it = disk.thumbs.begin(); it != disk.thumbs.end();) {
+            auto name = thumb_file_name(it->first.first, it->first.second, it->second.png);
+            if (it->second.unverified && !on_disk.contains(name)) {
+                disk.total -= std::min(disk.total, it->second.bytes);
+                it = disk.thumbs.erase(it);
+                changed = true;
+                continue;
+            }
+            it->second.unverified = false;
+            known.insert(std::move(name));
+            ++it;
+        }
+        for (const auto& [name, written] : on_disk) {
+            // 這次開 fb2k 之後才寫的（正在寫的 .tmp、剛存的縮圖）不碰
+            if (written >= session_start || name == index_name || known.contains(name))
+                continue;
+            remove.push_back(name);
+        }
+        auto trimmed = trim_locked();
+        if (!trimmed.empty())
+            changed = true;
+        remove.insert(remove.end(), std::make_move_iterator(trimmed.begin()), std::make_move_iterator(trimmed.end()));
+        if (changed)
+            prune_folders_locked();
+    }
+    delete_files(dir, remove);
+    if (changed)
+        mark_index_dirty();
+}
+
+// 封面設定在 fb2k 開著時改了：舊設定記的 T 行都用不到了
+void note_config(uint64_t config)
+{
+    {
+        std::scoped_lock lock(disk_mutex);
+        if (!disk.usable || disk.config == config)
+            return;
+        disk.config = config;
+        disk.folders.clear();
+    }
+    mark_index_dirty();
+}
+
+std::optional<uint64_t> match_folder(const std::string& track, uint64_t state)
+{
+    std::scoped_lock lock(disk_mutex);
+    const auto it = disk.folders.find(track);
+    if (it == disk.folders.end() || it->second.state != state)
+        return {};
+    return it->second.fingerprint;
+}
+
+void remember_folder(const std::string& track, uint64_t state, uint64_t fingerprint)
+{
+    {
+        std::scoped_lock lock(disk_mutex);
+        if (!disk.usable)
+            return;
+        auto& match = disk.folders[track];
+        if (match.state == state && match.fingerprint == fingerprint)
+            return;
+        match = FolderMatch{state, fingerprint};
+    }
+    mark_index_dirty();
+}
+
+void touch_disk_thumb(uint64_t fingerprint, size_t tier)
+{
+    const auto now = unix_seconds();
+    {
+        std::scoped_lock lock(disk_mutex);
+        const auto it = disk.thumbs.find({fingerprint, tier});
+        if (it == disk.thumbs.end() || now - it->second.last_used < touch_interval_s)
+            return;
+        it->second.last_used = now;
+    }
+    mark_index_dirty();
+}
+
+std::optional<Encoded> read_disk_thumb(uint64_t fingerprint, size_t tier)
+{
+    std::wstring path;
+    DiskThumb thumb;
+    {
+        std::scoped_lock lock(disk_mutex);
+        if (!disk.usable)
+            return {};
+        const auto it = disk.thumbs.find({fingerprint, tier});
+        if (it == disk.thumbs.end())
+            return {};
+        thumb = it->second;
+        path = disk.dir + L"\\" + thumb_file_name(fingerprint, tier, thumb.png);
+    }
+
+    const auto data = read_file(path);
+    if (!data || data->size() != thumb.bytes) {
+        // 檔案被刪掉或改過：從表上拿掉，這次照讀原圖重縮
+        {
+            std::scoped_lock lock(disk_mutex);
+            const auto it = disk.thumbs.find({fingerprint, tier});
+            if (it == disk.thumbs.end() || it->second.bytes != thumb.bytes || it->second.png != thumb.png)
+                return {};
+            disk.total -= std::min(disk.total, it->second.bytes);
+            disk.thumbs.erase(it);
+        }
+        mark_index_dirty();
+        return {};
+    }
+
+    touch_disk_thumb(fingerprint, tier);
+    Encoded image;
+    image.bytes.assign(data->begin(), data->end());
+    image.width = thumb.width;
+    image.height = thumb.height;
+    image.png = thumb.png;
+    return image;
+}
+
+void store_disk_thumb(uint64_t fingerprint, size_t tier, const Encoded& image)
+{
+    std::wstring dir;
+    {
+        std::scoped_lock lock(disk_mutex);
+        if (!disk.usable)
+            return;
+        dir = disk.dir;
+    }
+    if (!write_file_atomic(dir + L"\\" + thumb_file_name(fingerprint, tier, image.png), image.bytes.data(),
+            image.bytes.size()))
+        return;
+
+    std::vector<std::wstring> remove;
+    {
+        std::scoped_lock lock(disk_mutex);
+        auto& slot = disk.thumbs[{fingerprint, tier}];
+        disk.total -= std::min(disk.total, slot.bytes);
+        slot = DiskThumb{image.bytes.size(), image.width, image.height, image.png, unix_seconds(), false};
+        disk.total += slot.bytes;
+        remove = trim_locked();
+    }
+    delete_files(dir, remove);
+    mark_index_dirty();
+}
+
 // ---- 共用狀態（受 state_mutex 保護；欄位可能在任何執行緒被讀）----
 
 enum class Kind { art, none, error };
@@ -380,8 +1002,6 @@ struct Job {
     size_t tier{};
 };
 
-std::mutex state_mutex;
-std::condition_variable wake;
 std::deque<Job> queue;
 // 正在做的（key, tier）
 std::vector<std::pair<std::string, size_t>> running;
@@ -432,8 +1052,45 @@ void record_locked(const std::string& key, Kind kind, uint64_t fingerprint)
 
 // ---- 背景執行緒 ----
 
+// 記憶體或硬碟已經有這張原圖這一檔的縮圖：記成確認過，傳回 true
+bool finish_from_cache(const Job& job, uint64_t fingerprint)
+{
+    bool in_memory{};
+    {
+        std::scoped_lock lock(state_mutex);
+        if (find_thumb_locked(fingerprint, job.tier)) {
+            record_locked(job.key, Kind::art, fingerprint);
+            in_memory = true;
+        }
+    }
+    if (in_memory) {
+        touch_disk_thumb(fingerprint, job.tier);
+        return true;
+    }
+
+    const auto image = read_disk_thumb(fingerprint, job.tier);
+    if (!image)
+        return false;
+    auto answer = std::make_shared<const std::string>(make_answer(fingerprint, *image));
+    std::scoped_lock lock(state_mutex);
+    add_thumb_locked(fingerprint, job.tier, std::move(answer));
+    record_locked(job.key, Kind::art, fingerprint);
+    return true;
+}
+
 void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
 {
+    // 第一層：資料夾跟上次 open 之前一樣，就用記下的指紋，不 open
+    const auto config = read_art_config();
+    note_config(config.hash);
+    std::optional<uint64_t> state;
+    if (config.same_folder)
+        state = folder_state(job.track->get_path(), config.hash);
+    if (state) {
+        if (const auto fingerprint = match_folder(job.key, *state); fingerprint && finish_from_cache(job, *fingerprint))
+            return;
+    }
+
     album_art_data_ptr data;
     try {
         const pfc::list_single_ref_t<metadb_handle_ptr> items(job.track);
@@ -464,27 +1121,38 @@ void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
             record_locked(job.key, Kind::error, fingerprint);
             return;
         }
-        if (find_thumb_locked(fingerprint, job.tier)) {
-            record_locked(job.key, Kind::art, fingerprint);
-            return;
-        }
     }
 
-    std::shared_ptr<const std::string> answer;
+    // 第二層：原圖沒換（例如內嵌封面的音檔只改了標籤），記憶體或硬碟照樣有
+    if (finish_from_cache(job, fingerprint)) {
+        if (state)
+            remember_folder(job.key, *state, fingerprint);
+        return;
+    }
+
+    std::optional<Encoded> image;
     try {
-        const auto image = make_thumb(factory, data->get_ptr(), data->get_size(), tier_sizes[job.tier]);
-        answer = std::make_shared<const std::string>(make_answer(fingerprint, image));
+        image = make_thumb(factory, data->get_ptr(), data->get_size(), tier_sizes[job.tier]);
     } catch (...) {
     }
 
-    std::scoped_lock lock(state_mutex);
-    if (!answer) {
+    if (!image) {
+        std::scoped_lock lock(state_mutex);
         bad_images.insert(fingerprint);
         record_locked(job.key, Kind::error, fingerprint);
         return;
     }
-    add_thumb_locked(fingerprint, job.tier, std::move(answer));
-    record_locked(job.key, Kind::art, fingerprint);
+
+    // 先交給欄位，再存硬碟
+    {
+        auto answer = std::make_shared<const std::string>(make_answer(fingerprint, *image));
+        std::scoped_lock lock(state_mutex);
+        add_thumb_locked(fingerprint, job.tier, std::move(answer));
+        record_locked(job.key, Kind::art, fingerprint);
+    }
+    store_disk_thumb(fingerprint, job.tier, *image);
+    if (state)
+        remember_folder(job.key, *state, fingerprint);
 }
 
 void worker_main(size_t index)
@@ -505,16 +1173,50 @@ void worker_main(size_t index)
     } catch (...) {
     }
 
+    load_disk();
+
     for (;;) {
         Job job;
+        enum class Idle { none, flush, maintain } idle{};
         {
             std::unique_lock lock(state_mutex);
-            wake.wait(lock, [] { return stopping || !queue.empty(); });
-            if (stopping)
-                return;
-            job = std::move(queue.front());
-            queue.pop_front();
-            running.emplace_back(job.key, job.tier);
+            for (;;) {
+                if (stopping)
+                    return;
+                if (!queue.empty())
+                    break;
+                // 對照表的存檔、整理只給第一條做，兩條不會同時寫；有工作時先做工作
+                if (index == 0 && maintenance_wanted.exchange(false)) {
+                    idle = Idle::maintain;
+                    break;
+                }
+                const auto dirty = index == 0 ? index_dirty_at.load() : 0;
+                if (!dirty) {
+                    wake.wait(lock);
+                    continue;
+                }
+                const auto due = dirty + flush_delay_ms;
+                const auto now = GetTickCount64();
+                if (now >= due) {
+                    idle = Idle::flush;
+                    break;
+                }
+                wake.wait_for(lock, std::chrono::milliseconds(due - now));
+            }
+            if (idle == Idle::none) {
+                job = std::move(queue.front());
+                queue.pop_front();
+                running.emplace_back(job.key, job.tier);
+            }
+        }
+
+        if (idle == Idle::maintain) {
+            maintain_disk();
+            continue;
+        }
+        if (idle == Idle::flush) {
+            flush_index();
+            continue;
         }
 
         if (factory) {
@@ -568,6 +1270,10 @@ public:
         wake.notify_all();
         for (auto& worker : joining)
             worker.join();
+
+        // 背景執行緒都停了：還沒存的對照表在這裡寫
+        if (index_dirty_at.load())
+            flush_index();
 
         std::scoped_lock lock(state_mutex);
         records.clear();
