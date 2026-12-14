@@ -11,6 +11,16 @@
 #include "nocturne_header_thumb.h"
 #include "wic.h"
 
+#if __has_include("nocturne_build_info.h")
+#include "nocturne_build_info.h"
+#endif
+
+// 閒置時先做縮圖（2026-12-15，計畫書：Nocturne 工作區 docs\計畫書\播放器與介面\標頭封面縮圖閒置時先做好計畫書.md）。
+// 使用者只要 219 和主環境有，所以只在個人版和開發版 219 編進去（巨集由 build_columns_ui.ps1 寫進 nocturne_build_info.h）
+#if defined(NOCTURNE_BUILD_PERSONAL) || defined(NOCTURNE_BUILD_219)
+#define NOCTURNE_HEADER_PREBUILD
+#endif
+
 // 自編版新增（2026-12-14）：標頭網頁的封面改向這裡要縮好的小圖。
 // 計畫書：Nocturne 工作區 docs\計畫書\播放器與介面\標頭封面改向Columns UI要縮好的小圖計畫書.md
 //
@@ -35,6 +45,11 @@
 // 2. 用指紋查記憶體、再查硬碟的縮圖檔，有就交出
 // 3. 都沒有才 open 讀原圖、算指紋，再查一次記憶體和硬碟（內嵌封面的音檔改過標籤，封面沒換的話這裡就命中）
 // 4. 還是沒有才縮，存進記憶體和硬碟，並記下這次（open 之前列的）資料夾狀態
+//
+// 閒置時先做（只有個人版、開發版 219，見上面 NOCTURNE_HEADER_PREBUILD）：標頭第一次來問之後過一陣子，跟主執行緒拿媒體庫清單，
+// 每個資料夾挑路徑排最前面的一首，使用者停下來時一首一首照上面的順序做，縮好的只存硬碟（記憶體那 100 張留給正在看的）。
+// 做的時候執行緒進背景模式（CPU 和讀檔的優先度都降到最低）；使用者一有要求就中止正在讀原圖的那首，晚點重做。
+// 做過的歌在第一層就結束，所以每次開 fb2k 都整份重排，只有新加的歌、換過的封面真的會讀原圖
 
 namespace cui::header_thumb {
 
@@ -72,6 +87,17 @@ constexpr uint64_t disk_trim_bytes = 400ull * 1024 * 1024;
 constexpr int64_t touch_interval_s = 3600;
 // 對照表變動停這麼久才寫回硬碟（連點時合併成一次寫）
 constexpr ULONGLONG flush_delay_ms = 4000;
+
+#ifdef NOCTURNE_HEADER_PREBUILD
+// 閒置時先做：標頭第一次來問之後等多久才去拿媒體庫清單（不跟開機搶）
+constexpr ULONGLONG prebuild_start_delay_ms = 30000;
+// 媒體庫還沒載完時隔多久再試
+constexpr ULONGLONG prebuild_retry_ms = 10000;
+// 標頭最後一次來問之後停多久才繼續先做（使用者還在點的時候不做）
+constexpr ULONGLONG prebuild_idle_ms = 5000;
+// 先做的每一首之間停一下（只有真的讀了原圖的；做過的直接下一首）
+constexpr ULONGLONG prebuild_gap_ms = 20;
+#endif
 
 // fb2k 的封面設定（Preferences → Display → Album art；2.x 存在 configStore，任何執行緒都能讀）。
 // 正面封面的外部檔名規則用 \r\n 分隔；預設值沒存進設定時讀到空字串（推測預設規則都在音檔同一個資料夾）
@@ -1002,7 +1028,15 @@ struct Job {
     metadb_handle_ptr track;
     std::string key;
     size_t tier{};
+    // 閒置時先做的（不是標頭正在等的）：只存硬碟，不進記憶體、不記確認紀錄
+    bool prebuild{};
 };
+
+// run_job 的結果（閒置時先做的統計用）
+enum class Outcome { cached, made, none, error, aborted };
+
+// 背景執行緒這一輪要做什麼
+enum class WorkerTask { job, flush, maintain, group, prebuild };
 
 std::deque<Job> queue;
 // 正在做的（key, tier）
@@ -1020,6 +1054,42 @@ std::array<std::unique_ptr<abort_callback_impl>, worker_count> aborts;
 std::atomic<int> last_tier{-1};
 // 已經排了一個「先準備」到主執行緒、還沒輪到
 std::atomic<bool> prefetch_queued{};
+
+#ifdef NOCTURNE_HEADER_PREBUILD
+// ---- 閒置時先做（受 state_mutex 保護）----
+// 等著先做的歌（每個資料夾一首，照路徑排）
+std::deque<metadb_handle_ptr> prebuild_items;
+// 從主執行緒拿到、還沒分組的歌（整份媒體庫，或之後媒體庫新加的）
+std::deque<std::shared_ptr<metadb_handle_list>> prebuild_lists;
+// 什麼時候去拿媒體庫清單（0＝還沒排；標頭第一次來問時排）
+ULONGLONG prebuild_list_due{};
+// 已經請主執行緒去拿了（拿到之後也一直是 true，之後的新歌走媒體庫通知）
+bool prebuild_list_requested{};
+// 整份媒體庫拿到了：之後媒體庫通知的新歌才收（之前的都在整份裡）
+bool prebuild_library_seen{};
+// 有一條背景執行緒正在分組或先做（一次只做一件）
+bool prebuild_busy{};
+// 正在先做一首（中止旗標只對這個有意義）
+bool prebuild_job_running{};
+// 標頭最後一次來問的時間；先做的下一首最早什麼時候開始
+ULONGLONG last_demand{};
+ULONGLONG prebuild_next_at{};
+// 先做用的中止旗標：使用者有要求時舉起，讓正在讀原圖的那首停下來（第一次有工作時建，跟 aborts 一起）
+std::unique_ptr<abort_callback_impl> prebuild_abort;
+
+// 這一輪的統計，做完印到 Console
+struct PrebuildStats {
+    size_t library{};
+    size_t folders{};
+    size_t made{};
+    size_t cached{};
+    size_t none{};
+    size_t error{};
+    size_t aborted{};
+    ULONGLONG started{};
+};
+PrebuildStats prebuild_stats;
+#endif
 
 std::string make_key(const metadb_handle_ptr& track)
 {
@@ -1062,6 +1132,12 @@ void record_locked(const std::string& key, Kind kind, uint64_t fingerprint)
 // 記憶體或硬碟已經有這張原圖這一檔的縮圖：記成確認過，傳回 true
 bool finish_from_cache(const Job& job, uint64_t fingerprint)
 {
+    // 閒置時先做的：硬碟上有就好，不讀進記憶體（記憶體那 100 張留給使用者正在看的），也不算「用到」
+    if (job.prebuild) {
+        std::scoped_lock lock(disk_mutex);
+        return disk.usable && disk.thumbs.contains({fingerprint, job.tier});
+    }
+
     bool in_memory{};
     {
         std::scoped_lock lock(state_mutex);
@@ -1085,8 +1161,16 @@ bool finish_from_cache(const Job& job, uint64_t fingerprint)
     return true;
 }
 
-void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
+Outcome run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
 {
+    // 確認紀錄只給標頭正在等的；閒置時先做的不記（不然一直把使用者剛點的擠掉）
+    const auto record = [&job](Kind kind, uint64_t fingerprint) {
+        if (job.prebuild)
+            return;
+        std::scoped_lock lock(state_mutex);
+        record_locked(job.key, kind, fingerprint);
+    };
+
     // 第一層：資料夾跟上次 open 之前一樣，就用記下的指紋，不 open
     const auto config = read_art_config();
     note_config(config.hash);
@@ -1095,7 +1179,7 @@ void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
         state = folder_state(job.track->get_path(), config.hash);
     if (state) {
         if (const auto fingerprint = match_folder(job.key, *state); fingerprint && finish_from_cache(job, *fingerprint))
-            return;
+            return Outcome::cached;
     }
 
     album_art_data_ptr data;
@@ -1106,27 +1190,26 @@ void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
         if (!instance->query(album_art_ids::cover_front, data, abort))
             data.release();
     } catch (const exception_aborted&) {
-        return;
+        return Outcome::aborted;
     } catch (const exception_album_art_not_found&) {
         data.release();
     } catch (...) {
-        std::scoped_lock lock(state_mutex);
-        record_locked(job.key, Kind::error, 0);
-        return;
+        record(Kind::error, 0);
+        return Outcome::error;
     }
 
     if (!data.is_valid() || data->get_size() == 0) {
-        std::scoped_lock lock(state_mutex);
-        record_locked(job.key, Kind::none, 0);
-        return;
+        record(Kind::none, 0);
+        return Outcome::none;
     }
 
     const auto fingerprint = sample_fingerprint(data->get_ptr(), data->get_size());
     {
         std::scoped_lock lock(state_mutex);
         if (bad_images.contains(fingerprint)) {
-            record_locked(job.key, Kind::error, fingerprint);
-            return;
+            if (!job.prebuild)
+                record_locked(job.key, Kind::error, fingerprint);
+            return Outcome::error;
         }
     }
 
@@ -1134,7 +1217,7 @@ void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
     if (finish_from_cache(job, fingerprint)) {
         if (state)
             remember_folder(job.key, *state, fingerprint);
-        return;
+        return Outcome::cached;
     }
 
     std::optional<Encoded> image;
@@ -1146,12 +1229,13 @@ void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
     if (!image) {
         std::scoped_lock lock(state_mutex);
         bad_images.insert(fingerprint);
-        record_locked(job.key, Kind::error, fingerprint);
-        return;
+        if (!job.prebuild)
+            record_locked(job.key, Kind::error, fingerprint);
+        return Outcome::error;
     }
 
-    // 先交給欄位，再存硬碟
-    {
+    // 先交給欄位，再存硬碟（閒置時先做的只存硬碟）
+    if (!job.prebuild) {
         auto answer = std::make_shared<const std::string>(make_answer(fingerprint, *image));
         std::scoped_lock lock(state_mutex);
         add_thumb_locked(fingerprint, job.tier, std::move(answer));
@@ -1160,7 +1244,198 @@ void run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abort)
     store_disk_thumb(fingerprint, job.tier, *image);
     if (state)
         remember_folder(job.key, *state, fingerprint);
+    return Outcome::made;
 }
+
+#ifdef NOCTURNE_HEADER_PREBUILD
+// ---- 閒置時先做 ----
+
+// 標頭來問、或清單一變要先準備：記下時間（停 prebuild_idle_ms 才繼續先做），正在讀原圖的那首中止
+void note_demand_locked()
+{
+    last_demand = GetTickCount64();
+    if (prebuild_job_running && prebuild_abort)
+        prebuild_abort->abort();
+}
+
+// 主執行緒：拿整份媒體庫交給背景分組（媒體庫清單只能在主執行緒拿）。還沒載完就晚點再試
+void collect_library()
+{
+    if (core_api::is_shutting_down())
+        return;
+    const auto api = library_manager_v4::get();
+    {
+        std::scoped_lock lock(state_mutex);
+        if (stopping)
+            return;
+        if (!api->is_initialized()) {
+            prebuild_list_requested = false;
+            prebuild_list_due = GetTickCount64() + prebuild_retry_ms;
+        } else {
+            auto items = std::make_shared<metadb_handle_list>();
+            api->get_all_items(*items);
+            prebuild_library_seen = true;
+            prebuild_stats.library += items->get_count();
+            prebuild_lists.push_back(std::move(items));
+        }
+    }
+    wake.notify_all();
+}
+
+// 背景：每個資料夾挑路徑排最前面的一首（同一個檔取子曲目最小的），再照路徑排。只收本機檔案
+std::deque<metadb_handle_ptr> group_by_folder(const metadb_handle_list& items)
+{
+    struct Pick {
+        std::string path;
+        metadb_handle_ptr track;
+    };
+    std::unordered_map<std::string, Pick> folders;
+    const auto count = items.get_count();
+    for (size_t index = 0; index < count; ++index) {
+        if (index % 4096 == 0 && core_api::is_shutting_down())
+            return {};
+        const auto& track = items[index];
+        const char* path = track->get_path();
+        if (_strnicmp(path, "file://", 7) != 0)
+            continue;
+        const std::string_view view(path);
+        const auto slash = view.find_last_of("\\/");
+        if (slash == std::string_view::npos)
+            continue;
+        auto [it, inserted] = folders.try_emplace(std::string(view.substr(0, slash)), Pick{path, track});
+        if (inserted)
+            continue;
+        const auto order = metadb::path_compare(path, it->second.path.c_str());
+        if (order < 0 || (order == 0 && track->get_subsong_index() < it->second.track->get_subsong_index()))
+            it->second = Pick{path, track};
+    }
+
+    std::vector<Pick> picks;
+    picks.reserve(folders.size());
+    for (auto& item : folders)
+        picks.push_back(std::move(item.second));
+    std::ranges::sort(
+        picks, [](const Pick& a, const Pick& b) { return metadb::path_compare(a.path.c_str(), b.path.c_str()) < 0; });
+
+    std::deque<metadb_handle_ptr> result;
+    for (auto& pick : picks)
+        result.push_back(std::move(pick.track));
+    return result;
+}
+
+// 背景執行緒閒著時（拿著 state_mutex）：看要不要去拿媒體庫、分組、先做下一首。
+// 要做事就填好 task／job／list 傳回 true；要等的話把最早該醒來的時間放進 wake_at
+bool prebuild_step_locked(ULONGLONG now, WorkerTask& task, Job& job, std::shared_ptr<metadb_handle_list>& list,
+    std::optional<ULONGLONG>& wake_at)
+{
+    const auto wake_by = [&wake_at](ULONGLONG at) { wake_at = wake_at ? std::min(*wake_at, at) : at; };
+
+    if (!prebuild_list_requested && prebuild_list_due) {
+        if (now >= prebuild_list_due) {
+            prebuild_list_requested = true;
+            fb2k::inMainThread([] { collect_library(); });
+        } else {
+            wake_by(prebuild_list_due);
+        }
+    }
+    if (prebuild_busy)
+        return false;
+
+    if (!prebuild_lists.empty()) {
+        list = std::move(prebuild_lists.front());
+        prebuild_lists.pop_front();
+        prebuild_busy = true;
+        task = WorkerTask::group;
+        return true;
+    }
+
+    // 標頭正在等的工作在跑時不做（它做完那條執行緒會回來看）
+    const auto tier = last_tier.load();
+    if (prebuild_items.empty() || !running.empty() || tier < 0)
+        return false;
+    const auto ready = std::max(last_demand + prebuild_idle_ms, prebuild_next_at);
+    if (now < ready) {
+        wake_by(ready);
+        return false;
+    }
+
+    auto track = std::move(prebuild_items.front());
+    prebuild_items.pop_front();
+    auto key = make_key(track);
+    job = Job{std::move(track), std::move(key), static_cast<size_t>(tier), true};
+    prebuild_busy = true;
+    prebuild_job_running = true;
+    if (prebuild_abort)
+        prebuild_abort->reset();
+    task = WorkerTask::prebuild;
+    return true;
+}
+
+// 分組完排進佇列
+void finish_group(std::deque<metadb_handle_ptr> picked)
+{
+    size_t folders{};
+    {
+        std::scoped_lock lock(state_mutex);
+        prebuild_busy = false;
+        if (!stopping) {
+            if (!prebuild_stats.started)
+                prebuild_stats.started = GetTickCount64();
+            folders = picked.size();
+            prebuild_stats.folders += folders;
+            for (auto& track : picked)
+                prebuild_items.push_back(std::move(track));
+        }
+    }
+    console::print(fmt::format("[Nocturne] header art prebuild: {} folders queued", folders).c_str());
+    wake.notify_all();
+}
+
+// 先做完一首：記統計；被中止的放回最前面晚點重做；全部做完印一行
+void finish_prebuild(Job& job, Outcome outcome)
+{
+    std::optional<PrebuildStats> done;
+    {
+        std::scoped_lock lock(state_mutex);
+        prebuild_busy = false;
+        prebuild_job_running = false;
+        // 做過的（第一層就結束、只列了資料夾）不用停，每次開 fb2k 整份重排時很快跑完；真的讀了原圖的才停一下
+        prebuild_next_at = outcome == Outcome::cached ? 0 : GetTickCount64() + prebuild_gap_ms;
+        if (stopping)
+            return;
+        switch (outcome) {
+        case Outcome::cached:
+            ++prebuild_stats.cached;
+            break;
+        case Outcome::made:
+            ++prebuild_stats.made;
+            break;
+        case Outcome::none:
+            ++prebuild_stats.none;
+            break;
+        case Outcome::error:
+            ++prebuild_stats.error;
+            break;
+        case Outcome::aborted:
+            ++prebuild_stats.aborted;
+            prebuild_items.push_front(std::move(job.track));
+            break;
+        }
+        if (prebuild_items.empty() && prebuild_lists.empty() && prebuild_stats.started) {
+            done = prebuild_stats;
+            prebuild_stats = {};
+        }
+    }
+    if (done) {
+        console::print(fmt::format("[Nocturne] header art prebuild done: library {}, folders {}, made {}, cached {}, "
+                                   "none {}, error {}, aborted {}, {:.1f} s",
+            done->library, done->folders, done->made, done->cached, done->none, done->error, done->aborted,
+            (GetTickCount64() - done->started) / 1000.0)
+                .c_str());
+    }
+    wake.notify_all();
+}
+#endif
 
 void worker_main(size_t index)
 {
@@ -1184,7 +1459,8 @@ void worker_main(size_t index)
 
     for (;;) {
         Job job;
-        enum class Idle { none, flush, maintain } idle{};
+        auto task = WorkerTask::job;
+        std::shared_ptr<metadb_handle_list> list;
         {
             std::unique_lock lock(state_mutex);
             for (;;) {
@@ -1194,37 +1470,58 @@ void worker_main(size_t index)
                     break;
                 // 對照表的存檔、整理只給第一條做，兩條不會同時寫；有工作時先做工作
                 if (index == 0 && maintenance_wanted.exchange(false)) {
-                    idle = Idle::maintain;
+                    task = WorkerTask::maintain;
                     break;
                 }
-                const auto dirty = index == 0 ? index_dirty_at.load() : 0;
-                if (!dirty) {
+                const auto now = GetTickCount64();
+                std::optional<ULONGLONG> wake_at;
+#ifdef NOCTURNE_HEADER_PREBUILD
+                if (prebuild_step_locked(now, task, job, list, wake_at))
+                    break;
+#endif
+                if (const auto dirty = index == 0 ? index_dirty_at.load() : 0) {
+                    const auto due = dirty + flush_delay_ms;
+                    if (now >= due) {
+                        task = WorkerTask::flush;
+                        break;
+                    }
+                    wake_at = wake_at ? std::min(*wake_at, due) : due;
+                }
+                if (!wake_at) {
                     wake.wait(lock);
                     continue;
                 }
-                const auto due = dirty + flush_delay_ms;
-                const auto now = GetTickCount64();
-                if (now >= due) {
-                    idle = Idle::flush;
-                    break;
-                }
-                wake.wait_for(lock, std::chrono::milliseconds(due - now));
+                wake.wait_for(lock, std::chrono::milliseconds(*wake_at - now));
             }
-            if (idle == Idle::none) {
+            if (task == WorkerTask::job) {
                 job = std::move(queue.front());
                 queue.pop_front();
                 running.emplace_back(job.key, job.tier);
             }
         }
 
-        if (idle == Idle::maintain) {
+        if (task == WorkerTask::maintain) {
             maintain_disk();
             continue;
         }
-        if (idle == Idle::flush) {
+        if (task == WorkerTask::flush) {
             flush_index();
             continue;
         }
+#ifdef NOCTURNE_HEADER_PREBUILD
+        if (task == WorkerTask::group) {
+            finish_group(group_by_folder(*list));
+            continue;
+        }
+        if (task == WorkerTask::prebuild) {
+            // 背景模式：CPU、讀檔、記憶體的優先度都降到最低，不跟播放和使用者正在等的那張搶
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            const auto outcome = factory ? run_job(job, factory.get(), *prebuild_abort) : Outcome::error;
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            finish_prebuild(job, outcome);
+            continue;
+        }
+#endif
 
         if (factory) {
             run_job(job, factory.get(), *aborts[index]);
@@ -1244,6 +1541,9 @@ void enqueue_locked(Job job)
 {
     if (stopping || core_api::is_shutting_down())
         return;
+#ifdef NOCTURNE_HEADER_PREBUILD
+    note_demand_locked();
+#endif
     // 同一首同一檔正在做：不重複排，做完欄位就拿得到
     if (std::ranges::find(running, std::pair{job.key, job.tier}) != running.end())
         return;
@@ -1251,6 +1551,9 @@ void enqueue_locked(Job job)
     queue.clear();
     queue.push_back(std::move(job));
     if (workers.empty()) {
+#ifdef NOCTURNE_HEADER_PREBUILD
+        prebuild_abort = std::make_unique<abort_callback_impl>();
+#endif
         for (size_t i = 0; i < worker_count; ++i) {
             aborts[i] = std::make_unique<abort_callback_impl>();
             workers.emplace_back(worker_main, i);
@@ -1344,6 +1647,27 @@ public:
     }
 };
 
+#ifdef NOCTURNE_HEADER_PREBUILD
+// 媒體庫加了歌（fb2k 開著時補下載、搬進曲庫）：整份媒體庫拿過之後，新的歌也排進閒置時先做。只在主執行緒
+class LibraryCallback : public library_callback_dynamic_impl_base {
+public:
+    void on_items_added(metadb_handle_list_cref items) override
+    {
+        {
+            std::scoped_lock lock(state_mutex);
+            if (stopping || !prebuild_library_seen)
+                return;
+            auto list = std::make_shared<metadb_handle_list>();
+            list->add_items(items);
+            prebuild_lists.push_back(std::move(list));
+        }
+        wake.notify_all();
+    }
+};
+
+std::unique_ptr<LibraryCallback> library_callback;
+#endif
+
 std::unique_ptr<PlaylistCallback> playlist_callback;
 std::unique_ptr<MetadbIoCallback> metadb_callback;
 
@@ -1353,12 +1677,18 @@ public:
     {
         playlist_callback = std::make_unique<PlaylistCallback>();
         metadb_callback = std::make_unique<MetadbIoCallback>();
+#ifdef NOCTURNE_HEADER_PREBUILD
+        library_callback = std::make_unique<LibraryCallback>();
+#endif
     }
 
     void on_quit() override
     {
         playlist_callback.reset();
         metadb_callback.reset();
+#ifdef NOCTURNE_HEADER_PREBUILD
+        library_callback.reset();
+#endif
 
         std::vector<std::thread> joining;
         {
@@ -1369,6 +1699,12 @@ public:
                 if (abort)
                     abort->abort();
             }
+#ifdef NOCTURNE_HEADER_PREBUILD
+            prebuild_items.clear();
+            prebuild_lists.clear();
+            if (prebuild_abort)
+                prebuild_abort->abort();
+#endif
             joining.swap(workers);
         }
         wake.notify_all();
@@ -1397,6 +1733,14 @@ std::string field_text(size_t tier, const metadb_handle_ptr& track)
     auto key = make_key(track);
 
     std::scoped_lock lock(state_mutex);
+#ifdef NOCTURNE_HEADER_PREBUILD
+    // 標頭在用：先做的停一下；第一次來問時排好什麼時候去拿媒體庫清單
+    note_demand_locked();
+    if (!prebuild_list_requested && !prebuild_list_due) {
+        prebuild_list_due = GetTickCount64() + prebuild_start_delay_ms;
+        wake.notify_all();
+    }
+#endif
     if (const auto it = records.find(key); it != records.end() && GetTickCount64() - it->second.confirmed <= fresh_ms) {
         const auto& record = it->second;
         if (record.kind == Kind::none)
