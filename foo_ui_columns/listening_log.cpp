@@ -695,7 +695,8 @@ std::optional<double> json_number(std::string_view line, std::string_view key)
 // 這裡在兩個時機自動把紀錄裡的舊路徑換成新路徑：
 // - fb2k 啟動時：紀錄裡的路徑不在媒體庫、磁碟上也找不到，就到整個媒體庫找新位置（處理 fb2k 關著時搬的檔）。
 // - 執行中：媒體庫移除了有紀錄的歌、又有新檔加進來（檔案總管搬檔，fb2k 看到的就是移除＋新增），停 3 秒沒有新變動再比對。
-//   待接的紀錄留 5 分鐘、新加的候選留 10 分鐘；啟動時沒接的待接留 10 分鐘，等 fb2k 啟動後重新掃描到的新檔。
+//   待接的紀錄留 5 分鐘、新加的候選留 10 分鐘；啟動時沒接的待接留 10 分鐘，等 fb2k 啟動後重新掃描到的新檔
+//   （啟動那輪比完之前就加進來的新檔也先收著，比完馬上一起比）。
 // 怎麼判斷是同一首（照 2026-11-24 主環境 97 個斷掉的路徑實測訂的，2026-12-14 整批搬移接錯 89 個路徑後改，
 // docs\計畫書\聆聽紀錄與紀錄頁\搬檔接回不再接錯計畫書.md）：
 // 1. 檔名一樣（不分大小寫）、子音軌一樣、歌長差 1 秒內，候選自己沒有任何紀錄。
@@ -1433,8 +1434,11 @@ class ListeningRelinkCallback : public library_callback {
 public:
     void on_items_added(metadb_handle_list_cref items) override
     {
-        // 一次加幾萬首是重建媒體庫，不是搬家
-        if (!relink_ready || items.get_count() == 0 || items.get_count() > 20000)
+        // 一次加幾萬首是重建媒體庫，不是搬家。
+        // 啟動那輪還沒比完（relink_ready 之前）加進來的也收著：fb2k 關著時搬的檔，重新掃描常在這之前就加進來
+        // （2026-12-14 219 實測，丟掉的話要等下次開機才接得回，中間聽完一次新路徑就有紀錄、再也接不回）；
+        // 比對等啟動那輪比完再排（relink_at_startup 最後）
+        if (items.get_count() == 0 || items.get_count() > 20000)
             return;
         static const auto script = candidate_script();
         // 候選留得比待接的紀錄久（待接 5 分鐘、啟動時沒接的 10 分鐘）：低把握的配對在待接快到期時才接，那時候選還要在
@@ -1443,7 +1447,7 @@ public:
             recent_added.emplace_back(expires, make_candidate(items[index], script));
         if (recent_added.size() > 20000)
             recent_added.erase(recent_added.begin(), recent_added.begin() + (recent_added.size() - 20000));
-        if (!pending_orphans.empty())
+        if (relink_ready && !pending_orphans.empty())
             schedule_live_relink();
     }
 
@@ -1549,6 +1553,9 @@ void relink_at_startup(const std::shared_ptr<metadb_handle_list>& items)
             console::print(fmt::format("Nocturne: {} track(s) in listening history are missing and could not be relinked",
                 pending_orphans.size()).c_str());
         relink_ready = true;
+        // 啟動那輪比完之前已經加進來的新檔（on_items_added 先收著的），現在一起比
+        if (!pending_orphans.empty() && !recent_added.empty())
+            schedule_live_relink();
     });
 }
 
