@@ -49,7 +49,9 @@
 // 閒置時先做（只有個人版、開發版 219，見上面 NOCTURNE_HEADER_PREBUILD）：標頭第一次來問之後過一陣子，跟主執行緒拿媒體庫清單，
 // 每個資料夾挑路徑排最前面的一首，使用者停下來時一首一首照上面的順序做，縮好的只存硬碟（記憶體那 100 張留給正在看的）。
 // 做的時候執行緒進背景模式（CPU 和讀檔的優先度都降到最低）；使用者一有要求就中止正在讀原圖的那首，晚點重做。
-// 做過的歌在第一層就結束，所以每次開 fb2k 都整份重排，只有新加的歌、換過的封面真的會讀原圖
+// 做過的歌在第一層就結束，所以每次開 fb2k 都整份重排，只有新加的歌、換過的封面真的會讀原圖。
+// 這兩個版本的第一層也記「沒封面」（2026-12-15）：沒封面的資料夾沒變就不再 open，不然主環境每次開機要多花約 115 秒重找
+// 3,370 個沒封面的資料夾（第二次開機 125.5 秒，實測）
 
 namespace cui::header_thumb {
 
@@ -598,19 +600,27 @@ std::optional<uint64_t> folder_state(const char* path, uint64_t config)
 //
 // profile\nocturne-header-art 底下：
 // - 縮圖檔「指紋16位_短邊.jpg|png」（例如 0123456789abcdef_400.jpg）
-// - 對照表 index.txt，第一行「nocturne-header-art、格式版本、封面設定的雜湊」，之後兩種行，欄位用 tab 隔開：
+// - 對照表 index.txt，第一行「nocturne-header-art、格式版本、封面設定的雜湊」，之後幾種行，欄位用 tab 隔開：
 //   「T 資料夾狀態 指紋 音檔」：第一層，音檔是「路徑|子曲目」，放在最後（只記 file:// 的路徑，Windows 檔名沒有 tab）
 //   「F 指紋 檔 是否PNG 位元組 寬 高 最後用到」：第二層。記寬高，命中時不用再讀圖頭
-//   封面設定的雜湊對不上（改過封面設定）就丟掉所有 T 行；F 行照指紋找，照樣能用
+//   「N 資料夾狀態 音檔」：第一層的「沒封面」（只有閒置時先做的版本會寫、會讀；其他版本和舊版讀到不認得的行就略過）
+//   封面設定的雜湊對不上（改過封面設定）就丟掉所有 T、N 行；F 行照指紋找，照樣能用
 // - 對照表在背景讀進記憶體；變動停 flush_delay_ms 之後合併成一次寫，關 fb2k 時再寫一次
 // - 縮圖檔超過 disk_max_bytes 就把最久沒用到的刪到 disk_trim_bytes；「用到」記在對照表裡，不改檔案時間
 // - 載入後閒下來時，把不在表上的縮圖檔、留下來的 .tmp 刪掉（只刪這次開 fb2k 之前的檔，正在寫的不會被刪）
-// - 沒封面、解不開的不記（沒封面照 11/18 的設計每次都重找）
+// - 沒封面：閒置時先做的版本記成 N 行，資料夾狀態沒變就不再 open（2026-12-15，計畫書 Step 8；原本照 11/18 的設計每次重找，
+//   那時記封面的是標頭網頁、看不出補了封面。加封面檔、嵌進第一首、改標籤、改封面設定都會改到資料夾狀態，照樣會重找）。
+//   N 行沒有縮圖可以修剪，整份媒體庫那輪先做完時，把這次開 fb2k 一直沒碰過的丟掉（資料夾搬走、刪掉了）
+// - 解不開的不記（重開 fb2k 前記在 bad_images）；其他版本沒封面也不記，每次重找
 // - 怎麼清：fb2k 關著時刪掉整個資料夾，下次開會重建
 
 struct FolderMatch {
     uint64_t state{};
     uint64_t fingerprint{};
+    // 沒封面（N 行）：fb2k 照封面設定找不到，fingerprint 不用。只有閒置時先做的版本會設
+    bool no_art{};
+    // 這次開 fb2k 之後第一層對上過、或剛記的（只在記憶體）：整份媒體庫那輪先做完時，沒碰過的 N 行丟掉
+    bool touched{};
 };
 
 struct DiskThumb {
@@ -705,6 +715,13 @@ void parse_index_locked(std::string_view text, uint64_t config)
             if (keep_folders && parse_number(fields[1], match.state, 16)
                 && parse_number(fields[2], match.fingerprint, 16) && !fields[3].empty())
                 disk.folders[std::string(fields[3])] = match;
+#ifdef NOCTURNE_HEADER_PREBUILD
+        } else if (fields.size() == 3 && fields[0] == "N") {
+            FolderMatch match;
+            match.no_art = true;
+            if (keep_folders && parse_number(fields[1], match.state, 16) && !fields[2].empty())
+                disk.folders[std::string(fields[2])] = match;
+#endif
         } else if (fields.size() == 8 && fields[0] == "F") {
             uint64_t fingerprint{};
             size_t tier{};
@@ -732,9 +749,13 @@ std::string serialize_index_locked()
     for (const auto& [key, thumb] : disk.thumbs)
         fmt::format_to(std::back_inserter(text), "F\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\n", key.first, key.second,
             thumb.png ? 1 : 0, thumb.bytes, thumb.width, thumb.height, thumb.last_used);
-    for (const auto& [track, match] : disk.folders)
-        fmt::format_to(
-            std::back_inserter(text), "T\t{:016x}\t{:016x}\t{}\n", match.state, match.fingerprint, track);
+    for (const auto& [track, match] : disk.folders) {
+        if (match.no_art)
+            fmt::format_to(std::back_inserter(text), "N\t{:016x}\t{}\n", match.state, track);
+        else
+            fmt::format_to(
+                std::back_inserter(text), "T\t{:016x}\t{:016x}\t{}\n", match.state, match.fingerprint, track);
+    }
     return text;
 }
 
@@ -748,13 +769,14 @@ void mark_index_dirty()
     }
 }
 
-// T 行指的指紋一張縮圖都沒有了，留著也省不了 open，丟掉
+// T 行指的指紋一張縮圖都沒有了，留著也省不了 open，丟掉（N 行沒有縮圖，不在這裡丟）
 void prune_folders_locked()
 {
     std::unordered_set<uint64_t> fingerprints;
     for (const auto& item : disk.thumbs)
         fingerprints.insert(item.first.first);
-    std::erase_if(disk.folders, [&](const auto& item) { return !fingerprints.contains(item.second.fingerprint); });
+    std::erase_if(disk.folders,
+        [&](const auto& item) { return !item.second.no_art && !fingerprints.contains(item.second.fingerprint); });
 }
 
 // 超過上限：最久沒用到的先從表上拿掉，傳回要刪的檔名（出了鎖再刪）
@@ -906,13 +928,15 @@ void note_config(uint64_t config)
     mark_index_dirty();
 }
 
-std::optional<uint64_t> match_folder(const std::string& track, uint64_t state)
+// 第一層：這首記的資料夾狀態跟現在一樣，傳回記下的那筆（有封面的指紋，或「沒封面」）
+std::optional<FolderMatch> match_folder(const std::string& track, uint64_t state)
 {
     std::scoped_lock lock(disk_mutex);
     const auto it = disk.folders.find(track);
     if (it == disk.folders.end() || it->second.state != state)
         return {};
-    return it->second.fingerprint;
+    it->second.touched = true;
+    return it->second;
 }
 
 void remember_folder(const std::string& track, uint64_t state, uint64_t fingerprint)
@@ -922,12 +946,45 @@ void remember_folder(const std::string& track, uint64_t state, uint64_t fingerpr
         if (!disk.usable)
             return;
         auto& match = disk.folders[track];
-        if (match.state == state && match.fingerprint == fingerprint)
+        if (!match.no_art && match.state == state && match.fingerprint == fingerprint)
             return;
         match = FolderMatch{state, fingerprint};
     }
     mark_index_dirty();
 }
+
+#ifdef NOCTURNE_HEADER_PREBUILD
+// 沒封面也記下這次的資料夾狀態（N 行）：狀態沒變就不再 open（計畫書 Step 8）
+void remember_no_art(const std::string& track, uint64_t state)
+{
+    {
+        std::scoped_lock lock(disk_mutex);
+        if (!disk.usable)
+            return;
+        auto& match = disk.folders[track];
+        match.touched = true;
+        if (match.no_art && match.state == state)
+            return;
+        match = FolderMatch{state, 0, true, true};
+    }
+    mark_index_dirty();
+}
+
+// 整份媒體庫那輪先做完：這次開 fb2k 一直沒碰過的 N 行丟掉（資料夾搬走、刪掉了，留著只會越積越多）。傳回丟了幾行
+size_t drop_untouched_no_art()
+{
+    size_t dropped{};
+    {
+        std::scoped_lock lock(disk_mutex);
+        if (!disk.usable)
+            return 0;
+        dropped = std::erase_if(disk.folders, [](const auto& item) { return item.second.no_art && !item.second.touched; });
+    }
+    if (dropped)
+        mark_index_dirty();
+    return dropped;
+}
+#endif
 
 void touch_disk_thumb(uint64_t fingerprint, size_t tier)
 {
@@ -1032,8 +1089,8 @@ struct Job {
     bool prebuild{};
 };
 
-// run_job 的結果（閒置時先做的統計用）
-enum class Outcome { cached, made, none, error, aborted };
+// run_job 的結果（閒置時先做的統計用）。known_none：第一層對上記下的「沒封面」，沒 open（只有閒置時先做的版本）
+enum class Outcome { cached, made, none, known_none, error, aborted };
 
 // 背景執行緒這一輪要做什麼
 enum class WorkerTask { job, flush, maintain, group, prebuild };
@@ -1084,6 +1141,7 @@ struct PrebuildStats {
     size_t made{};
     size_t cached{};
     size_t none{};
+    size_t known_none{};
     size_t error{};
     size_t aborted{};
     ULONGLONG started{};
@@ -1178,8 +1236,17 @@ Outcome run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abo
     if (config.same_folder)
         state = folder_state(job.track->get_path(), config.hash);
     if (state) {
-        if (const auto fingerprint = match_folder(job.key, *state); fingerprint && finish_from_cache(job, *fingerprint))
-            return Outcome::cached;
+        if (const auto match = match_folder(job.key, *state)) {
+#ifdef NOCTURNE_HEADER_PREBUILD
+            // 上次 open 時沒封面、資料夾之後沒變：照樣沒封面，不 open
+            if (match->no_art) {
+                record(Kind::none, 0);
+                return Outcome::known_none;
+            }
+#endif
+            if (finish_from_cache(job, match->fingerprint))
+                return Outcome::cached;
+        }
     }
 
     album_art_data_ptr data;
@@ -1200,6 +1267,10 @@ Outcome run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abo
 
     if (!data.is_valid() || data->get_size() == 0) {
         record(Kind::none, 0);
+#ifdef NOCTURNE_HEADER_PREBUILD
+        if (state)
+            remember_no_art(job.key, *state);
+#endif
         return Outcome::none;
     }
 
@@ -1399,8 +1470,9 @@ void finish_prebuild(Job& job, Outcome outcome)
         std::scoped_lock lock(state_mutex);
         prebuild_busy = false;
         prebuild_job_running = false;
-        // 做過的（第一層就結束、只列了資料夾）不用停，每次開 fb2k 整份重排時很快跑完；真的讀了原圖的才停一下
-        prebuild_next_at = outcome == Outcome::cached ? 0 : GetTickCount64() + prebuild_gap_ms;
+        // 做過的（第一層就結束、只列了資料夾）不用停，每次開 fb2k 整份重排時很快跑完；真的 open 過的才停一下
+        prebuild_next_at
+            = outcome == Outcome::cached || outcome == Outcome::known_none ? 0 : GetTickCount64() + prebuild_gap_ms;
         if (stopping)
             return;
         switch (outcome) {
@@ -1412,6 +1484,9 @@ void finish_prebuild(Job& job, Outcome outcome)
             break;
         case Outcome::none:
             ++prebuild_stats.none;
+            break;
+        case Outcome::known_none:
+            ++prebuild_stats.known_none;
             break;
         case Outcome::error:
             ++prebuild_stats.error;
@@ -1427,10 +1502,13 @@ void finish_prebuild(Job& job, Outcome outcome)
         }
     }
     if (done) {
+        const auto seconds = (GetTickCount64() - done->started) / 1000.0;
+        // 這輪有整份媒體庫（library 只在拿整份時加）才清；媒體庫加歌的那幾輪只做新歌，其他的都沒碰到
+        const auto dropped = done->library ? drop_untouched_no_art() : size_t{};
         console::print(fmt::format("[Nocturne] header art prebuild done: library {}, folders {}, made {}, cached {}, "
-                                   "none {}, error {}, aborted {}, {:.1f} s",
-            done->library, done->folders, done->made, done->cached, done->none, done->error, done->aborted,
-            (GetTickCount64() - done->started) / 1000.0)
+                                   "none {}, known none {}, error {}, aborted {}, stale none dropped {}, {:.1f} s",
+            done->library, done->folders, done->made, done->cached, done->none, done->known_none, done->error,
+            done->aborted, dropped, seconds)
                 .c_str());
     }
     wake.notify_all();
