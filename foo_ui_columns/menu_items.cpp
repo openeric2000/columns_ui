@@ -920,6 +920,8 @@ void start_refresh()
     auto items = std::make_shared<metadb_handle_list>();
     library_manager::get()->get_all_items(*items);
     std::thread([items] {
+        // 不急：開機時第一次算剛好碰上 Album list 平行建樹（CPU 全滿），讓建樹先用（2026-12-16，見 listening_log.cpp 的 on_library_ready）
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         std::vector<uint32_t> counts;
         counts.reserve(items->get_count());
         for (size_t index = 0; index < items->get_count(); ++index) {

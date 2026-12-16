@@ -1981,6 +1981,7 @@ void save_library_info()
             root = candidate;
         }
     std::thread([items, root = std::move(root)] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // 見 on_library_ready
         const auto dirs = count_library_dirs(*items);
         if (!dirs)
             return;
@@ -2009,6 +2010,7 @@ void save_library_tracks()
     library_manager::get()->get_all_items(*items);
 
     std::thread([items] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // 見 on_library_ready
         titleformat_object::ptr meta_script;
         // 欄位之間用 $char(1) 分開：歌名、藝人裡不會有這個字元
         titleformat_compiler::get()->compile_safe(meta_script, "[%title%]$char(1)[%artist%]$char(1)%length_seconds%");
@@ -2659,6 +2661,7 @@ void save_baseline_and_load()
     if (std::filesystem::exists(final_path, ignored)) {
         // 先接回搬走的檔再讀次數表，讀到的就是新路徑
         std::thread([items] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // 見 on_library_ready
             relink_at_startup(items);
             merge_laptop();
             load_counts();
@@ -2671,6 +2674,7 @@ void save_baseline_and_load()
     const auto switch_ms = now_unix_ms();
 
     std::thread([items, switch_ms, final_path] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // 見 on_library_ready
         titleformat_object::ptr script;
         titleformat_compiler::get()->compile_safe(script, "[%play_count%]$char(1)[%last_played%]");
         std::string text = fmt::format("{{\"switch\":{},\"source\":\"foo_playcount\"}}\n", switch_ms);
@@ -2708,6 +2712,9 @@ void save_baseline_and_load()
     }).detach();
 }
 
+// 媒體庫載入完成時開的背景工作（library.js、library-tracks.js、搬檔接回＋次數表）優先權都降一級（2026-12-16，
+// 開機時主執行緒讓路給標頭網頁計畫書「帶符號 wpr」那節）：這時 Album list 正平行建樹，219 錄 wpr 時 20 個邏輯核心
+// 全滿，淡入在等那棵樹；這幾條不急，讓建樹先用 CPU。CPU 有空時照常跑，只是晚一點做完
 void on_library_ready()
 {
     save_history();
