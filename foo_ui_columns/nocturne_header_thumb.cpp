@@ -16,8 +16,12 @@
 #endif
 
 // 閒置時先做縮圖（2026-12-15，計畫書：Nocturne 工作區 docs\計畫書\播放器與介面\標頭封面縮圖閒置時先做好計畫書.md）。
-// 使用者只要 219 和主環境有，所以只在個人版和開發版 219 編進去（巨集由 build_columns_ui.ps1 寫進 nocturne_build_info.h）
-#if defined(NOCTURNE_BUILD_PERSONAL) || defined(NOCTURNE_BUILD_219)
+// 一開始使用者只要 219 和主環境有，2026-12-16 起公開版也帶（計畫書：Nocturne 工作區
+// docs\計畫書\公開版與安裝程式\公開版2.1加帶標頭縮圖與WebP背景修正計畫書.md Step 2）。
+// 所以編進個人版、開發版 219、公開版；朋友版、169、筆電版不編進去。
+// 巨集：NOCTURNE_BUILD_PERSONAL、NOCTURNE_BUILD_219 由 build_columns_ui.ps1 寫進 nocturne_build_info.h，
+// NOCTURNE_PUBLIC_BUILD 由 -Public 用 CL 環境變數傳進來
+#if defined(NOCTURNE_BUILD_PERSONAL) || defined(NOCTURNE_BUILD_219) || defined(NOCTURNE_PUBLIC_BUILD)
 #define NOCTURNE_HEADER_PREBUILD
 #endif
 
@@ -46,11 +50,11 @@
 // 3. 都沒有才 open 讀原圖、算指紋，再查一次記憶體和硬碟（內嵌封面的音檔改過標籤，封面沒換的話這裡就命中）
 // 4. 還是沒有才縮，存進記憶體和硬碟，並記下這次（open 之前列的）資料夾狀態
 //
-// 閒置時先做（只有個人版、開發版 219，見上面 NOCTURNE_HEADER_PREBUILD）：標頭第一次來問之後過一陣子，跟主執行緒拿媒體庫清單，
+// 閒置時先做（個人版、開發版 219、公開版，見上面 NOCTURNE_HEADER_PREBUILD）：標頭第一次來問之後過一陣子，跟主執行緒拿媒體庫清單，
 // 每個資料夾挑路徑排最前面的一首，使用者停下來時一首一首照上面的順序做，縮好的只存硬碟（記憶體那 100 張留給正在看的）。
 // 做的時候執行緒進背景模式（CPU 和讀檔的優先度都降到最低）；使用者一有要求就中止正在讀原圖的那首，晚點重做。
 // 做過的歌在第一層就結束，所以每次開 fb2k 都整份重排，只有新加的歌、換過的封面真的會讀原圖。
-// 這兩個版本的第一層也記「沒封面」（2026-12-15）：沒封面的資料夾沒變就不再 open，不然主環境每次開機要多花約 115 秒重找
+// 有預做的版本第一層也記「沒封面」（2026-12-15）：沒封面的資料夾沒變就不再 open，不然主環境每次開機要多花約 115 秒重找
 // 3,370 個沒封面的資料夾（第二次開機 125.5 秒，實測）
 // 整份媒體庫那輪做到縮圖總量到修剪後的量（disk_trim_bytes）就停（2026-12-16，計畫書：Nocturne 工作區
 // docs\計畫書\公開版與安裝程式\公開版2.1加帶標頭縮圖與WebP背景修正計畫書.md Step 1）：修剪只在存檔之後做，
