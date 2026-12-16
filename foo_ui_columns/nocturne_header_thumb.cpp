@@ -99,6 +99,10 @@ constexpr ULONGLONG prebuild_retry_ms = 10000;
 constexpr ULONGLONG prebuild_idle_ms = 5000;
 // 先做的每一首之間停一下（只有真的讀了原圖的；做過的直接下一首）
 constexpr ULONGLONG prebuild_gap_ms = 20;
+// 媒體庫新加的資料夾：標頭最後一次來問之後停這麼久就做（使用者一直在點別的資料夾時也輪得到）
+constexpr ULONGLONG prebuild_added_idle_ms = 300;
+// 新加的待做清單最多排幾個資料夾，超過的照一般的排（一次搬進很多張又同時在點時，背景不要一直讀原圖）
+constexpr size_t prebuild_added_max = 30;
 #endif
 
 // fb2k 的封面設定（Preferences → Display → Album art；2.x 存在 configStore，任何執行緒都能讀）。
@@ -1116,8 +1120,14 @@ std::atomic<bool> prefetch_queued{};
 // ---- 閒置時先做（受 state_mutex 保護）----
 // 等著先做的歌（每個資料夾一首，照路徑排）
 std::deque<metadb_handle_ptr> prebuild_items;
-// 從主執行緒拿到、還沒分組的歌（整份媒體庫，或之後媒體庫新加的）
-std::deque<std::shared_ptr<metadb_handle_list>> prebuild_lists;
+// 媒體庫新加的資料夾：比 prebuild_items 先做，停手 prebuild_added_idle_ms 就做
+std::deque<metadb_handle_ptr> prebuild_added_items;
+// 從主執行緒拿到、還沒分組的歌。added：媒體庫通知來的（fb2k 開著時新加的），不是整份媒體庫
+struct PrebuildList {
+    std::shared_ptr<metadb_handle_list> items;
+    bool added{};
+};
+std::deque<PrebuildList> prebuild_lists;
 // 什麼時候去拿媒體庫清單（0＝還沒排；標頭第一次來問時排）
 ULONGLONG prebuild_list_due{};
 // 已經請主執行緒去拿了（拿到之後也一直是 true，之後的新歌走媒體庫通知）
@@ -1128,6 +1138,8 @@ bool prebuild_library_seen{};
 bool prebuild_busy{};
 // 正在先做一首（中止旗標只對這個有意義）
 bool prebuild_job_running{};
+// 正在先做的那首是從新加的待做清單拿的（被中止時放回那條）
+bool prebuild_job_added{};
 // 標頭最後一次來問的時間；先做的下一首最早什麼時候開始
 ULONGLONG last_demand{};
 ULONGLONG prebuild_next_at{};
@@ -1321,7 +1333,8 @@ Outcome run_job(const Job& job, IWICImagingFactory* factory, abort_callback& abo
 #ifdef NOCTURNE_HEADER_PREBUILD
 // ---- 閒置時先做 ----
 
-// 標頭來問、或清單一變要先準備：記下時間（停 prebuild_idle_ms 才繼續先做），正在讀原圖的那首中止
+// 標頭來問、或清單一變要先準備：記下時間（一般的停 prebuild_idle_ms、新加的停 prebuild_added_idle_ms
+// 才繼續先做），正在讀原圖的那首中止
 void note_demand_locked()
 {
     last_demand = GetTickCount64();
@@ -1347,7 +1360,7 @@ void collect_library()
             api->get_all_items(*items);
             prebuild_library_seen = true;
             prebuild_stats.library += items->get_count();
-            prebuild_lists.push_back(std::move(items));
+            prebuild_lists.push_back(PrebuildList{std::move(items), false});
         }
     }
     wake.notify_all();
@@ -1396,8 +1409,8 @@ std::deque<metadb_handle_ptr> group_by_folder(const metadb_handle_list& items)
 
 // 背景執行緒閒著時（拿著 state_mutex）：看要不要去拿媒體庫、分組、先做下一首。
 // 要做事就填好 task／job／list 傳回 true；要等的話把最早該醒來的時間放進 wake_at
-bool prebuild_step_locked(ULONGLONG now, WorkerTask& task, Job& job, std::shared_ptr<metadb_handle_list>& list,
-    std::optional<ULONGLONG>& wake_at)
+bool prebuild_step_locked(
+    ULONGLONG now, WorkerTask& task, Job& job, PrebuildList& list, std::optional<ULONGLONG>& wake_at)
 {
     const auto wake_by = [&wake_at](ULONGLONG at) { wake_at = wake_at ? std::min(*wake_at, at) : at; };
 
@@ -1422,28 +1435,35 @@ bool prebuild_step_locked(ULONGLONG now, WorkerTask& task, Job& job, std::shared
 
     // 標頭正在等的工作在跑時不做（它做完那條執行緒會回來看）
     const auto tier = last_tier.load();
-    if (prebuild_items.empty() || !running.empty() || tier < 0)
+    if (!running.empty() || tier < 0)
         return false;
-    const auto ready = std::max(last_demand + prebuild_idle_ms, prebuild_next_at);
+    // 新加的先做，停手一下就做；新加的做完才做一般的，照舊停手久一點
+    const auto added = !prebuild_added_items.empty();
+    auto& items = added ? prebuild_added_items : prebuild_items;
+    if (items.empty())
+        return false;
+    const auto ready = std::max(last_demand + (added ? prebuild_added_idle_ms : prebuild_idle_ms), prebuild_next_at);
     if (now < ready) {
         wake_by(ready);
         return false;
     }
 
-    auto track = std::move(prebuild_items.front());
-    prebuild_items.pop_front();
+    auto track = std::move(items.front());
+    items.pop_front();
     auto key = make_key(track);
     job = Job{std::move(track), std::move(key), static_cast<size_t>(tier), true};
     prebuild_busy = true;
     prebuild_job_running = true;
+    prebuild_job_added = added;
     if (prebuild_abort)
         prebuild_abort->reset();
     task = WorkerTask::prebuild;
     return true;
 }
 
-// 分組完排進佇列
-void finish_group(std::deque<metadb_handle_ptr> picked)
+// 分組完排進佇列。媒體庫新加的排進新加的待做清單，排滿 prebuild_added_max 個之後的照一般的排
+// （看清單裡現有幾個，不是這一批幾個：fb2k 可能把一次搬進來的分成好幾批通知）
+void finish_group(std::deque<metadb_handle_ptr> picked, bool added)
 {
     size_t folders{};
     {
@@ -1454,8 +1474,12 @@ void finish_group(std::deque<metadb_handle_ptr> picked)
                 prebuild_stats.started = GetTickCount64();
             folders = picked.size();
             prebuild_stats.folders += folders;
-            for (auto& track : picked)
-                prebuild_items.push_back(std::move(track));
+            for (auto& track : picked) {
+                if (added && prebuild_added_items.size() < prebuild_added_max)
+                    prebuild_added_items.push_back(std::move(track));
+                else
+                    prebuild_items.push_back(std::move(track));
+            }
         }
     }
     console::print(fmt::format("[Nocturne] header art prebuild: {} folders queued", folders).c_str());
@@ -1493,10 +1517,11 @@ void finish_prebuild(Job& job, Outcome outcome)
             break;
         case Outcome::aborted:
             ++prebuild_stats.aborted;
-            prebuild_items.push_front(std::move(job.track));
+            (prebuild_job_added ? prebuild_added_items : prebuild_items).push_front(std::move(job.track));
             break;
         }
-        if (prebuild_items.empty() && prebuild_lists.empty() && prebuild_stats.started) {
+        if (prebuild_items.empty() && prebuild_added_items.empty() && prebuild_lists.empty()
+            && prebuild_stats.started) {
             done = prebuild_stats;
             prebuild_stats = {};
         }
@@ -1538,7 +1563,9 @@ void worker_main(size_t index)
     for (;;) {
         Job job;
         auto task = WorkerTask::job;
-        std::shared_ptr<metadb_handle_list> list;
+#ifdef NOCTURNE_HEADER_PREBUILD
+        PrebuildList list;
+#endif
         {
             std::unique_lock lock(state_mutex);
             for (;;) {
@@ -1588,7 +1615,7 @@ void worker_main(size_t index)
         }
 #ifdef NOCTURNE_HEADER_PREBUILD
         if (task == WorkerTask::group) {
-            finish_group(group_by_folder(*list));
+            finish_group(group_by_folder(*list.items), list.added);
             continue;
         }
         if (task == WorkerTask::prebuild) {
@@ -1726,7 +1753,7 @@ public:
 };
 
 #ifdef NOCTURNE_HEADER_PREBUILD
-// 媒體庫加了歌（fb2k 開著時補下載、搬進曲庫）：整份媒體庫拿過之後，新的歌也排進閒置時先做。只在主執行緒
+// 媒體庫加了歌（fb2k 開著時補下載、搬進曲庫）：整份媒體庫拿過之後，新的歌排進新加的待做清單。只在主執行緒
 class LibraryCallback : public library_callback_dynamic_impl_base {
 public:
     void on_items_added(metadb_handle_list_cref items) override
@@ -1737,7 +1764,7 @@ public:
                 return;
             auto list = std::make_shared<metadb_handle_list>();
             list->add_items(items);
-            prebuild_lists.push_back(std::move(list));
+            prebuild_lists.push_back(PrebuildList{std::move(list), true});
         }
         wake.notify_all();
     }
@@ -1779,6 +1806,7 @@ public:
             }
 #ifdef NOCTURNE_HEADER_PREBUILD
             prebuild_items.clear();
+            prebuild_added_items.clear();
             prebuild_lists.clear();
             if (prebuild_abort)
                 prebuild_abort->abort();
