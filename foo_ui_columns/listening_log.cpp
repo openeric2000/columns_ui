@@ -1904,12 +1904,14 @@ void save_history()
 // 統計頁河流圖全變「其他」）。所以在整個曲庫平均挑 64 首來推，用最多首落在的那個
 // dirs：磁碟（或網路分享 \\主機\分享）底下第 1～4 層每個資料夾有幾首（含子資料夾）。統計頁照它的排除清單
 // （使用者在頁面上改，DLL 不知道）從總首數扣掉，也拿來算各分類的比例（使用者 2026-11-30）。主環境約 450 個、26 KB。
-// 壓縮檔裡的歌算在壓縮檔所在的資料夾
-static std::map<std::string, size_t> count_library_dirs(const metadb_handle_list& items)
+// 壓縮檔裡的歌算在壓縮檔所在的資料夾。在背景執行緒跑：fb2k 正在關就不算了（傳回空的）
+static std::optional<std::map<std::string, size_t>> count_library_dirs(const metadb_handle_list& items)
 {
     constexpr size_t max_depth = 4;
     std::map<std::string, size_t> dirs;
     for (size_t index = 0, count = items.get_count(); index < count; ++index) {
+        if (index % 1000 == 0 && core_api::is_shutting_down())
+            return std::nullopt;
         std::string path = native_path(items[index]);
         if (path.find('|') != std::string::npos) {
             const auto start = path.rfind("file://");
@@ -1941,18 +1943,21 @@ static std::map<std::string, size_t> count_library_dirs(const metadb_handle_list
     return dirs;
 }
 
+// 主執行緒只拿清單、抽 64 首推根目錄（get_relative_path 是媒體庫的 API，留在主執行緒）；逐首算 dirs、組內容、寫檔
+// 都在背景執行緒（2026-12-16，開機讓路給標頭網頁計畫書 Step 1）：媒體庫載入完成時主執行緒逐首算 dirs，219 的 6.4 萬首
+// 佔 0.1 秒，排在標頭網頁輪到主執行緒之前。檔案會晚幾十 ms 寫出來，讀它的只有統計頁
 void save_library_info()
 {
-    metadb_handle_list items;
-    library_manager::get()->get_all_items(items);
-    const size_t count = items.get_count();
+    auto items = std::make_shared<metadb_handle_list>();
+    library_manager::get()->get_all_items(*items);
+    const size_t count = items->get_count();
     constexpr size_t samples = 64;
     const size_t step = std::max<size_t>(1, count / samples);
     std::vector<std::pair<std::string, size_t>> votes;   // 根目錄 -> 幾首（媒體庫資料夾通常只有幾個，線性找就好）
     for (size_t index = step / 2; index < count; index += step) {
-        const auto path = native_path(items[index]);
+        const auto path = native_path((*items)[index]);
         pfc::string8 relative;
-        if (path.find('|') != std::string::npos || !library_manager::get()->get_relative_path(items[index], relative))
+        if (path.find('|') != std::string::npos || !library_manager::get()->get_relative_path((*items)[index], relative))
             continue;
         const std::string_view rel(relative.c_str());
         if (rel.empty() || path.size() <= rel.size() || pfc::stricmp_ascii(path.c_str() + path.size() - rel.size(), rel.data()) != 0)
@@ -1975,19 +1980,24 @@ void save_library_info()
             best = n;
             root = candidate;
         }
-    std::string body = fmt::format("NS_LIBRARY({{\"total\":{},\"root\":", count);
-    append_json_string(body, root);
-    body += ",\"dirs\":{";
-    bool first = true;
-    for (const auto& [dir, n] : count_library_dirs(items)) {
-        if (!first)
-            body += ',';
-        first = false;
-        append_json_string(body, dir);
-        body += fmt::format(":{}", n);
-    }
-    body += fmt::format("}},\"at\":{}}});\n", now_unix_ms());
-    std::thread([body = std::move(body)] { write_file_atomic(stats_dir() + L"\\library.js", body); }).detach();
+    std::thread([items, root = std::move(root)] {
+        const auto dirs = count_library_dirs(*items);
+        if (!dirs)
+            return;
+        std::string body = fmt::format("NS_LIBRARY({{\"total\":{},\"root\":", items->get_count());
+        append_json_string(body, root);
+        body += ",\"dirs\":{";
+        bool first = true;
+        for (const auto& [dir, n] : *dirs) {
+            if (!first)
+                body += ',';
+            first = false;
+            append_json_string(body, dir);
+            body += fmt::format(":{}", n);
+        }
+        body += fmt::format("}},\"at\":{}}});\n", now_unix_ms());
+        write_file_atomic(stats_dir() + L"\\library.js", body);
+    }).detach();
 }
 
 // library-tracks.js：整個曲庫每首歌的歌名、藝人、長度（統計頁的藝人頁要列出「還沒聽過」的歌，使用者 2026-11-23）
