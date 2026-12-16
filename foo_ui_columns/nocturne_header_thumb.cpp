@@ -52,6 +52,10 @@
 // 做過的歌在第一層就結束，所以每次開 fb2k 都整份重排，只有新加的歌、換過的封面真的會讀原圖。
 // 這兩個版本的第一層也記「沒封面」（2026-12-15）：沒封面的資料夾沒變就不再 open，不然主環境每次開機要多花約 115 秒重找
 // 3,370 個沒封面的資料夾（第二次開機 125.5 秒，實測）
+// 整份媒體庫那輪做到縮圖總量到修剪後的量（disk_trim_bytes）就停（2026-12-16，計畫書：Nocturne 工作區
+// docs\計畫書\公開版與安裝程式\公開版2.1加帶標頭縮圖與WebP背景修正計畫書.md Step 1）：修剪只在存檔之後做，
+// 不停的話縮圖加起來超過上限的曲庫每次開機都會做到 500 MB、修剪回 400 MB，下次開機再把剛刪掉的讀原圖做回來。
+// 媒體庫新加的資料夾照做：數量跟著真的加了幾張，不會刪了又做
 
 namespace cui::header_thumb {
 
@@ -988,6 +992,13 @@ size_t drop_untouched_no_art()
         mark_index_dirty();
     return dropped;
 }
+
+// 縮圖總量到修剪後的量了沒：整份媒體庫那輪先做到這裡就停（見檔頭「閒置時先做」）
+bool disk_reached_trim()
+{
+    std::scoped_lock lock(disk_mutex);
+    return disk.usable && disk.total >= disk_trim_bytes;
+}
 #endif
 
 void touch_disk_thumb(uint64_t fingerprint, size_t tier)
@@ -1091,10 +1102,13 @@ struct Job {
     size_t tier{};
     // 閒置時先做的（不是標頭正在等的）：只存硬碟，不進記憶體、不記確認紀錄
     bool prebuild{};
+    // 閒置時先做、從新加的待做清單拿的（被中止時放回那條；縮圖總量到上限時照做）
+    bool added{};
 };
 
-// run_job 的結果（閒置時先做的統計用）。known_none：第一層對上記下的「沒封面」，沒 open（只有閒置時先做的版本）
-enum class Outcome { cached, made, none, known_none, error, aborted };
+// run_job 的結果（閒置時先做的統計用）。known_none：第一層對上記下的「沒封面」，沒 open（只有閒置時先做的版本）；
+// limit：縮圖總量到上限，整份媒體庫那輪剩下的不做（沒有 run_job，只在閒置時先做的版本）
+enum class Outcome { cached, made, none, known_none, error, aborted, limit };
 
 // 背景執行緒這一輪要做什麼
 enum class WorkerTask { job, flush, maintain, group, prebuild };
@@ -1138,8 +1152,6 @@ bool prebuild_library_seen{};
 bool prebuild_busy{};
 // 正在先做一首（中止旗標只對這個有意義）
 bool prebuild_job_running{};
-// 正在先做的那首是從新加的待做清單拿的（被中止時放回那條）
-bool prebuild_job_added{};
 // 標頭最後一次來問的時間；先做的下一首最早什麼時候開始
 ULONGLONG last_demand{};
 ULONGLONG prebuild_next_at{};
@@ -1156,6 +1168,8 @@ struct PrebuildStats {
     size_t known_none{};
     size_t error{};
     size_t aborted{};
+    // 縮圖總量到上限，整份媒體庫那輪沒做的資料夾數
+    size_t limit_skipped{};
     ULONGLONG started{};
 };
 PrebuildStats prebuild_stats;
@@ -1451,10 +1465,9 @@ bool prebuild_step_locked(
     auto track = std::move(items.front());
     items.pop_front();
     auto key = make_key(track);
-    job = Job{std::move(track), std::move(key), static_cast<size_t>(tier), true};
+    job = Job{std::move(track), std::move(key), static_cast<size_t>(tier), true, added};
     prebuild_busy = true;
     prebuild_job_running = true;
-    prebuild_job_added = added;
     if (prebuild_abort)
         prebuild_abort->reset();
     task = WorkerTask::prebuild;
@@ -1495,8 +1508,9 @@ void finish_prebuild(Job& job, Outcome outcome)
         prebuild_busy = false;
         prebuild_job_running = false;
         // 做過的（第一層就結束、只列了資料夾）不用停，每次開 fb2k 整份重排時很快跑完；真的 open 過的才停一下
-        prebuild_next_at
-            = outcome == Outcome::cached || outcome == Outcome::known_none ? 0 : GetTickCount64() + prebuild_gap_ms;
+        prebuild_next_at = outcome == Outcome::cached || outcome == Outcome::known_none || outcome == Outcome::limit
+            ? 0
+            : GetTickCount64() + prebuild_gap_ms;
         if (stopping)
             return;
         switch (outcome) {
@@ -1517,7 +1531,12 @@ void finish_prebuild(Job& job, Outcome outcome)
             break;
         case Outcome::aborted:
             ++prebuild_stats.aborted;
-            (prebuild_job_added ? prebuild_added_items : prebuild_items).push_front(std::move(job.track));
+            (job.added ? prebuild_added_items : prebuild_items).push_front(std::move(job.track));
+            break;
+        case Outcome::limit:
+            // 這首和整份媒體庫那條剩下的都不做；新加的待做清單照做
+            prebuild_stats.limit_skipped += 1 + prebuild_items.size();
+            prebuild_items.clear();
             break;
         }
         if (prebuild_items.empty() && prebuild_added_items.empty() && prebuild_lists.empty()
@@ -1528,12 +1547,14 @@ void finish_prebuild(Job& job, Outcome outcome)
     }
     if (done) {
         const auto seconds = (GetTickCount64() - done->started) / 1000.0;
-        // 這輪有整份媒體庫（library 只在拿整份時加）才清；媒體庫加歌的那幾輪只做新歌，其他的都沒碰到
-        const auto dropped = done->library ? drop_untouched_no_art() : size_t{};
+        // 這輪有整份媒體庫（library 只在拿整份時加）才清；媒體庫加歌的那幾輪只做新歌，其他的都沒碰到。
+        // 到上限停下的那輪也不清：後面的資料夾沒走到，沒碰過不代表搬走了
+        const auto dropped = done->library && !done->limit_skipped ? drop_untouched_no_art() : size_t{};
         console::print(fmt::format("[Nocturne] header art prebuild done: library {}, folders {}, made {}, cached {}, "
-                                   "none {}, known none {}, error {}, aborted {}, stale none dropped {}, {:.1f} s",
+                                   "none {}, known none {}, error {}, aborted {}, limit skipped {}, "
+                                   "stale none dropped {}, {:.1f} s",
             done->library, done->folders, done->made, done->cached, done->none, done->known_none, done->error,
-            done->aborted, dropped, seconds)
+            done->aborted, done->limit_skipped, dropped, seconds)
                 .c_str());
     }
     wake.notify_all();
@@ -1619,6 +1640,12 @@ void worker_main(size_t index)
             continue;
         }
         if (task == WorkerTask::prebuild) {
+            // 整份媒體庫那條：縮圖總量到修剪後的量就停（見檔頭「閒置時先做」）。在這裡看不在 prebuild_step_locked 看，
+            // 是因為那裡拿著 state_mutex，兩把鎖不同時拿
+            if (!job.added && disk_reached_trim()) {
+                finish_prebuild(job, Outcome::limit);
+                continue;
+            }
             // 背景模式：CPU、讀檔、記憶體的優先度都降到最低，不跟播放和使用者正在等的那張搶
             SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
             const auto outcome = factory ? run_job(job, factory.get(), *prebuild_abort) : Outcome::error;
