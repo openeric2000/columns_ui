@@ -1924,9 +1924,16 @@ HWND create(HWND parent)
 
     // GDI+ 字型表暖機做完要重排：暖機沒做完時 compute_layout() 傳回空矩形（先藏起來，不在主執行緒建字型表），
     // 做完才第一次真正排版、顯示。只登記一次（已經做完就馬上重排，那時還沒有版面資訊，什麼也不會發生）
+    // 只重量文字、重排，不重問裝置清單（2026-12-16，開機讓路給標頭網頁計畫書 Step 2）：上面已經問過，暖機做完時
+    // 裝置沒變；再問一次 ASIO 元件會開 ASIOhost64.exe，開機時佔主執行緒約 50 ms（219 錄 wpr 時量的），卡在標頭網頁
+    // 兩次輪到主執行緒之間。
+    // 輸出設定真的改了走上面 addCallback 那條，照舊重問
     if (wnd) {
         static const auto registered = [] {
-            next_track_toast::when_gdiplus_fonts_ready([] { refresh_all(); });
+            next_track_toast::when_gdiplus_fonts_ready([] {
+                for (const auto chip : Chip::live())
+                    chip->on_state_changed();
+            });
             return true;
         }();
         (void)registered;
