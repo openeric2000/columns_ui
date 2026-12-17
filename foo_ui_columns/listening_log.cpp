@@ -717,10 +717,14 @@ std::unordered_map<std::string, RecordInfo> recorded;   // 有任何紀錄的歌
 std::atomic<bool> relink_ready{};                       // 啟動時的比對做完才開始收媒體庫通知
 
 // 後補的封面（2026-12-08，見下面「後補的封面」一節）：路徑 → 最新的封面縮圖。搬檔接回時跟著換路徑，所以宣告在這裡
+// 解碼版本：1 = GDI+ 讀不了改用 WIC（2026-12-17，WebP 封面）。舊版記成沒封面的歌，版本比這個舊就再讀一次
+constexpr int64_t latest_decode_version = 1;
+
 struct LatestThumb {
     std::string img;       // 縮圖檔名；"" 表示這次看還是沒封面
     int64_t subsong{};
     int64_t modified_ms{};  // 做縮圖時音樂檔的修改時間（UTC 毫秒），沒變就不再讀檔
+    int64_t decode{};       // 做縮圖時的解碼版本（latest_decode_version），舊紀錄沒有這欄就是 0
 };
 std::mutex latest_mutex;                                      // 保護下面兩個，也讓補做一次只跑一批
 std::unordered_map<std::string, LatestThumb> latest_thumbs;   // 鍵：路徑（原字）
@@ -1296,6 +1300,7 @@ void load_latest_locked()
         entry.img = json_string(line, "\"img\":").value_or("");
         entry.subsong = static_cast<int64_t>(json_number(line, "\"s\":").value_or(0));
         entry.modified_ms = static_cast<int64_t>(json_number(line, "\"m\":").value_or(0));
+        entry.decode = static_cast<int64_t>(json_number(line, "\"d\":").value_or(0));
     });
 }
 
@@ -1313,7 +1318,7 @@ void save_latest_locked()
         append_json_string(text, row->first);
         text += fmt::format(",\"s\":{},\"img\":", row->second.subsong);
         append_json_string(text, row->second.img);
-        text += fmt::format(",\"m\":{}}}\n", row->second.modified_ms);
+        text += fmt::format(",\"m\":{},\"d\":{}}}\n", row->second.modified_ms, row->second.decode);
     }
     {
         std::scoped_lock lock(file_mutex);
@@ -1345,19 +1350,23 @@ void refresh_latest(const std::vector<std::pair<std::string, int64_t>>& targets,
         const auto modified = file_modified_ms(path);
         if (!modified || (recent_only && now - *modified > latest_recent_ms))
             continue;
+        // 檔案沒改過就跳過；但舊版解碼記成沒封面的，再讀一次（之後版本是新的，照舊跳過）
         const auto it = latest_thumbs.find(path);
-        if (it != latest_thumbs.end() && it->second.modified_ms == *modified)
+        if (it != latest_thumbs.end() && it->second.modified_ms == *modified
+            && (!it->second.img.empty() || it->second.decode >= latest_decode_version))
             continue;
         auto img = make_thumb_for_path(path, subsong);
         ++made;
         if (!img.empty())
             ++found;
         auto& entry = latest_thumbs[path];
-        if (entry.img != img || entry.modified_ms != *modified || entry.subsong != subsong)
+        if (entry.img != img || entry.modified_ms != *modified || entry.subsong != subsong
+            || entry.decode != latest_decode_version)
             changed = true;
         entry.img = std::move(img);
         entry.subsong = subsong;
         entry.modified_ms = *modified;
+        entry.decode = latest_decode_version;
     }
     if (changed)
         save_latest_locked();
