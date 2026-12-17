@@ -226,13 +226,27 @@ void cui::MainWindow::update_title()
         set_title(title);
         track.release();
     } else {
-        set_title(core_version_info_v2::get()->get_name());
+        reset_title();
     }
 }
 
 void cui::MainWindow::reset_title()
 {
-    set_title(core_version_info_v2::get()->get_name());
+    // 自編版改（2026-12-17，使用者：「停止時也顯示 foobar2000 Nocturne」）：原版停止時固定顯示「foobar2000」，
+    // 改成沒有歌也跑一次主視窗標題腳本（欄位都是空的，[%artist% - ] 這種包在中括號裡的整段不出現），
+    // 公開版預設腳本「foobar2000 Nocturne」停止時也一樣；算出來是空白才用原本的「foobar2000」
+    pfc::string8 title;
+    service_ptr_t<titleformat_object> to_wtitle;
+    titleformat_compiler::get()->compile_safe(to_wtitle, main_window::config_main_window_title_script.get());
+    to_wtitle->run(nullptr, title, nullptr);
+    const std::string_view text{title.c_str()};
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        set_title(core_version_info_v2::get()->get_name());
+        return;
+    }
+    const auto last = text.find_last_not_of(" \t\r\n");
+    set_title(std::string{text.substr(first, last - first + 1)}.c_str());
 }
 
 void cui::MainWindow::set_title(const char* ptr)
