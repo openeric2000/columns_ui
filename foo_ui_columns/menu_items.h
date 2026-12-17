@@ -70,6 +70,15 @@ void on_lock_window_size_changed();
 // 有些輸出方式暫停中回報的位置會前後跳，要顯示暫停中的位置請用這個，不要讀 playback_get_position
 std::optional<double> get_paused_position();
 
+// 自編版新增（2026-11-30）：現在該顯示的播放位置（秒，還沒經過 PositionSmoother）。進度條、下一首提示的倒數圈都用這個，
+// 兩邊才不會差一秒（原本提示播放中讀 fb2k 回報的位置，ASIO 原生 DSD 定錨的這首比進度條慢約 1 秒，按暫停時倒數圈往前跳一格）：
+// 暫停中用 get_paused_position；播放中 DSD 定錨時用定錨時鐘（anchored＝true，呼叫端不要再平滑）；其他用 fb2k 回報的位置
+struct DisplayPosition {
+    double seconds{};
+    bool anchored{};
+};
+DisplayPosition get_display_position(bool paused);
+
 // 自編版新增（2026-11-05）：拖曳進度條、滾輪累積、等 fb2k 跳完的這段時間，進度條預覽的位置（秒）；沒有預覽時傳空
 // 設定後標題格式欄位 %cui_time_text% 會顯示這個位置（暫停中沒有預覽時顯示暫停位置），底下的時間才會跟著動；
 // 只有顯示的整秒變了才通知 ESLyric 重算（拖曳時最多約每 30 ms 一次）。要在主執行緒呼叫

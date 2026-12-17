@@ -3,10 +3,13 @@
 
 #include "menu_items.h"
 #include "next_track_toast.h"
+#include "nocturne_eslyric_overlay.h"
+#include "nocturne_layered.h"
 #include "nocturne_segment.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "now_playing_cover_zoom.h"
+#include "now_playing_early_switch.h"
 #include "popup_dismiss.h"
 #include "splitter.h"
 
@@ -16,7 +19,7 @@ namespace {
 
 constexpr wchar_t hotspot_class_name[] = L"columns_ui_cover_line_hotspot";
 constexpr wchar_t picker_class_name[] = L"columns_ui_cover_line_picker";
-constexpr char eslyric_window_class[] = "uie_eslyric_wnd_class";
+namespace overlay = nocturne_eslyric_overlay;
 // 熱區比那一排的排版高度上下各多一點，比較好點到
 constexpr int hotspot_pad_dip = 10;
 
@@ -72,7 +75,7 @@ void CALLBACK on_next_marquee_retry(HWND, UINT, UINT_PTR, DWORD)
 // xperf 量到框選 8 秒主執行緒忙 1.95 秒、其中 Album list 0.56 秒。所以：
 // - 框選中先不算，每 0.1 秒看一次，放開後只算一次
 // - 封面下那一排沒顯示「下一首」時照樣算好存著（欄位讀的是存好的值），但不廣播；換到「下一首」那一排時 on_style_changed 會重算版面
-void update_next()
+void update_next(bool broadcast = true)
 {
     if (uih::ListView::s_is_marquee_active()) {
         if (!next_marquee_retry_timer)
@@ -83,8 +86,9 @@ void update_next()
     std::string title;
     std::string artist;
     bool valid{};
+    // 原生 DSD 換歌、畫面已經提早換成下一首時（2026-12-11），「下一首」以提早顯示那首為準
     metadb_handle_ptr now_playing;
-    if (play_control::get()->get_now_playing(now_playing)) {
+    if (early_switch::get_shown_track(now_playing)) {
         if (const auto next = next_track_toast::predict_next_track(now_playing); next.is_valid()) {
             title = format_handle(next, "%title%");
             artist = format_handle(next, "[%artist%]");
@@ -100,7 +104,7 @@ void update_next()
         next_title = std::move(title);
         next_artist = std::move(artist);
     }
-    if (changed && style_for_fields() == style_next)
+    if (broadcast && changed && style_for_fields() == style_next)
         main_menu::refresh_layout_fields();
 }
 
@@ -166,34 +170,10 @@ public:
 initquit_factory_t<CoverLineInitQuit> cover_line_initquit;
 
 // ---- 共用：分層視窗貼圖 ----
+// 2026-12-01 起用 nocturne_layered.h 那份；這裡原本不開反鋸齒，照舊不開（熱區整塊 1/255 的底，邊緣不能被捨入成 0）
 void present_layered(HWND wnd, const POINT* origin, int width, int height, const std::function<void(Gdiplus::Graphics&)>& draw)
 {
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* bits{};
-    const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-    const wil::unique_hdc memory_dc(CreateCompatibleDC(screen_dc.get()));
-    const wil::unique_hbitmap bitmap(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!memory_dc || !bitmap || !bits)
-        return;
-    memset(bits, 0, static_cast<size_t>(width) * height * 4);
-    {
-        Gdiplus::Bitmap canvas(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
-        Gdiplus::Graphics g(&canvas);
-        draw(g);
-    }
-    const auto old = SelectObject(memory_dc.get(), bitmap.get());
-    SIZE size{width, height};
-    POINT source{0, 0};
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(wnd, screen_dc.get(), const_cast<POINT*>(origin), &size, memory_dc.get(), &source, 0, &blend,
-        ULW_ALPHA);
-    SelectObject(memory_dc.get(), old);
+    nocturne_layered::present_drawn(wnd, origin, width, height, 255, draw, false);
 }
 
 // ---- 挑選卡（2026-11-14 改成分段切換，共用 nocturne_segment.h：使用者在預覽頁選 D＋等級 2 動畫＋按住拖曳＋開關淡入淡出）----
@@ -533,7 +513,8 @@ RECT compute_layout(const RECT& bar_rect)
 
     const auto stage_width = bar_rect.right - bar_rect.left;
     const auto stage_height = bar_rect.top;
-    const auto cover = cover_zoom::cover_rect_in_stage(stage_width, stage_height);
+    // 左右照看得到的封面（封面比欄寬時是欄裡那一段，2026-12-14），不然點到欄外也會跳挑選卡
+    const auto cover = cover_zoom::cover_visible_rect_in_stage(stage_width, stage_height);
     const auto top = cover_zoom::info_top_in_stage(stage_width, stage_height);
     const auto bottom = cover_zoom::info_bottom_in_stage(stage_width, stage_height);
     if (!cover || !top || !bottom)
@@ -542,48 +523,6 @@ RECT compute_layout(const RECT& bar_rect)
     const auto pad = uih::scale_dpi_value(hotspot_pad_dip);
     return RECT{bar_rect.left + cover->left, std::max(0, *top - pad), bar_rect.left + cover->right,
         std::min(static_cast<int>(stage_height), *bottom + pad)};
-}
-
-// 熱區底下那個 ESLyric 視窗（右鍵以外的滑鼠訊息轉給它）
-HWND find_eslyric_under(HWND wnd, POINT screen_point)
-{
-    struct Search {
-        HWND self;
-        POINT point;
-        HWND found;
-    } search{wnd, screen_point, nullptr};
-
-    EnumChildWindows(
-        GetParent(wnd),
-        [](HWND child, LPARAM lp) -> BOOL {
-            auto& state = *reinterpret_cast<Search*>(lp);
-            if (child == state.self || !IsWindowVisible(child))
-                return TRUE;
-            char name[64]{};
-            GetClassNameA(child, name, static_cast<int>(std::size(name)));
-            if (strcmp(name, eslyric_window_class) != 0)
-                return TRUE;
-            RECT rect{};
-            GetWindowRect(child, &rect);
-            if (!PtInRect(&rect, state.point))
-                return TRUE;
-            state.found = child;
-            return FALSE;
-        },
-        reinterpret_cast<LPARAM>(&search));
-
-    return search.found;
-}
-
-void forward_client_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    POINT screen{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-    ClientToScreen(wnd, &screen);
-    const auto target = find_eslyric_under(wnd, screen);
-    if (!target)
-        return;
-    ScreenToClient(target, &screen);
-    SendMessage(target, msg, wp, MAKELPARAM(screen.x, screen.y));
 }
 
 void render_hotspot(HWND wnd)
@@ -603,24 +542,7 @@ void apply_layout(HWND wnd)
 {
     const auto it = bar_rects().find(wnd);
     const auto target = it == bar_rects().end() ? RECT{} : compute_layout(it->second);
-
-    if (IsRectEmpty(&target)) {
-        if (IsWindowVisible(wnd))
-            ShowWindow(wnd, SW_HIDE);
-        return;
-    }
-
-    RECT current{};
-    GetWindowRect(wnd, &current);
-    MapWindowPoints(HWND_DESKTOP, GetParent(wnd), reinterpret_cast<POINT*>(&current), 2);
-    const auto visible = IsWindowVisible(wnd) != FALSE;
-
-    if (!visible || !EqualRect(&current, &target))
-        SetWindowPos(wnd, HWND_TOP, target.left, target.top, target.right - target.left, target.bottom - target.top,
-            SWP_NOACTIVATE);
-    render_hotspot(wnd);
-    if (!visible)
-        SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    overlay::apply_layout(wnd, target, render_hotspot);
 }
 
 LRESULT CALLBACK hotspot_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -665,15 +587,11 @@ LRESULT CALLBACK hotspot_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MBUTTONDOWN:
     case WM_MBUTTONUP:
     case WM_MBUTTONDBLCLK:
-        forward_client_message(wnd, msg, wp, lp);
+        overlay::forward_client_message(wnd, msg, wp, lp);
         return 0;
     case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL: {
-        const POINT screen{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (const auto target = find_eslyric_under(wnd, screen))
-            return SendMessage(target, msg, wp, lp);
-        return 0;
-    }
+    case WM_MOUSEHWHEEL:
+        return overlay::forward_wheel(wnd, msg, wp, lp);
     }
     return DefWindowProc(wnd, msg, wp, lp);
 }
@@ -691,6 +609,15 @@ uint32_t style_for_fields()
     if (const auto preview = preview_style.load())
         return preview;
     return clamp_style(style.get());
+}
+
+void on_early_switch_changed()
+{
+    // 框選中先不算（照 update_next 的規則延後）；呼叫端自己會送一次 refresh_layout_fields，這裡不再廣播
+    if (uih::ListView::s_is_marquee_active())
+        schedule_next_update();
+    else
+        update_next(false);
 }
 
 bool next_text_for_fields(bool artist, std::string& out)

@@ -6,6 +6,10 @@
 #include "now_playing_cover_zoom.h"
 #include "menu_items.h"
 #include "next_track_toast.h"
+#include "nocturne_common.h"
+#include "nocturne_layered.h"
+#include "nocturne_eslyric_overlay.h"
+#include "nocturne_occlusion.h"
 #include "nocturne_text.h"
 #include "splitter.h"
 
@@ -41,48 +45,15 @@ constexpr auto fade_in_duration = std::chrono::milliseconds(180);
 constexpr UINT_PTR fade_timer_id = 1;
 constexpr UINT fade_timer_interval_ms = 10;
 
-int dip(int value)
-{
-    return uih::scale_dpi_value(value);
-}
-
-float dip_f(float value)
-{
-    return value * static_cast<float>(uih::scale_dpi_value(1000)) / 1000.0f;
-}
+using nocturne_common::dip;
+using nocturne_common::dip_f;
 
 // 跟 volume_chip.cpp 同一套：draw 畫好的內容用 UpdateLayeredWindow 貼到 wnd（32 位元預乘 alpha 的 DIB）；
 // opacity 是整個視窗再乘上的不透明度（淡入用，0～255）
+// （2026-12-01 起用 nocturne_layered.h 那份）
 void present_layered(HWND wnd, int width, int height, BYTE opacity, const std::function<void(Gdiplus::Graphics&)>& draw)
 {
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* bits{};
-    const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-    const wil::unique_hdc memory_dc(CreateCompatibleDC(screen_dc.get()));
-    const wil::unique_hbitmap bitmap(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!bitmap || !bits)
-        return;
-    const auto _select_bitmap = wil::SelectObject(memory_dc.get(), bitmap.get());
-
-    {
-        Gdiplus::Bitmap canvas(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
-        Gdiplus::Graphics g(&canvas);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-        g.Clear(Gdiplus::Color(0, 0, 0, 0));
-        draw(g);
-    }
-
-    SIZE size{width, height};
-    POINT source{0, 0};
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
-    UpdateLayeredWindow(wnd, screen_dc.get(), nullptr, &size, memory_dc.get(), &source, 0, &blend, ULW_ALPHA);
+    nocturne_layered::present_drawn(wnd, nullptr, width, height, opacity, draw);
 }
 
 // 圖示字型：Windows 10 是 Segoe MDL2 Assets，Windows 11 還有 Segoe Fluent Icons。建一次放著不釋放（GDI+ 關閉後才釋放會出錯）
@@ -156,7 +127,44 @@ struct CoverGeometry {
     bool has_compact_vu{};
     Length compact_vu_left;
     Length compact_vu_right;
+    // column／compact-column（2026-12-10，可省略）：歌詞模式左欄（封面那欄）的寬，欄從 left 開始。
+    // 封面照高算、欄照寬算，視窗偏寬時封面會比欄寬；ESLyric 這時把封面放在欄中間，這裡跟著置中。
+    // 精簡沒寫 compact-column 時不借用 column，當作沒寫（照舊從 left 開始）
+    bool has_column{};
+    Length column;
+    bool has_compact_column{};
+    Length compact_column;
+    // 靜態頁面的字（2026-12-14，可省略；見 cover_zoom::LayoutText）
+    LayoutText text;
 };
+
+// 標記裡字的值：DIP、可以是負的、可以有小數（不認 % 與 %h）
+std::optional<float> parse_dip(std::string_view text)
+{
+    double value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value))
+        return {};
+    return static_cast<float>(value);
+}
+
+// main.xml 裡 <props id="txt" font-family="…"> 的字型名稱；找不到傳回空字串
+std::wstring parse_text_font(const std::string& text)
+{
+    const auto props = text.find("<props id=\"txt\"");
+    if (props == std::string::npos)
+        return {};
+    const auto tag_end = text.find('>', props);
+    constexpr std::string_view attribute = "font-family=\"";
+    const auto start = text.find(attribute, props);
+    if (start == std::string::npos || (tag_end != std::string::npos && start > tag_end))
+        return {};
+    const auto value_start = start + attribute.size();
+    const auto value_end = text.find('"', value_start);
+    if (value_end == std::string::npos)
+        return {};
+    return pfc::stringcvt::string_wide_from_utf8(text.substr(value_start, value_end - value_start).c_str()).get_ptr();
+}
 
 std::wstring layout_file_path()
 {
@@ -215,6 +223,21 @@ CoverGeometry parse_geometry(const std::string& text)
             continue;
 
         const auto key = token.substr(0, equals);
+
+        // 靜態頁面的字（2026-12-14）：數字可以是負的，另外解析
+        const std::pair<std::string_view, std::optional<float>*> text_keys[] = {
+            {"solo-title-size", &geometry.text.solo_title.size}, {"solo-title-top", &geometry.text.solo_title.top},
+            {"solo-sub-size", &geometry.text.solo_sub.size}, {"solo-sub-top", &geometry.text.solo_sub.top},
+            {"bar-title-size", &geometry.text.bar_title.size}, {"bar-title-top", &geometry.text.bar_title.top},
+            {"bar-sub-size", &geometry.text.bar_sub.size}, {"bar-sub-top", &geometry.text.bar_sub.top}};
+        if (const auto it = std::ranges::find(text_keys, key, &std::pair<std::string_view, std::optional<float>*>::first);
+            it != std::end(text_keys)) {
+            if (const auto number = parse_dip(token.substr(equals + 1));
+                number && (!key.ends_with("-size") || *number > 0))
+                *it->second = *number;
+            continue;
+        }
+
         const auto value = parse_length(token.substr(equals + 1));
         if (!value)
             continue;
@@ -270,6 +293,12 @@ CoverGeometry parse_geometry(const std::string& text)
         } else if (key == "compact-vu-right") {
             geometry.compact_vu_right = *value;
             has_compact_vu_right = true;
+        } else if (key == "column") {
+            geometry.column = *value;
+            geometry.has_column = value->value > 0;
+        } else if (key == "compact-column") {
+            geometry.compact_column = *value;
+            geometry.has_compact_column = value->value > 0;
         }
     }
 
@@ -287,13 +316,16 @@ struct CoverColumn {
     Length cover;
     Length gap;
     Length info;
+    bool has_width{}; // 有寫這組的欄寬（column 或 compact-column）
+    Length width;
 };
 
 CoverColumn active_cover_column(const CoverGeometry& geometry)
 {
     if (geometry.has_compact && compact_info.get())
-        return {geometry.compact_cover, geometry.compact_gap, geometry.compact_info};
-    return {geometry.cover, geometry.gap, geometry.info};
+        return {geometry.compact_cover, geometry.compact_gap, geometry.compact_info, geometry.has_compact_column,
+            geometry.compact_column};
+    return {geometry.cover, geometry.gap, geometry.info, geometry.has_column, geometry.column};
 }
 
 struct GeometryProbe {
@@ -331,6 +363,7 @@ const CoverGeometry& layout_geometry()
                 text.append(buffer, read);
             fclose(file);
             g_probe.geometry = parse_geometry(text);
+            g_probe.geometry.text.font_family = parse_text_font(text);
         } else {
             g_probe.geometry = {};
         }
@@ -449,6 +482,10 @@ private:
         if (m_bar_rect.right <= m_bar_rect.left)
             return {};
 
+        // 主視窗被蓋住、墊著靜態頁面時藏起來（2026-12-09，nocturne_occlusion）
+        if (nocturne_occlusion::hides_overlays())
+            return {};
+
         // 展開頁完全展開（動畫與截圖都結束）才顯示；收合、動畫中都藏起來
         RECT stage_screen{};
         HWND owner{};
@@ -469,8 +506,9 @@ private:
         // 展開頁＝分割面板扣掉底部播放列那一段（播放列視窗跟分割面板一樣大、在 (0, 0)）
         const auto stage_width = m_bar_rect.right - m_bar_rect.left;
         const auto stage_height = m_bar_rect.top;
-        const auto cover_rect
-            = solo ? solo_cover_rect_in_stage(stage_width, stage_height) : cover_rect_in_stage(stage_width, stage_height);
+        // 封面比欄寬時（169 系列 16:9）照看得到的那一塊放，不然按鈕右緣會凸出 ESLyric 露出的封面（2026-12-14）
+        const auto cover_rect = solo ? solo_cover_rect_in_stage(stage_width, stage_height)
+                                     : cover_visible_rect_in_stage(stage_width, stage_height);
         if (!cover_rect)
             return {};
 
@@ -692,15 +730,50 @@ std::optional<RECT> cover_rect_in_stage(int stage_width, int stage_height)
     // 封面＋gap＋info 這一整組在展開頁垂直置中（main.xml 的 disc 容器 justify=middle）；精簡時是封面＋規格列那組
     const auto column = active_cover_column(geometry);
     const auto cover = resolve(column.cover);
-    const auto cover_left = resolve(geometry.left);
+    auto cover_left = resolve(geometry.left);
     const auto group_height = cover + resolve(column.gap) + resolve(column.info);
     const auto cover_top = (stage_height - group_height) / 2;
 
+    // 封面比欄寬時 ESLyric 把封面放在欄中間（anchor=left 的子元件比容器寬時改成置中；ESLyric 沒有文件，
+    // 2026-12-10 從 169 量到的位移反推：(860−816)÷2＝22 px），這裡跟著往左移；沒比欄寬照舊靠左
+    if (column.has_width) {
+        const auto column_width = resolve(column.width);
+        if (cover > column_width)
+            cover_left += (column_width - cover) / 2;
+    }
+
     // 跑出展開頁（視窗太小）就當作沒有
-    if (cover <= 0 || cover_left + cover > stage_width || cover_top < 0 || cover_top + cover > stage_height)
+    if (cover <= 0 || cover_left < 0 || cover_left + cover > stage_width || cover_top < 0
+        || cover_top + cover > stage_height)
         return {};
 
     return RECT{cover_left, cover_top, cover_left + cover, cover_top + cover};
+}
+
+std::optional<RECT> cover_visible_rect_in_stage(int stage_width, int stage_height)
+{
+    auto cover = cover_rect_in_stage(stage_width, stage_height);
+    if (!cover)
+        return {};
+
+    // 封面比欄寬時 ESLyric 只露出欄裡那一段（2026-12-14 Step 1 實測：169 精簡 860 px 的封面在 816 px 的欄裡，左右各切 22 px，
+    // 邊界跟欄差不到 1 px；圖不縮放，四角是圓角，陰影沿著這一塊畫）。欄從 left 開始、寬照 column／compact-column
+    const auto& geometry = layout_geometry();
+    const auto column = active_cover_column(geometry);
+    if (column.has_width) {
+        const auto column_left = resolve_length(geometry.left, stage_width, stage_height);
+        const auto column_right = column_left + resolve_length(column.width, stage_width, stage_height);
+        cover->left = std::max(cover->left, static_cast<LONG>(column_left));
+        cover->right = std::min(cover->right, static_cast<LONG>(column_right));
+        if (cover->right <= cover->left)
+            return {};
+    }
+    return cover;
+}
+
+LayoutText layout_text()
+{
+    return layout_geometry().text;
 }
 
 std::optional<RECT> solo_cover_rect_in_stage(int stage_width, int stage_height)
@@ -907,7 +980,7 @@ namespace cui::lyrics_lock {
 namespace {
 
 constexpr wchar_t window_class_name[] = L"columns_ui_lyrics_lock";
-constexpr char eslyric_window_class[] = "uie_eslyric_wnd_class";
+namespace overlay = nocturne_eslyric_overlay;
 
 std::vector<HWND>& live_windows()
 {
@@ -946,50 +1019,6 @@ RECT compute_layout(const RECT& bar_rect)
     return RECT{bar_rect.left + column->left, column->top, bar_rect.left + column->right, bottom};
 }
 
-// 蓋層底下那個 ESLyric 視窗（滾輪、右鍵轉給它）
-HWND find_eslyric_under(HWND wnd, POINT screen_point)
-{
-    struct Search {
-        HWND self;
-        POINT point;
-        HWND found;
-    } search{wnd, screen_point, nullptr};
-
-    EnumChildWindows(
-        GetParent(wnd),
-        [](HWND child, LPARAM lp) -> BOOL {
-            auto& state = *reinterpret_cast<Search*>(lp);
-            if (child == state.self || !IsWindowVisible(child))
-                return TRUE;
-            char name[64]{};
-            GetClassNameA(child, name, static_cast<int>(std::size(name)));
-            if (strcmp(name, eslyric_window_class) != 0)
-                return TRUE;
-            RECT rect{};
-            GetWindowRect(child, &rect);
-            if (!PtInRect(&rect, state.point))
-                return TRUE;
-            state.found = child;
-            return FALSE;
-        },
-        reinterpret_cast<LPARAM>(&search));
-
-    return search.found;
-}
-
-// 滑鼠按鍵訊息（座標是蓋層的用戶區座標）換算成 ESLyric 視窗的座標再送過去
-void forward_client_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-    POINT screen = pt;
-    ClientToScreen(wnd, &screen);
-    const auto target = find_eslyric_under(wnd, screen);
-    if (!target)
-        return;
-    ScreenToClient(target, &screen);
-    SendMessage(target, msg, wp, MAKELPARAM(screen.x, screen.y));
-}
-
 void render(HWND wnd)
 {
     RECT client{};
@@ -1008,25 +1037,7 @@ void apply_layout(HWND wnd)
 {
     const auto it = bar_rects().find(wnd);
     const auto target = it == bar_rects().end() ? RECT{} : compute_layout(it->second);
-
-    if (IsRectEmpty(&target)) {
-        if (IsWindowVisible(wnd))
-            ShowWindow(wnd, SW_HIDE);
-        return;
-    }
-
-    RECT current{};
-    GetWindowRect(wnd, &current);
-    MapWindowPoints(HWND_DESKTOP, GetParent(wnd), reinterpret_cast<POINT*>(&current), 2);
-    const auto visible = IsWindowVisible(wnd) != FALSE;
-
-    if (!visible || !EqualRect(&current, &target))
-        SetWindowPos(wnd, HWND_TOP, target.left, target.top, target.right - target.left, target.bottom - target.top,
-            SWP_NOACTIVATE);
-    // 排版批次（defer_layout）可能已經改了大小，所以每次都重貼一次（只是一塊單色，很便宜）
-    render(wnd);
-    if (!visible)
-        SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    overlay::apply_layout(wnd, target, render);
 }
 
 LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1062,19 +1073,15 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     // 滾輪、右鍵、中鍵照常交給底下的歌詞
     case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL: {
-        const POINT screen{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (const auto target = find_eslyric_under(wnd, screen))
-            return SendMessage(target, msg, wp, lp);
-        return 0;
-    }
+    case WM_MOUSEHWHEEL:
+        return overlay::forward_wheel(wnd, msg, wp, lp);
     case WM_RBUTTONDOWN:
     case WM_RBUTTONUP:
     case WM_RBUTTONDBLCLK:
     case WM_MBUTTONDOWN:
     case WM_MBUTTONUP:
     case WM_MBUTTONDBLCLK:
-        forward_client_message(wnd, msg, wp, lp);
+        overlay::forward_client_message(wnd, msg, wp, lp);
         return 0;
     }
     return DefWindowProc(wnd, msg, wp, lp);

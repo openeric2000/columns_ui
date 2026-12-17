@@ -4,6 +4,10 @@
 #include "font_utils.h"
 #include "menu_items.h"
 #include "next_track_toast.h"
+#include "nocturne_bar_child.h"
+#include "nocturne_common.h"
+#include "nocturne_layered.h"
+#include "nocturne_popup_motion.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "output_chip.h"
@@ -17,17 +21,13 @@ constexpr wchar_t popup_class_name[] = L"columns_ui_volume_popup";
 
 constexpr UINT_PTR show_timer_id = 1;
 constexpr UINT_PTR hide_timer_id = 2;
-// 滑桿視窗自己的淡入淡出計時器（掛在滑桿視窗上，跟上面兩個掛在圖示視窗上的不衝突）
-constexpr UINT_PTR fade_timer_id = 1;
 // 滑桿淡出結束、視窗已隱藏時，通知圖示視窗清掉「使用中」狀態
 constexpr UINT wm_popup_hidden = WM_APP + 0x31;
 // 滑過圖示多久彈出、離開圖示與滑桿多久收起（預覽頁的暫定值，使用者看過沒意見）
 constexpr UINT show_delay_ms = 150;
 constexpr UINT hide_delay_ms = 300;
-// 淡入、淡出各花多久、動畫每格間隔（毫秒）
-constexpr UINT fade_in_ms = 120;
-constexpr UINT fade_out_ms = 200;
-constexpr UINT fade_frame_ms = 16;
+// 淡入淡出：2026-12-08 起走 nocturne_popup_motion.h（原本淡入 0.12、淡出 0.2 秒，位置不動；
+// 現在跟輸出裝置的面板一樣淡入＋往上浮 0.16 秒，收的時候淡出＋沉回圖示）
 
 // 播放列右邊那串的寬度（DIP，時間欄右緣離播放列右緣），見 volume_chip.h
 constexpr int cluster_with_volume_bar = 433;
@@ -69,79 +69,14 @@ const Gdiplus::Color bright_colour(255, 241, 241, 241);
 const Gdiplus::Color muted_grey_colour(255, 138, 138, 138);
 const Gdiplus::Color bubble_text_colour(255, 224, 224, 224);
 
-int dip(int value)
-{
-    return uih::scale_dpi_value(value);
-}
+using nocturne_common::dip;
+using nocturne_common::dip_f;
 
-float dip_f(float value)
-{
-    return value * static_cast<float>(uih::scale_dpi_value(1000)) / 1000.0f;
-}
+using nocturne_surface::add_rounded;
 
-void add_round_rect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
-{
-    const auto d = radius * 2;
-    path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-    path.AddArc(rect.GetRight() - d, rect.Y, d, d, 270, 90);
-    path.AddArc(rect.GetRight() - d, rect.GetBottom() - d, d, d, 0, 90);
-    path.AddArc(rect.X, rect.GetBottom() - d, d, d, 90, 90);
-    path.CloseFigure();
-}
-
-// 把 draw 畫好的內容用 UpdateLayeredWindow 貼到 wnd（32 位元預乘 alpha 的 DIB）；跟 output_chip.cpp 同一套
-void present_layered(HWND wnd, const POINT* origin, int width, int height, const std::function<void(Gdiplus::Graphics&)>& draw,
-    BYTE alpha = 255)
-{
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* bits{};
-    const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-    const wil::unique_hdc memory_dc(CreateCompatibleDC(screen_dc.get()));
-    const wil::unique_hbitmap bitmap(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!bitmap || !bits)
-        return;
-    const auto _select_bitmap = wil::SelectObject(memory_dc.get(), bitmap.get());
-
-    {
-        Gdiplus::Bitmap canvas(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
-        Gdiplus::Graphics g(&canvas);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-        g.Clear(Gdiplus::Color(0, 0, 0, 0));
-        draw(g);
-    }
-
-    SIZE size{width, height};
-    POINT source{0, 0};
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
-    UpdateLayeredWindow(wnd, screen_dc.get(), const_cast<POINT*>(origin), &size, memory_dc.get(), &source, 0, &blend, ULW_ALPHA);
-}
-
-std::unique_ptr<Gdiplus::FontFamily> create_font_family()
-{
-    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-
-    if (family->GetLastStatus() != Gdiplus::Ok)
-        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-
-    return family;
-}
-
-Gdiplus::FontStyle pick_font_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
-        return Gdiplus::FontStyleBold;
-    return Gdiplus::FontStyleItalic;
-}
+// 主題字型的字族與樣式統一用 nocturne_surface.h 那份（2026-12-01 抽共用）
+using nocturne_surface::regular_style;
+using nocturne_surface::theme_family;
 
 // 圖示字型：Windows 10 是 Segoe MDL2 Assets，Windows 11 還有 Segoe Fluent Icons。建一次放著不釋放（GDI+ 關閉後才釋放會出錯）
 const Gdiplus::FontFamily* icon_family()
@@ -331,12 +266,10 @@ public:
         y = std::max<LONG>(y, monitor_info.rcWork.top - m_shadow);
         m_origin = {x, y};
 
-        // 剛彈出：從全透明淡入；淡出到一半又被叫出來：從目前的透明度接著淡入；已經完整顯示：什麼都不變
+        // 剛彈出：從全透明淡入並往上浮；淡出到一半又被叫出來：從目前的透明度與位置接著跑回來；已經完整顯示：什麼都不變
         const auto was_visible = visible();
-        if (!was_visible)
-            m_alpha = 0.f;
-        begin_fade(+1);
         render();
+        open_motion();
         if (!was_visible)
             ShowWindow(m_wnd, SW_SHOWNOACTIVATE);
     }
@@ -345,8 +278,12 @@ public:
     void hide(bool animate = false)
     {
         if (animate && visible()) {
-            if (m_fade_dir != -1)
-                begin_fade(-1);
+            m_motion.close([this] {
+                const auto zone = m_zone_wnd;
+                hide_now();
+                if (zone && IsWindow(zone))
+                    SendMessage(zone, wm_popup_hidden, 0, 0);
+            });
             return;
         }
         hide_now();
@@ -355,17 +292,16 @@ public:
     // 游標又回到圖示或滑桿上：淡出到一半就改回淡入
     void cancel_fade_out()
     {
-        if (m_fade_dir == -1)
-            begin_fade(+1);
+        if (m_motion.closing())
+            open_motion();
     }
 
     // 視窗開著而且不在淡出中（圖示的反白框依這個決定要不要亮）
-    bool shown() const { return visible() && m_fade_dir != -1; }
+    bool shown() const { return visible() && !m_motion.closing(); }
 
     void hide_now()
     {
-        stop_fade();
-        m_alpha = 0.f;
+        m_motion.hide_now();
         if (m_dragging) {
             m_dragging = false;
             if (GetCapture() == m_wnd)
@@ -392,49 +328,8 @@ public:
     }
 
 private:
-    void stop_fade()
-    {
-        m_fade_dir = 0;
-        if (m_wnd)
-            KillTimer(m_wnd, fade_timer_id);
-    }
-
-    // 往 dir（+1 淡入、−1 淡出）的方向開始淡；已經在目標透明度就不動
-    void begin_fade(int dir)
-    {
-        const auto target = dir > 0 ? 255.f : 0.f;
-        if (!m_wnd || m_alpha == target) {
-            stop_fade();
-            return;
-        }
-        m_fade_dir = dir;
-        m_fade_tick = GetTickCount64();
-        SetTimer(m_wnd, fade_timer_id, fade_frame_ms, nullptr);
-    }
-
-    // 依實際經過的時間推進透明度（計時器被別的元件拖慢時，動畫總長度仍然一樣）
-    void step_fade()
-    {
-        if (m_fade_dir == 0)
-            return;
-        const auto now = GetTickCount64();
-        const auto elapsed = static_cast<float>(now - m_fade_tick);
-        m_fade_tick = now;
-        const auto duration = static_cast<float>(m_fade_dir > 0 ? fade_in_ms : fade_out_ms);
-        m_alpha = std::clamp(m_alpha + static_cast<float>(m_fade_dir) * 255.f * elapsed / duration, 0.f, 255.f);
-
-        if (m_fade_dir > 0 && m_alpha >= 255.f) {
-            stop_fade();
-            render();
-        } else if (m_fade_dir < 0 && m_alpha <= 0.f) {
-            const auto zone = m_zone_wnd;
-            hide_now();
-            if (zone && IsWindow(zone))
-                SendMessage(zone, wm_popup_hidden, 0, 0);
-        } else {
-            render();
-        }
-    }
+    // 滑桿在圖示上方：收起時的位置在定位下方，出現時往上浮
+    void open_motion() { m_motion.open(dip(nocturne_popup_motion::shift_dip)); }
 
     bool ensure_window(HWND zone_wnd)
     {
@@ -463,7 +358,16 @@ private:
         m_wnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, popup_class_name, L"", WS_POPUP, 0, 0, 1,
             1, owner, nullptr, core_api::get_my_instance(), nullptr);
         m_owner = owner;
-        return m_wnd != nullptr;
+        if (!m_wnd)
+            return false;
+        nocturne_popup_motion::disable_system_transitions(m_wnd);
+        m_motion.attach(m_wnd, [this](int dy, BYTE alpha) {
+            POINT origin{m_origin.x, m_origin.y + dy};
+            m_buffer.present(m_wnd, nullptr, &origin, alpha);
+        });
+        // 離開時收慢一點（使用者 2026-12-08：原本 0.16 秒先快後慢「離開時有點快」）
+        m_motion.set_close(nocturne_popup_motion::gentle_close_ms, nocturne_popup_motion::Curve::in_out);
+        return true;
     }
 
     // 每次彈出時重算（縮放可能變了）
@@ -483,12 +387,13 @@ private:
         m_track_bottom = m_track_top + m_track_len;
     }
 
+    // 畫好放進緩衝，再照目前的位移與不透明度貼上去
     void render()
     {
-        if (!m_wnd)
+        if (!m_wnd || !m_buffer.ensure(m_width, m_height))
             return;
-        present_layered(m_wnd, &m_origin, m_width, m_height, [this](Gdiplus::Graphics& g) { draw(g); },
-            static_cast<BYTE>(m_alpha + 0.5f));
+        nocturne_layered::paint(m_buffer, [this](Gdiplus::Graphics& g) { draw(g); });
+        m_motion.repaint();
     }
 
     void draw(Gdiplus::Graphics& g) const
@@ -515,7 +420,7 @@ private:
         const auto level_colour = muted ? muted_grey_colour : bright_colour;
         {
             Gdiplus::GraphicsPath track;
-            add_round_rect(track,
+            add_rounded(track,
                 Gdiplus::RectF(centre_x - track_w / 2, static_cast<float>(m_track_top), track_w, static_cast<float>(m_track_len)),
                 track_w / 2);
             const Gdiplus::SolidBrush brush(track_colour);
@@ -523,7 +428,7 @@ private:
         }
         if (static_cast<float>(m_track_bottom) - thumb_y > track_w) {
             Gdiplus::GraphicsPath level;
-            add_round_rect(level,
+            add_rounded(level,
                 Gdiplus::RectF(centre_x - track_w / 2, thumb_y, track_w, static_cast<float>(m_track_bottom) - thumb_y),
                 track_w / 2);
             const Gdiplus::SolidBrush brush(level_colour);
@@ -551,8 +456,8 @@ private:
             text = buffer;
         }
 
-        const auto family = create_font_family();
-        const Gdiplus::Font font(family.get(), dip_f(bubble_font_dip), pick_font_style(*family), Gdiplus::UnitPixel);
+        const auto family = theme_family();
+        const Gdiplus::Font font(family.get(), dip_f(bubble_font_dip), regular_style(*family), Gdiplus::UnitPixel);
         Gdiplus::StringFormat format(Gdiplus::StringFormat::GenericTypographic());
         format.SetAlignment(Gdiplus::StringAlignmentCenter);
         format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -609,6 +514,9 @@ private:
 
     LRESULT on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     {
+        if (m_motion.on_message(msg))
+            return 0;
+
         switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
@@ -663,12 +571,6 @@ private:
             nudge_volume(GET_WHEEL_DELTA_WPARAM(wp));
             refresh();
             return 0;
-        case WM_TIMER:
-            if (wp == fade_timer_id) {
-                step_fade();
-                return 0;
-            }
-            break;
         case WM_SETCURSOR:
             SetCursor(LoadCursor(nullptr, IDC_ARROW));
             return TRUE;
@@ -683,10 +585,8 @@ private:
     POINT m_origin{};
     bool m_tracking{};
     bool m_dragging{};
-    // 淡入淡出：透明度 0～255、方向（+1 淡入、−1 淡出、0 沒在淡）、上一格的時間
-    float m_alpha{};
-    int m_fade_dir{};
-    ULONGLONG m_fade_tick{};
+    nocturne_layered::Buffer m_buffer;
+    nocturne_popup_motion::Motion m_motion;
     // 這一次彈出時算好的尺寸（像素）：視窗、膠囊、軌道
     int m_shadow{};
     int m_room{};
@@ -721,21 +621,13 @@ void schedule_hover(HWND zone_wnd)
 
 // ---------------------------------------------------------------------------------------------------------------
 // 圖示視窗：分割面板的分層子視窗，蓋在 main.xml 留給靜音鈕的位置上
+// 視窗外殼（建立、銷毀、貼圖、排版批次）在 nocturne_bar_child.h，跟輸出裝置顯示共用
 // ---------------------------------------------------------------------------------------------------------------
-std::vector<Zone*>& live_zones()
-{
-    static std::vector<Zone*> zones;
-    return zones;
-}
+class Zone : public nocturne_bar_child::LayeredChild<Zone> {
+    friend LayeredChild;
 
-class Zone {
 public:
-    static LRESULT CALLBACK s_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp);
-    static Zone* from(HWND wnd) { return reinterpret_cast<Zone*>(GetWindowLongPtr(wnd, GWLP_USERDATA)); }
-
-    void set_bar_rect(const RECT& rect) { m_bar_rect = rect; }
-    // 給排版批次（defer_layout）用：視窗該放的位置（分割面板座標），空矩形＝要藏起來
-    RECT target_rect() { return compute_layout(); }
+    static constexpr const wchar_t* window_class = zone_class_name;
 
     void apply_layout()
     {
@@ -759,20 +651,6 @@ public:
         }
 
         render();
-    }
-
-    void render()
-    {
-        if (!m_wnd || !IsWindowVisible(m_wnd))
-            return;
-
-        RECT client{};
-        GetClientRect(m_wnd, &client);
-        if (client.right <= 0 || client.bottom <= 0)
-            return;
-
-        present_layered(m_wnd, nullptr, client.right, client.bottom,
-            [&](Gdiplus::Graphics& g) { draw(g, client.right, client.bottom); });
     }
 
     void show_popup()
@@ -833,7 +711,7 @@ private:
         if (lit) {
             const auto size = static_cast<float>(dip(highlight_size_dip));
             Gdiplus::GraphicsPath path;
-            add_round_rect(path,
+            add_rounded(path,
                 Gdiplus::RectF((static_cast<float>(width) - size) / 2, (static_cast<float>(height) - size) / 2, size, size),
                 static_cast<float>(dip(highlight_radius_dip)));
             const Gdiplus::SolidBrush brush(Gdiplus::Color(m_pressed ? 40 : 23, 255, 255, 255));
@@ -856,46 +734,25 @@ private:
             Gdiplus::RectF(0.f, 0.f, static_cast<float>(width), static_cast<float>(height)), &format, &brush);
     }
 
+    void on_destroy()
+    {
+        if (g_active_zone == this) {
+            Popup::instance().hide();
+            g_active_zone = nullptr;
+        }
+    }
+
+    static void on_last_destroyed() { Popup::instance().destroy(); }
+
     LRESULT on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         switch (msg) {
-        case WM_NCCREATE:
-            m_wnd = wnd;
-            SetWindowLongPtr(wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-            live_zones().push_back(this);
-            break;
-        case WM_NCDESTROY: {
-            if (g_active_zone == this) {
-                Popup::instance().hide();
-                g_active_zone = nullptr;
-            }
-            auto& zones = live_zones();
-            zones.erase(std::remove(zones.begin(), zones.end(), this), zones.end());
-            if (zones.empty())
-                Popup::instance().destroy();
-            SetWindowLongPtr(wnd, GWLP_USERDATA, 0);
-            delete this;
-            return DefWindowProc(wnd, msg, wp, lp);
-        }
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT: {
-            // 分層視窗的畫面由 render() 貼上去，這裡只要把更新區域標成已處理
-            PAINTSTRUCT ps{};
-            BeginPaint(wnd, &ps);
-            EndPaint(wnd, &ps);
-            return 0;
-        }
         case WM_SHOWWINDOW:
             if (!wp)
                 hide_popup();
             break;
         case WM_MOUSEMOVE:
-            if (!m_tracking) {
-                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, wnd, 0};
-                if (TrackMouseEvent(&tme))
-                    m_tracking = true;
-            }
+            track_mouse_leave();
             if (!m_hot) {
                 m_hot = true;
                 g_hover.zone = true;
@@ -938,12 +795,6 @@ private:
             render();
             return 0;
         }
-        case WM_CAPTURECHANGED:
-            if (m_pressed) {
-                m_pressed = false;
-                render();
-            }
-            break;
         case WM_MOUSEWHEEL:
             nudge_volume(GET_WHEEL_DELTA_WPARAM(wp));
             show_popup();
@@ -975,28 +826,7 @@ private:
 
         return DefWindowProc(wnd, msg, wp, lp);
     }
-
-    HWND m_wnd{};
-    RECT m_bar_rect{};
-    bool m_hot{};
-    bool m_tracking{};
-    bool m_pressed{};
 };
-
-LRESULT CALLBACK Zone::s_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    Zone* zone = from(wnd);
-
-    if (msg == WM_NCCREATE) {
-        zone = new Zone();
-        return zone->on_message(wnd, msg, wp, lp);
-    }
-
-    if (!zone)
-        return DefWindowProc(wnd, msg, wp, lp);
-
-    return zone->on_message(wnd, msg, wp, lp);
-}
 
 // 別的地方改了音量（鍵盤、媒體鍵、別的音量控制項）也要跟著更新圖示與滑桿
 class VolumePlayCallback : public play_callback_static {
@@ -1014,7 +844,7 @@ public:
     void on_playback_time(double time) override {}
     void on_volume_change(float new_value) override
     {
-        for (const auto zone : live_zones())
+        for (const auto zone : Zone::live())
             zone->render();
         Popup::instance().refresh();
     }
@@ -1031,28 +861,13 @@ int time_col_right_dip()
 
 void refresh_layouts()
 {
-    for (const auto zone : live_zones())
+    for (const auto zone : Zone::live())
         zone->apply_layout();
 }
 
 HWND create(HWND parent)
 {
-    static const auto class_registered = [] {
-        WNDCLASSEX window_class{};
-        window_class.cbSize = sizeof(window_class);
-        window_class.style = CS_HREDRAW | CS_VREDRAW;
-        window_class.lpfnWndProc = Zone::s_wndproc;
-        window_class.hInstance = core_api::get_my_instance();
-        window_class.hCursor = LoadCursor(nullptr, IDC_HAND);
-        window_class.lpszClassName = zone_class_name;
-        return RegisterClassEx(&window_class) != 0;
-    }();
-
-    if (!class_registered)
-        return nullptr;
-
-    const auto wnd = CreateWindowEx(WS_EX_LAYERED, zone_class_name, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, parent,
-        nullptr, core_api::get_my_instance(), nullptr);
+    const auto wnd = Zone::create_window(parent);
 
     // GDI+ 字型表暖機做完要重排：暖機沒做完時 compute_layout() 傳回空矩形。只登記一次
     if (wnd) {
@@ -1068,30 +883,12 @@ HWND create(HWND parent)
 
 void layout(HWND wnd, const RECT& bar_rect)
 {
-    if (const auto zone = Zone::from(wnd)) {
-        zone->set_bar_rect(bar_rect);
-        zone->apply_layout();
-    }
+    Zone::layout(wnd, bar_rect);
 }
 
 HDWP defer_layout(HDWP dwp, HWND wnd, const RECT& bar_rect)
 {
-    const auto zone = Zone::from(wnd);
-    if (!zone)
-        return dwp;
-
-    zone->set_bar_rect(bar_rect);
-    const auto target = zone->target_rect();
-
-    if (IsRectEmpty(&target)) {
-        if (IsWindowVisible(wnd))
-            return DeferWindowPos(dwp, wnd, nullptr, 0, 0, 0, 0,
-                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        return dwp;
-    }
-
-    return DeferWindowPos(dwp, wnd, HWND_TOP, target.left, target.top, target.right - target.left,
-        target.bottom - target.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    return Zone::defer_layout(dwp, wnd, bar_rect);
 }
 
 // 設定頁的開關：寫入（勾選、Reset page 都算）時重排圖示，輸出裝置顯示的位置也跟著變（右邊那串的寬度不同），

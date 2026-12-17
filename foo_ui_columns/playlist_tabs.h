@@ -12,6 +12,29 @@ void g_on_tabs_font_change();
 void remove_playlist_helper(size_t index);
 constexpr unsigned SWITCH_TIMER_ID = 670u;
 
+// ---- Nocturne（2026-12-14）：大資料夾專用清單不出現在分頁列 ----
+// 自編版 Album list 替 5,000 首以上的資料夾各建一份自己的播放清單（點了只切換，不用清空再加入），
+// 清單上寫了一個屬性當標記。分頁列不替這些清單建分頁；它們作用中時亮的是主清單（「目前選取資料夾」，
+// Album list 也替它寫了標記）那一頁，使用者看到的還是同一個分頁，只是背後換了一份。
+// 所以「第 N 個分頁」不再等於「第 N 份清單」，兩邊一律經過下面兩個換算。
+// 專用清單排在哪裡都可以（不靠「排最後」這種約定）；清單只有一二十份，每次換算走一遍
+//
+// 第 tab 個分頁是第幾份清單；超出範圍回傳 pfc_infinite
+size_t tab_to_playlist(size_t tab);
+// 第 playlist 份清單是第幾個分頁；專用清單回傳主清單那一頁，沒有主清單回傳 pfc_infinite
+size_t playlist_to_tab(size_t playlist);
+// 有分頁的清單有幾份
+size_t get_tab_playlist_count();
+// 要切到 playlist 時實際該切到哪一份：playlist 是主清單、而資料夾清單最後看的是某份專用清單（還在）時，回傳那份專用清單。
+// 專用清單作用中時切去別的分頁再點回「目前選取資料夾」，回到的才是剛剛看的那一份
+size_t resolve_tab_activation(size_t playlist);
+// 把第 from 份清單移到第 to 份的位置，中間的往旁邊挪一格
+void move_playlist(size_t from, size_t to);
+// 分頁列建立時呼叫：設環境變數 NOCTURNE_TABS_HIDE_FOLDER_LISTS 告訴 Album list「這個分頁列會藏專用清單」
+// （它看到才啟用專用清單，配舊版 Columns UI 時不會多出一排分頁；用環境變數是因為只在這次執行有效，不會留在設定裡），
+// 並記下現在作用中的是不是資料夾清單（fb2k 開機時還原上次作用中的清單，不會送切換的回呼）
+void init_folder_playlists();
+
 class PlaylistTabs
     : public uie::container_uie_window_v3_t<uie::splitter_window_v2>
     , public playlist_callback {
@@ -111,7 +134,7 @@ public:
 
     void kill_switch_timer();
 
-    void switch_to_playlist_delayed2(unsigned idx);
+    void switch_to_playlist_delayed2(size_t idx);
 
     static const GUID extension_guid;
 
@@ -134,6 +157,11 @@ public:
     unsigned get_type() const override;
     static void on_font_change();
     bool create_tabs();
+    // Nocturne（2026-12-14）：照現在的清單把分頁列對一次（跳過專用清單）。算出該有哪些分頁、名稱各是什麼，
+    // 跟分頁列現有的比：數量一樣只改名稱不同的那幾頁，數量不同才整列重建；最後亮對的那一頁
+    void sync_tabs();
+    // 清單有增減：先看自動隱藏要不要建立或拿掉整個分頁列，沒有才對分頁
+    void on_playlists_changed();
 
     void create_child();
     void destroy_child();
@@ -172,13 +200,18 @@ private:
 
     WNDPROC tabproc{nullptr};
 
+    // 分頁列上現在有哪些分頁（名稱），sync_tabs 拿來跟該有的比
+    std::vector<std::string> m_tab_names;
+
     bool m_dragging{false};
+    // 正在拖的是第幾個分頁（分頁索引，不是清單索引）
     size_t m_dragging_idx{0};
     RECT m_dragging_rect{};
 
     bool m_playlist_switched{false};
     bool m_switch_timer{false};
-    unsigned m_switch_playlist{0};
+    // 延遲切換要切到第幾份清單（清單索引）
+    size_t m_switch_playlist{0};
     bool initialised{false};
     bool m_ignore_next_wm_syschar_message{};
 

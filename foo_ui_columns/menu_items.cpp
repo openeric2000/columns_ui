@@ -17,6 +17,7 @@
 #include "config.h"
 #include "nocturne_text.h"
 #include "next_track_toast.h"
+#include "orphan_playback.h"
 #include "volume_chip.h"
 #include "expanded_cover_bg.h"
 #include "now_playing_cover_zoom.h"
@@ -25,6 +26,12 @@
 #include "playlist_item_helpers.h"
 #include "cover_line.h"
 #include "listening_log.h"
+#include "nocturne_list_plays.h"
+#include "nocturne_list_rows.h"
+#include "nocturne_header_thumb.h"
+#include "now_playing_dsd_source.h"
+#include "now_playing_early_switch.h"
+#include "now_playing_lyric_early.h"
 
 namespace cui::main_menu {
 
@@ -41,8 +48,33 @@ constexpr GUID view_layout_presets{0xc36ef588, 0xabdf, 0x495e, {0xa7, 0xd4, 0xd0
 constexpr GUID view_mode_popup{0x7859ac67, 0xf8b4, 0x461c, {0x9b, 0xc3, 0xd1, 0x33, 0x62, 0xa1, 0x60, 0x7e}};
 constexpr GUID view_mode_toggle_part{0xe3924405, 0x484d, 0x468c, {0x87, 0xdf, 0xc9, 0x46, 0xd1, 0x42, 0xe1, 0xab}};
 constexpr GUID view_mode_modes_part{0xdb6a0be7, 0x45b3, 0x47b7, {0xb0, 0x26, 0xf7, 0x6b, 0x9c, 0xf4, 0x36, 0x7e}};
+// 自編版新增（2026-12-14，聆聽紀錄公開版計畫書 Step 8）：主選單頂層的「Nocturne」，放在「說明」前面。
+// 只有公開版有：這是給公開版使用者找紀錄頁的入口，個人版、開發版、朋友版不加（使用者 2026-12-14：自己用 Firefox 書籤）
+#ifdef NOCTURNE_PUBLIC_BUILD
+constexpr GUID nocturne_popup{0x19017c78, 0x2915, 0x484b, {0xbc, 0x67, 0x66, 0xb2, 0xe5, 0x33, 0x43, 0x8b}};
+#endif
 
 namespace {
+
+#ifdef NOCTURNE_PUBLIC_BUILD
+// fb2k 內建的頂層是連號（2026-12-14 在 219 實測 v2.26.1：檔案 0、編輯 1、檢視 2、播放 3、媒體庫 4、說明 5），中間插不進去。
+// 所以跟「媒體庫」同值，排序同值時 fb2k 內建的排前面（menu_helpers::is_core_main_menu_root），就接在媒體庫後面、說明前面。
+// 排序值每次照媒體庫現在的值給，以後 fb2k 改了數字也跟得上；找不到媒體庫就排最後
+class NocturneMenuGroup : public mainmenu_group_popup_impl {
+public:
+    NocturneMenuGroup() : mainmenu_group_popup_impl(nocturne_popup, GUID{}, 0, nocturne_text::menu_group_name) {}
+
+    t_uint32 get_sort_priority() override
+    {
+        for (const auto group : mainmenu_group::enumerate())
+            if (group->get_guid() == mainmenu_groups::library)
+                return group->get_sort_priority();
+        return mainmenu_commands::sort_priority_dontcare;
+    }
+};
+
+service_factory_single_t<NocturneMenuGroup> _mainmenu_group_nocturne_popup;
+#endif // NOCTURNE_PUBLIC_BUILD
 
 mainmenu_group_factory _mainmenu_group_view_columns_part(
     view_columns_part, mainmenu_groups::view, mainmenu_commands::sort_priority_base + 1);
@@ -681,8 +713,11 @@ public:
 
     void on_playback_pause(bool state) override
     {
+        // ASIO 原生 DSD 跳轉、換歌後停住過的這首，fb2k 回報的位置比聲音慢約 1 秒，暫停時改記定錨時鐘的位置
+        // （2026-11-30，見 now_playing_dsd_source.h 的 stalled_pause_position）
         if (state)
-            set_paused_position(playback_control::get()->playback_get_position());
+            set_paused_position(
+                dsd_source::stalled_pause_position().value_or(playback_control::get()->playback_get_position()));
         else
             clear_paused_position();
     }
@@ -885,6 +920,8 @@ void start_refresh()
     auto items = std::make_shared<metadb_handle_list>();
     library_manager::get()->get_all_items(*items);
     std::thread([items] {
+        // 不急：開機時第一次算剛好碰上 Album list 平行建樹（CPU 全滿），讓建樹先用（2026-12-16，見 listening_log.cpp 的 on_library_ready）
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         std::vector<uint32_t> counts;
         counts.reserve(items->get_count());
         for (size_t index = 0; index < items->get_count(); ++index) {
@@ -972,35 +1009,80 @@ std::optional<std::string> text_for(metadb_handle* handle)
 // 以及 %cui_now_playing_style%（展開頁樣式 1～3）
 // 以及 %cui_paused_position_ms%／%cui_paused_length_ms%（暫停時的位置與曲長，毫秒；沒在暫停時不存在）
 // 以及 %cui_now_playing_file%（這一列的歌就是正在播放的檔案時為 1，否則不存在；播放清單的 ▶ 標記用）
+// 以及 %cui_quality_tier%（音質等級 1 有損、2 CD、3 Hi-Res、4 DSD；main.xml 規格列、封面下那排的上色用）
 // 標題格式可能在別的執行緒算，所以展開狀態讀 atomic，不碰分割面板本身；樣式只是單一 32 位元整數設定值，直接讀
 class NowPlayingViewFieldProvider : public metadb_display_field_provider {
 public:
-#ifdef NOCTURNE_PUBLIC_BUILD
-    // 公開版沒有聆聽紀錄（listening_log.cpp），最後三個新播放次數欄位（%cui_play_count% 等，Step 8）不提供
-    t_uint32 get_field_count() override { return 21; }
-#else
-    t_uint32 get_field_count() override { return 24; }
-#endif
+    // 公開版 2.1 起也有聆聽紀錄（listening_log.cpp），欄位跟個人版一樣多（聆聽紀錄公開版計畫書 Step 7）
+    t_uint32 get_field_count() override { return 32; }
     void get_field_name(t_uint32 index, pfc::string_base& out) override
     {
         constexpr const char* names[]{"cui_now_playing_expanded", "cui_now_playing_style", "cui_paused_position_ms",
             "cui_paused_length_ms", "cui_now_playing_file", "cui_time_text", "cui_volume_icon", "cui_expanded_bg",
             "cui_now_playing_mode", "cui_now_playing_mode_toast", "cui_queue_allow_duplicates", "cui_expanded_compact",
             "cui_cover_line", "cui_next_title", "cui_next_artist", "cui_last_played_ago", "cui_repeat_streak",
-            "cui_play_rank", "cui_list_marquee", "cui_time_remaining", "cui_time_left", "cui_play_count",
-            "cui_last_played", "cui_listened_seconds"};
+            "cui_play_rank", "cui_list_marquee", "cui_time_remaining", "cui_time_left", "cui_quality_tier",
+            "cui_play_count", "cui_last_played", "cui_listened_seconds", "cui_counts_ready", "cui_focus_stand_in",
+            "cui_list_plays", "cui_list_rows", "cui_header_thumb_400", "cui_header_thumb_600", "cui_header_thumb_800"};
         out = names[index];
     }
 
     bool process_field(t_uint32 index, metadb_handle* handle, titleformat_text_out* out) override
     {
+        // %cui_header_thumb_400%／_600%／_800%（2026-12-14）：這一列的歌的封面，背景縮好的小圖（短邊 400／600／800）；
+        // 「t1|指紋|寬|高|格式|base64」、「none」、「wait」（隔 15 ms 再問）、「error」，見 nocturne_header_thumb.h。
+        // 標頭網頁原本要整張原圖的 base64，大封面主執行緒卡 100～250 ms。只查記憶體、排背景工作，不碰硬碟
+        if (index >= 29 && index <= 31) {
+            if (!handle)
+                return false;
+            const auto text = cui::header_thumb::field_text(index - 29, metadb_handle_ptr(handle));
+            out->write(titleformat_inputtypes::meta, text.c_str(), text.size());
+            return true;
+        }
+
+        // %cui_list_rows%（2026-12-14）：作用中清單每一首的 7 個欄位（標頭整份重算用），每讀一次給下一段；
+        // 還沒算好寫「wait」，同時開始分批算（nocturne_list_rows.h）。標頭網頁原本一次取完，5 萬首卡 0.46 秒。
+        // 跟歌無關，沒有 handle 也回答
+        if (index == 28) {
+            const auto text = cui::list_rows::field_text();
+            out->write(titleformat_inputtypes::meta, text.c_str(), text.size());
+            return true;
+        }
+
+        // %cui_list_plays%（2026-12-14）：作用中清單的「共播放」總和，寫「總和|首數|清單位置」；還沒算好寫「wait」，
+        // 同時開始分批算（nocturne_list_plays.h）。標頭網頁原本自己取整份清單每一首的次數來加，5 萬首卡 0.2 秒。
+        // 跟歌無關，沒有 handle 也回答
+        if (index == 27) {
+            out->write(titleformat_inputtypes::meta, cui::list_plays::field_text().c_str());
+            return true;
+        }
+
+        // %cui_focus_stand_in%（2026-12-08）：換資料夾後的歌尾，孤立播放處理替核心把焦點移到下一列（orphan_playback.h）時，
+        // 寫「清單|代移的那列|正在播那首」（從 0 起算），標頭的封面照正在播那首；沒有代移時不存在。跟歌無關，沒有 handle 也回答
+        if (index == 26) {
+            const auto text = cui::orphan_playback::stand_in_text();
+            if (!text)
+                return false;
+            out->write(titleformat_inputtypes::meta, text->c_str());
+            return true;
+        }
+
+        // %cui_counts_ready%：新播放次數的次數表載入完為 1、還沒為 0（2026-12-02）。
+        // 開機時標頭先用 foo_playcount 的舊值算「共播放 N 次」，載入完要重取；標頭網頁每秒讀一次這個欄位，變成 1 才重取。
+        // 跟歌無關，沒有 handle 也回答
+        if (index == 25) {
+            const bool ready = cui::listening_log::counts_ready();
+            out->write(titleformat_inputtypes::meta, ready ? "1" : "0");
+            return ready;
+        }
+
         // 新的播放次數（2026-11-23，聆聽紀錄 Step 8；見 listening_log.h）：版面、播放清單、標頭用它們取代 foo_playcount 的欄位。
         // %cui_play_count%：新的播放次數
         // %cui_last_played%：新的最後播放（YYYY-MM-DD HH:MM:SS）
         // %cui_listened_seconds%：新的累計聆聽秒數（整數），取代版面原本的 $mul(%play_count%,%length_seconds%)
         // 0 次、沒播過時跟 foo_playcount 一模一樣：寫「0」「N/A」，條件判斷的真假也照它（使用者 11/23：清單沒播過的要顯示 0）。
         // 次數表還沒載入完（剛啟動那一下）直接用 foo_playcount 的舊值，畫面不會閃成空白
-        if (index >= 21 && index <= 23) {
+        if (index >= 22 && index <= 24) {
             if (!handle)
                 return false;
             static titleformat_object::ptr fallback[3];
@@ -1039,8 +1121,8 @@ public:
             const auto write_live = [&] {
                 pfc::string8 live;
                 pfc::string8 truth;
-                handle->format_title(nullptr, live, fallback[index - 21], nullptr);
-                handle->format_title(nullptr, truth, fallback_if[index - 21], nullptr);
+                handle->format_title(nullptr, live, fallback[index - 22], nullptr);
+                handle->format_title(nullptr, truth, fallback_if[index - 22], nullptr);
                 out->write(titleformat_inputtypes::meta, live.c_str());
                 return std::string_view(truth.c_str()) == "1";
             };
@@ -1049,14 +1131,14 @@ public:
                 return truth;
             };
 
-            if (index == 21) {
+            if (index == 22) {
                 const auto count = cui::listening_log::play_count(handle);
                 if (!count)
                     return write_live();
                 return write(pfc::format_uint(*count).get_ptr(),
                     *count > 0 || empty_truth(zero_truth, "%play_count%", "0"));
             }
-            if (index == 22) {
+            if (index == 23) {
                 const auto last = cui::listening_log::last_played(handle);
                 if (!last)
                     return write_live();
@@ -1069,6 +1151,29 @@ public:
                 return write_live();
             const auto whole = static_cast<uint64_t>(std::max(0.0, *seconds));
             return write(pfc::format_uint(whole).get_ptr(), whole > 0 || empty_truth(zero_truth, "%play_count%", "0"));
+        }
+
+        // %cui_quality_tier%：音質等級（2026-12-01，Step 14 抽共用）。main.xml 原本在規格列四個編碼字、封面下那排四個等級字
+        // 各寫一份完整的判斷（共 8 份），改成都讀這個欄位。規則照 2026-11-15 使用者定的：
+        //   DSD → 4；沒有位元數（有損）→ 1；位元數 ≥24 且取樣率 ≥48 kHz → 3（Hi-Res）；其他無損 → 2（CD）
+        // 直接拿原本那段標題格式來算，%codec% 的推算方式（沒有 codec 資訊時看副檔名等）跟以前一模一樣。
+        // 沒有歌時照舊算成 1（以前空的欄位走到「沒有位元數」那支）
+        if (index == 21) {
+            if (!handle) {
+                out->write(titleformat_inputtypes::meta, "1");
+                return true;
+            }
+            static titleformat_object::ptr tier_script;
+            static std::once_flag tier_compiled;
+            std::call_once(tier_compiled, [] {
+                titleformat_compiler::get()->compile_safe(tier_script,
+                    "$if($strstr($upper(%codec%),DSD),4,"
+                    "$if(%__bitspersample%,$ifgreater(%__bitspersample%,23,$ifgreater(%samplerate%,47999,3,2),2),1))");
+            });
+            pfc::string8 tier;
+            handle->format_title(nullptr, tier, tier_script, nullptr);
+            out->write(titleformat_inputtypes::meta, tier.c_str());
+            return true;
         }
 
         // %cui_time_remaining%：播放列時間後半段要顯示剩餘時間時為 1，顯示曲長時不存在（2026-11-22）
@@ -1285,6 +1390,14 @@ const MainMenuCommand show_now_playing_cover{show_now_playing_cover_id, nocturne
                 album_art_ids::cover_front);
     }};
 
+// 自編版新增（2026-12-14，聆聽紀錄公開版計畫書 Step 8）：Nocturne/開啟聆聽紀錄，用預設瀏覽器開紀錄頁（只有公開版有）
+#ifdef NOCTURNE_PUBLIC_BUILD
+constexpr GUID open_listening_history_id{0xe61252e0, 0xd149, 0x4cdd, {0x8e, 0xc3, 0x12, 0x40, 0x95, 0xb5, 0x92, 0x39}};
+const MainMenuCommand open_listening_history{open_listening_history_id, nocturne_text::open_listening_history_name,
+    nocturne_text::open_listening_history_description,
+    [] { cui::listening_log::open_stats_page(core_api::get_main_window()); }};
+#endif
+
 // 自編版新增：主題字型。2026-11-12 起打開設定頁的「字型」分頁（舊對話框退休；命令名稱與 GUID 不變，綁過的快速鍵照用）
 const MainMenuCommand theme_font{theme_font_id, nocturne_text::theme_font_name, nocturne_text::theme_font_description,
     [] { prefs::show_nocturne_font_tab(); }};
@@ -1499,6 +1612,11 @@ service_factory_single_t<MainMenuCommands> _mainmenu_commands_playlist_font(
 service_factory_single_t<MainMenuCommands> _mainmenu_commands_view_misc(
     mainmenu_groups::view, mainmenu_commands::sort_priority_dontcare, focus_filter_search);
 
+#ifdef NOCTURNE_PUBLIC_BUILD
+service_factory_single_t<MainMenuCommands> _mainmenu_commands_nocturne(
+    groups::nocturne_popup, mainmenu_commands::sort_priority_base, open_listening_history);
+#endif
+
 service_factory_single_t<MainMenuCommands> _mainmenu_commands_view_mode_toggle(
     groups::view_mode_toggle_part, mainmenu_commands::sort_priority_dontcare, toggle_mode);
 
@@ -1620,6 +1738,26 @@ std::optional<double> get_paused_position()
     return static_cast<double>(position) / 1000.0;
 }
 
+DisplayPosition get_display_position(bool paused)
+{
+    // 暫停時記下的位置已經是定錨時鐘的值（見 PausedPositionPlayCallback::on_playback_pause），所以暫停中不用再看定錨
+    if (!paused) {
+        // 原生 DSD 換歌、畫面已經提早換成下一首（2026-12-11，見 now_playing_early_switch.h）：從提早那一刻起算
+        if (const auto early = early_switch::elapsed())
+            return {*early, true};
+        if (const auto anchored = dsd_source::stalled_track_position())
+            return {*anchored, true};
+    }
+
+    auto source = playback_control::get()->playback_get_position();
+    // 暫停中 ASIO+DSD 回報的位置會前後跳，改用按下暫停時記下的位置
+    if (paused) {
+        if (const auto paused_position = get_paused_position())
+            source = *paused_position;
+    }
+    return {source, false};
+}
+
 fbh::ConfigBool show_remaining_time(
     GUID{0x9b4d6e21, 0x73fa, 0x4c08, {0xa5, 0x1e, 0x3d, 0x92, 0xc7, 0x60, 0xb8, 0x4f}}, false,
     [](bool, bool, std::optional<uint32_t>) { fb2k::inMainThread([] { refresh_layout_fields(); }); });
@@ -1632,7 +1770,8 @@ void set_seek_preview(std::optional<double> seconds)
     static ULONGLONG last_refresh_tick = 0;
 
     const auto position_ms = seconds ? std::llround(std::max(0.0, *seconds) * 1000.0) : int64_t{-1};
-    const auto length = playback_control::get()->playback_get_length();
+    // 提早換歌顯示期間（2026-12-11）剩餘時間照提早顯示那首的長度算
+    const auto length = early_switch::shown_length().value_or(playback_control::get()->playback_get_length());
     const auto length_ms = length > 0 ? std::llround(length * 1000.0) : int64_t{-1};
     commands::seek_preview_length_ms = length_ms;
     commands::seek_preview_ms = position_ms;
@@ -1653,7 +1792,10 @@ void set_seek_preview(std::optional<double> seconds)
     shown_second = second;
     shown_left_second = left_second;
     last_refresh_tick = now;
-    commands::refresh_now_playing_track();
+    // %cui_time_text%、%cui_time_left% 只有 ESLyric 的版面在用：直接叫它重算，不對所有元件廣播「這首被修改」
+    // （2026-12-14，原因見 now_playing_lyric_early.h 的 notify_track_edited）。接不到 ESLyric 才照舊廣播
+    if (!lyric_early::notify_track_edited())
+        commands::refresh_now_playing_track();
 }
 
 void refresh_layout_fields()

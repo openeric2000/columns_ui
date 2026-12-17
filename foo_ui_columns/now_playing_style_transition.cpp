@@ -4,10 +4,12 @@
 #include "nocturne_build_info.h"
 #endif
 
+#include "nocturne_common.h"
 #include "nocturne_dcomp.h"
 #include "now_playing_style_transition.h"
 #include "now_playing_cover_zoom.h"
 #include "menu_items.h"
+#include "now_playing_early_switch.h"
 #include "splitter.h"
 
 // 展開頁封面⇄資訊卡、切換顯示內容的過渡動畫，說明見 now_playing_style_transition.h
@@ -52,33 +54,10 @@ constexpr ULONGLONG track_wait_limit_ms = 1500;
 constexpr ULONGLONG track_settle_min_ms = 100;
 constexpr ULONGLONG track_settle_limit_ms = 300;
 
-// 跟 CSS 的 cubic-bezier(x1, y1, x2, y2) 相同（同 splitter_window.cpp），給時間比例 x 求進度
-double cubic_bezier(double x1, double y1, double x2, double y2, double x)
-{
-    const auto sample = [](double p1, double p2, double t) {
-        return ((1 + 3 * p1 - 3 * p2) * t + (3 * p2 - 6 * p1)) * t * t + 3 * p1 * t;
-    };
-
-    double low = 0;
-    double high = 1;
-    double t = x;
-    for (int iteration = 0; iteration < 32; ++iteration) {
-        const auto value = sample(x1, x2, t);
-        if (std::abs(value - x) < 1e-6)
-            break;
-        if (value < x)
-            low = t;
-        else
-            high = t;
-        t = (low + high) / 2;
-    }
-
-    return sample(y1, y2, t);
-}
-
+// 跟 CSS 的 cubic-bezier(0.4, 0, 0.2, 1) 相同（曲線共用 nocturne_common.h），給時間比例 x 求進度
 double eased(double x)
 {
-    return cubic_bezier(0.4, 0.0, 0.2, 1.0, std::clamp(x, 0.0, 1.0));
+    return nocturne_common::cubic_bezier(0.4, 0.0, 0.2, 1.0, std::clamp(x, 0.0, 1.0));
 }
 
 using Signature = std::vector<int>;
@@ -92,7 +71,6 @@ using Signature = std::vector<int>;
 using nocturne_dcomp::Graphics;
 using nocturne_dcomp::graphics;
 using nocturne_dcomp::make_surface;
-using nocturne_dcomp::overlay_insert_after;
 
 // 一層：圖＋以封面中心為準的縮放＋透明度
 struct Layer {
@@ -126,13 +104,7 @@ std::optional<Layer> make_layer(Graphics& g, Gdiplus::Bitmap& bitmap, const RECT
 wil::com_ptr<IDCompositionAnimation> make_animation(Graphics& g, float from, float to, double length_ms = duration_ms)
 {
     // 這條 bezier 沒有現成的導數公式，用數值微分（跟搬出去之前一樣）
-    const auto slope = [](double x) {
-        constexpr double h = 1e-4;
-        const auto a = std::max(0.0, x - h);
-        const auto b = std::min(1.0, x + h);
-        return (eased(b) - eased(a)) / (b - a);
-    };
-    return nocturne_dcomp::make_animation(g, from, to, length_ms, eased, slope);
+    return nocturne_dcomp::make_animation(g, from, to, length_ms, eased, nocturne_common::numeric_slope(eased));
 }
 
 // 讓一層照動畫縮放、淡入淡出（scale_from == scale_to 就不縮放）
@@ -681,17 +653,7 @@ HWND create_overlay(HWND owner, const RECT& screen)
     if (!class_registered)
         return nullptr;
 
-    // 沒有重新導向點陣圖：畫面完全由 DirectComposition 提供，沒放內容的地方是透明的
-    const auto wnd = CreateWindowEx(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, window_class_name, L"",
-        WS_POPUP, screen.left, screen.top, wil::rect_width(screen), wil::rect_height(screen), owner, nullptr,
-        core_api::get_my_instance(), nullptr);
-
-    if (wnd) {
-        // 關掉 Windows 開視窗時的淡入動畫，一出現就要跟原本的畫面一模一樣
-        BOOL disable_transitions = TRUE;
-        DwmSetWindowAttribute(wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
-    }
-    return wnd;
+    return nocturne_dcomp::create_overlay_window(window_class_name, owner, screen);
 }
 
 // 蓋層：截下來的舊畫面（封面方塊時底下再墊一層內插的底），蓋上去、等它真的合成到螢幕上才回傳
@@ -701,8 +663,7 @@ bool show_overlay(Graphics& g, Transition& transition, HWND owner, Gdiplus::Bitm
     if (!transition.wnd)
         return false;
 
-    if (FAILED(g.dcomp->CreateTargetForHwnd(transition.wnd, TRUE, transition.target.put()))
-        || FAILED(g.dcomp->CreateVisual(transition.root.put())) || FAILED(transition.target->SetRoot(transition.root.get())))
+    if (!nocturne_dcomp::attach_root(g, transition.wnd, transition.target, transition.root))
         return false;
 
     if (base) {
@@ -721,9 +682,7 @@ bool show_overlay(Graphics& g, Transition& transition, HWND owner, Gdiplus::Bitm
 
     if (FAILED(g.dcomp->Commit()))
         return false;
-    // 不用 ShowWindow：它會把蓋層排到整個桌面最上面（見 overlay_insert_after）
-    SetWindowPos(transition.wnd, overlay_insert_after(owner, transition.wnd), 0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    nocturne_dcomp::show_above_owner(owner, transition.wnd);
     g.dcomp->WaitForCommitCompletion();
     [[maybe_unused]] const auto hr = DwmFlush();
     return true;
@@ -798,11 +757,13 @@ void run(std::function<void()> apply)
         return;
     }
 
-    // 純封面模式（2026-11-22 起也能點封面切資訊卡）：動畫範圍是置中的大封面
+    // 純封面模式（2026-11-22 起也能點封面切資訊卡）：動畫範圍是置中的大封面。
+    // 歌詞模式照看得到的封面（2026-12-14）：封面比欄寬時 ESLyric 只露出欄裡那一段、陰影沿著那一段畫，
+    // 截圖和縮放中心都照它（欄裡置中，中心跟完整正方形一樣），不然蓋層會多截到欄外、左右比 ESLyric 寬
     const auto solo = main_menu::get_now_playing_mode() == main_menu::NowPlayingMode::cover;
     const auto cover_in_stage = solo
         ? cover_zoom::solo_cover_rect_in_stage(wil::rect_width(stage), wil::rect_height(stage))
-        : cover_zoom::cover_rect_in_stage(wil::rect_width(stage), wil::rect_height(stage));
+        : cover_zoom::cover_visible_rect_in_stage(wil::rect_width(stage), wil::rect_height(stage));
     if (!cover_in_stage) {
         apply();
         return;
@@ -908,9 +869,9 @@ void cover_before_track_change(const char* reason)
 void CALLBACK on_pre_capture_timer(HWND, UINT, UINT_PTR, DWORD)
 {
     cancel_pre_capture();
-    // 計時器排好之後又被拖進度、暫停的話不截
+    // 計時器排好之後又被拖進度、暫停的話不截；畫面已經提早換成下一首了也不截
     const auto playback = play_control::get();
-    if (!playback->is_playing() || playback->is_paused())
+    if (!playback->is_playing() || playback->is_paused() || early_switch::active())
         return;
     cover_before_track_change("track (natural)");
 }
@@ -923,16 +884,29 @@ void schedule_pre_capture()
 
     const auto playback = play_control::get();
     metadb_handle_ptr track;
-    if (playback->is_paused() || !playback->get_now_playing(track) || !track.is_valid())
+    if (playback->is_paused() || early_switch::active() || !playback->get_now_playing(track) || !track.is_valid())
         return;
 
+    // 跟進度條讀同一個位置（2026-12-11）：原生 DSD 時 fb2k 回報的位置比聲音慢約 1 秒，照它排會在新歌已經唱了才截
     const auto length = track->get_length();
-    const auto remaining = length - playback->playback_get_position();
+    const auto remaining = length - main_menu::get_display_position(false).seconds;
     if (length <= 0 || remaining <= pre_capture_lead_s || remaining > pre_capture_window_s)
         return;
 
     const auto delay = static_cast<UINT>((remaining - pre_capture_lead_s) * 1000.0);
     g_pre_capture_timer = SetTimer(nullptr, 0, std::max(delay, 1u), on_pre_capture_timer);
+}
+
+// 換歌了（fb2k 通知，或原生 DSD 畫面提早換成下一首）：還在等換歌的蓋層開始等 ESLyric 畫好、淡出
+void apply_waiting_cover(const char* reason)
+{
+    cancel_pre_capture();
+    if (g_transition && g_transition->waiting_track) {
+        g_transition->waiting_track = false;
+        g_transition->applied_at = GetTickCount64();
+        ANIM_LOG_LINE(fmt::format("{} t={:.1f} (covered {} ms before)", reason, ANIM_LOG_NOW(),
+            g_transition->applied_at - g_transition->shown_at));
+    }
 }
 
 // 還在等換歌的蓋層拿掉（拖進度、暫停、停止）；已經換歌、正在淡出的不動
@@ -960,16 +934,7 @@ public:
             cover_before_track_change("track (manual)");
     }
 
-    void on_playback_new_track(metadb_handle_ptr track) override
-    {
-        cancel_pre_capture();
-        if (g_transition && g_transition->waiting_track) {
-            g_transition->waiting_track = false;
-            g_transition->applied_at = GetTickCount64();
-            ANIM_LOG_LINE(fmt::format("new track t={:.1f} (covered {} ms before)", ANIM_LOG_NOW(),
-                g_transition->applied_at - g_transition->shown_at));
-        }
-    }
+    void on_playback_new_track(metadb_handle_ptr track) override { apply_waiting_cover("new track"); }
 
     void on_playback_stop(play_control::t_stop_reason reason) override
     {
@@ -990,5 +955,15 @@ public:
 play_callback_static_factory_t<TrackTransitionCallback> g_track_transition_callback;
 
 } // namespace
+
+void on_early_switch()
+{
+    apply_waiting_cover("early switch");
+}
+
+HWND covering_window()
+{
+    return g_transition && g_transition->wnd && IsWindow(g_transition->wnd) ? g_transition->wnd : nullptr;
+}
 
 } // namespace cui::style_transition

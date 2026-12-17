@@ -16,6 +16,9 @@
 #include <thread>
 #include <vector>
 
+#include "nocturne_layered.h"
+#include "nocturne_surface.h"
+
 namespace cui::nocturne_segment {
 
 using Clock = std::chrono::steady_clock;
@@ -73,9 +76,11 @@ private:
 
 // 文字顏色（244,240,230）乘上不透明度
 Gdiplus::Color ink(double alpha);
+// 主題字型的字族：GDI+ 字型表還沒暖機完時用系統無襯線（建字族本身用 nocturne_surface.h 那份）
 std::unique_ptr<Gdiplus::FontFamily> theme_family();
-Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family);
-void add_rounded(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius);
+// 字型樣式、圓角路徑統一用 nocturne_surface.h 那份（2026-11-30、12-01 抽共用）
+using nocturne_surface::regular_style;
+using nocturne_surface::add_rounded;
 // 在方框裡置中畫一行字（太長出現刪節號）
 void draw_centered(Gdiplus::Graphics& g, const std::wstring& text, const Gdiplus::Font& font, const Gdiplus::Color& colour,
     const Gdiplus::RectF& box);
@@ -141,11 +146,6 @@ public:
     Presenter() = default;
     Presenter(const Presenter&) = delete;
     Presenter& operator=(const Presenter&) = delete;
-    ~Presenter()
-    {
-        if (m_dc && m_old_bitmap)
-            SelectObject(m_dc.get(), m_old_bitmap);
-    }
 
     void begin_open();
     void begin_close();
@@ -160,12 +160,7 @@ private:
     Tween m_scale;
     bool m_closing{};
     // 畫面緩衝重複使用（每格都重建 DIB 太慢，240 Hz 一格只有約 4 ms）
-    wil::unique_hdc m_dc;
-    wil::unique_hbitmap m_bitmap;
-    HGDIOBJ m_old_bitmap{};
-    void* m_bits{};
-    int m_width{};
-    int m_height{};
+    nocturne_layered::Buffer m_buffer;
 };
 
 // 卡片的動畫時脈（2026-11-14 使用者說幀數不夠：主螢幕 240 Hz、副螢幕 144 Hz，原本 16 ms 計時器只有 60 格）：
@@ -178,13 +173,16 @@ public:
     FrameClock& operator=(const FrameClock&) = delete;
     ~FrameClock() { stop(); }
 
-    void ensure(HWND wnd);
+    // every＝平均每幾次畫面合成送一則（2026-11-30 VU 用：240 Hz 螢幕每 2 次一格＝每秒 120 格；可以不是整數）；已經在跑時不改
+    void ensure(HWND wnd, double every = 1.0);
     void stop();
     void frame_done() { m_pending = false; }
     bool active() const { return m_running; }
+    double every() const { return m_every; }
     static UINT message();
 
 private:
+    double m_every{1.0};
     std::thread m_thread;
     std::atomic<bool> m_running{};
     std::atomic<bool> m_pending{};

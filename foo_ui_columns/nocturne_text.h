@@ -9,7 +9,9 @@ namespace cui::nocturne_text {
 
 // 產品名稱與版本號（設定頁「關於」分頁顯示；中英文版共用，發布新版時只改這一行版本號）
 inline constexpr wchar_t about_product_name[] = L"Nocturne for foobar2000";
-inline constexpr wchar_t nocturne_version[] = L"2.0";
+inline constexpr wchar_t nocturne_version[] = L"2.1";
+// 主選單的「Nocturne」那一組（2026-12-14，聆聽紀錄公開版計畫書 Step 8；中英文同名）
+inline constexpr auto menu_group_name = "Nocturne";
 
 #ifdef NOCTURNE_LANG_EN
 
@@ -82,9 +84,18 @@ inline constexpr wchar_t font_tab_title[] = L"Fonts";
 inline constexpr auto about_tab_name = "About";
 inline constexpr wchar_t about_tab_title[] = L"About";
 inline constexpr wchar_t about_version_prefix[] = L"Version ";
-// 個人建置在版本號後面加上版本種類（見 nocturne_build_info.h，由 build_columns_ui.ps1 產生）
-inline constexpr wchar_t about_edition_dev[] = L" Development build";
-inline constexpr wchar_t about_edition_personal[] = L" Personal build";
+// 有新版時提醒（2026-12-12，只有公開版用得到；{} 是版本，例如 2.1）：
+// 主選單按鈕亮紅點時的滑過提示、選單最上面那一項、「關於」分頁版本下面那行（SysLink，<a> 是可點的部分）、勾選
+inline constexpr wchar_t update_tooltip[] = L"Nocturne v{} is available";
+inline constexpr wchar_t update_menu_item[] = L"Nocturne v{} is available — Download";
+inline constexpr wchar_t about_update_link[] = L"<a>New version v{} — download</a>";
+inline constexpr wchar_t about_update_check[] = L"Check for updates at startup";
+// 主選單 Nocturne/開啟聆聽紀錄（2026-12-14）：名稱要跟紀錄頁空狀態寫的（stats.html 的 nfMenu）一樣。{} 是 stats.html 的完整路徑
+inline constexpr auto open_listening_history_name = "Open listening history";
+inline constexpr auto open_listening_history_description = "Opens the listening history page in your default browser.";
+inline constexpr auto listening_history_error_title = "Open listening history";
+inline constexpr auto listening_history_missing = "The listening history page was not found:\n{}\n\nReinstall Nocturne to restore it.";
+inline constexpr auto listening_history_open_failed = "Could not open the listening history page in your browser:\n{}";
 // 「介面」分頁（2026-11-08）：原本的「外觀」「展開頁」「啟動」三個各只有一個設定的分頁合併成一頁，各自一個小標題
 inline constexpr auto interface_tab_name = "Interface";
 // 捲軸：細捲軸開關
@@ -227,8 +238,15 @@ inline constexpr wchar_t spectrum_fall_names[3][16] = {L"Slow", L"Medium", L"Fas
 
 // 主選單按鈕面板
 inline constexpr auto menu_button_panel_name = "Main Menu Button";
-inline constexpr wchar_t collapse_text[] = L"Collapse All";
+// 2026-12-10 起按一下收一層、按住全部收合：按鈕寫 Collapse，寬度照舊用 Collapse All 量（按鈕大小不變）
+inline constexpr wchar_t collapse_text[] = L"Collapse";
+inline constexpr wchar_t collapse_width_text[] = L"Collapse All";
+inline constexpr wchar_t collapse_tooltip[] = L"Hold to collapse all";
 inline constexpr wchar_t menu_tooltip[] = L"Menu";
+// 「全部收合」左邊的按鈕：執行自編版 Album list 的「回到正在播放的資料夾」（2026-12-09）
+// 英文不寫 Now Playing：那是播放頁的名字（Toggle Now Playing）
+inline constexpr wchar_t go_to_playing_text[] = L"Go to Playing";
+inline constexpr wchar_t go_to_playing_tooltip[] = L"Go to playing folder";
 
 // 字型分頁：套用失敗時訊息框的標題、歌詞字型說明、大小選項（2026-11-12 主題字型對話框退休，只留分頁用得到的）
 inline constexpr auto theme_font_title = "Theme Font";
@@ -250,6 +268,9 @@ inline constexpr char failures_message[] = "\n\nThese files were not updated. Pl
 
 // ESLyric 右鍵選單：不常用的項目收進這個子選單（eslyric_context_menu.cpp）
 inline constexpr wchar_t eslyric_menu_more[] = L"More";
+
+// 進階設定（Preferences → Advanced → Display → Columns UI）：主視窗被完全蓋住時暫停繪製（nocturne_occlusion.cpp）
+inline constexpr char occlusion_pause_name[] = "Nocturne: pause drawing while the window is completely covered";
 
 #else
 
@@ -321,9 +342,18 @@ inline constexpr wchar_t font_tab_title[] = L"字型";
 inline constexpr auto about_tab_name = "關於";
 inline constexpr wchar_t about_tab_title[] = L"關於";
 inline constexpr wchar_t about_version_prefix[] = L"版本 ";
-// 個人建置在版本號後面加上版本種類（見 nocturne_build_info.h，由 build_columns_ui.ps1 產生）
-inline constexpr wchar_t about_edition_dev[] = L" 開發版";
-inline constexpr wchar_t about_edition_personal[] = L" 個人版";
+// 有新版時提醒（2026-12-12，只有公開版用得到；{} 是版本，例如 2.1）：
+// 主選單按鈕亮紅點時的滑過提示、選單最上面那一項、「關於」分頁版本下面那行（SysLink，<a> 是可點的部分）、勾選
+inline constexpr wchar_t update_tooltip[] = L"Nocturne v{} 已推出";
+inline constexpr wchar_t update_menu_item[] = L"Nocturne v{} 已推出：前往下載";
+inline constexpr wchar_t about_update_link[] = L"<a>有新版 v{}，前往下載</a>";
+inline constexpr wchar_t about_update_check[] = L"啟動時檢查更新";
+// 主選單 Nocturne/開啟聆聽紀錄（2026-12-14）：名稱要跟紀錄頁空狀態寫的（stats.html 的 nfMenu）一樣。{} 是 stats.html 的完整路徑
+inline constexpr auto open_listening_history_name = "開啟聆聽紀錄";
+inline constexpr auto open_listening_history_description = "用預設瀏覽器打開聆聽紀錄頁。";
+inline constexpr auto listening_history_error_title = "開啟聆聽紀錄";
+inline constexpr auto listening_history_missing = "找不到聆聽紀錄頁：\n{}\n\n重新安裝 Nocturne 就會補回來。";
+inline constexpr auto listening_history_open_failed = "沒辦法用瀏覽器打開聆聽紀錄頁：\n{}";
 // 「介面」分頁（2026-11-08）：原本的「外觀」「展開頁」「啟動」三個各只有一個設定的分頁合併成一頁，各自一個小標題
 inline constexpr auto interface_tab_name = "介面";
 // 捲軸：細捲軸開關
@@ -458,8 +488,15 @@ inline constexpr wchar_t spectrum_fall_names[3][16] = {L"慢", L"中", L"快"};
 // 主選單按鈕面板
 inline constexpr auto menu_button_panel_name = "主選單按鈕";
 // 2026-10-28 使用者覺得只寫「收合」看不出要收合什麼，改「全部收合」（「收合清單」的「清單」容易被當成播放清單）
-inline constexpr wchar_t collapse_text[] = L"全部收合";
+// 2026-12-10 使用者提議改回「收合」置中：按一下只收一層，按住才全部收合，按住的用法靠滑過提示說明；
+// 寬度照舊用「全部收合」量，按鈕大小、「正在播放」的位置都不變
+inline constexpr wchar_t collapse_text[] = L"收合";
+inline constexpr wchar_t collapse_width_text[] = L"全部收合";
+inline constexpr wchar_t collapse_tooltip[] = L"壓住可全部收合";
 inline constexpr wchar_t menu_tooltip[] = L"選單";
+// 「全部收合」左邊的按鈕：執行自編版 Album list 的「回到正在播放的資料夾」（2026-12-09，使用者從預覽選的文字）
+inline constexpr wchar_t go_to_playing_text[] = L"正在播放";
+inline constexpr wchar_t go_to_playing_tooltip[] = L"回到正在播放的資料夾";
 
 // 字型分頁：套用失敗時訊息框的標題、歌詞字型說明、大小選項（2026-11-12 主題字型對話框退休，只留分頁用得到的）
 inline constexpr auto theme_font_title = "主題字型";
@@ -480,6 +517,9 @@ inline constexpr char failures_message[] = "\n\n下面的檔案沒有換到，�
 
 // ESLyric 右鍵選單：不常用的項目收進這個子選單（eslyric_context_menu.cpp）
 inline constexpr wchar_t eslyric_menu_more[] = L"更多";
+
+// 進階設定（Preferences → Advanced → Display → Columns UI）：主視窗被完全蓋住時暫停繪製（nocturne_occlusion.cpp）
+inline constexpr char occlusion_pause_name[] = "Nocturne：視窗被完全蓋住時暫停繪製";
 
 #endif
 

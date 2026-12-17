@@ -140,35 +140,9 @@ Gdiplus::Color ink(double alpha)
 
 std::unique_ptr<Gdiplus::FontFamily> theme_family()
 {
-    if (next_track_toast::gdiplus_fonts_ready()) {
-        const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-        auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-        if (family->GetLastStatus() == Gdiplus::Ok)
-            return family;
-    }
+    if (next_track_toast::gdiplus_fonts_ready())
+        return nocturne_surface::theme_family();
     return std::unique_ptr<Gdiplus::FontFamily>(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-}
-
-Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    return family.IsStyleAvailable(Gdiplus::FontStyleBold) ? Gdiplus::FontStyleBold : Gdiplus::FontStyleItalic;
-}
-
-void add_rounded(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
-{
-    radius = std::min({radius, rect.Width / 2.f, rect.Height / 2.f});
-    if (radius <= 0.f) {
-        path.AddRectangle(rect);
-        return;
-    }
-    const auto d = radius * 2.f;
-    path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-    path.AddArc(rect.GetRight() - d, rect.Y, d, d, 270, 90);
-    path.AddArc(rect.GetRight() - d, rect.GetBottom() - d, d, d, 0, 90);
-    path.AddArc(rect.X, rect.GetBottom() - d, d, d, 90, 90);
-    path.CloseFigure();
 }
 
 namespace {
@@ -459,31 +433,10 @@ void Presenter::present(HWND wnd, const uint32_t* pixels, int width, int height,
         return;
 
     const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-    if (!m_dc || width != m_width || height != m_height) {
-        if (m_dc && m_old_bitmap)
-            SelectObject(m_dc.get(), m_old_bitmap);
-        m_bitmap.reset();
-        m_dc.reset(CreateCompatibleDC(screen_dc.get()));
-        BITMAPINFO info{};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        m_bits = nullptr;
-        m_bitmap.reset(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &m_bits, nullptr, 0));
-        if (!m_dc || !m_bitmap || !m_bits) {
-            m_dc.reset();
-            m_bitmap.reset();
-            m_bits = nullptr;
-            return;
-        }
-        m_old_bitmap = SelectObject(m_dc.get(), m_bitmap.get());
-        m_width = width;
-        m_height = height;
-    }
-    void* bits = m_bits;
+    // 分層視窗緩衝用 nocturne_layered.h 那份（2026-12-01 抽共用）：大小不變就沿用
+    if (!m_buffer.ensure(width, height))
+        return;
+    void* bits = m_buffer.bytes();
 
     const auto bytes = static_cast<size_t>(width) * height * 4;
     const auto scale = m_scale.value();
@@ -505,11 +458,8 @@ void Presenter::present(HWND wnd, const uint32_t* pixels, int width, int height,
     }
 
     GdiFlush();
-    SIZE size{width, height};
-    POINT source_point{0, 0};
     const auto alpha = static_cast<BYTE>(std::lround(std::clamp(m_alpha.value(), 0.f, 1.f) * 255.f));
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
-    UpdateLayeredWindow(wnd, screen_dc.get(), nullptr, &size, m_dc.get(), &source_point, 0, &blend, ULW_ALPHA);
+    m_buffer.present(wnd, screen_dc.get(), nullptr, alpha);
 }
 
 // ---- 動畫時脈 ----
@@ -520,7 +470,7 @@ UINT FrameClock::message()
     return id;
 }
 
-void FrameClock::ensure(HWND wnd)
+void FrameClock::ensure(HWND wnd, double every)
 {
     if (m_running || !wnd)
         return;
@@ -529,14 +479,21 @@ void FrameClock::ensure(HWND wnd)
     m_wnd = wnd;
     m_pending = false;
     m_running = true;
-    m_thread = std::thread([this] {
+    m_every = std::max(1.0, every);
+    m_thread = std::thread([this, every = m_every] {
         const auto msg = message();
+        // 累積畫面合成次數，滿 every 次送一則：every 不是整數時（240 Hz 要每秒 90 格＝2.67）輪流隔 3、3、2 次
+        double credit{};
         while (m_running) {
             // 等到下一次畫面合成；DWM 不能用時退回約 4 ms
             if (FAILED(DwmFlush()))
                 Sleep(4);
             if (!m_running)
                 break;
+            credit += 1.0;
+            if (credit + 1e-6 < every)
+                continue;
+            credit -= every;
             if (!m_pending.exchange(true))
                 PostMessage(m_wnd, msg, 0, 0);
         }

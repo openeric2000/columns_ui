@@ -15,6 +15,10 @@ namespace cui::next_track_toast {
 // 只能在主執行緒呼叫
 metadb_handle_ptr predict_next_track(const metadb_handle_ptr& now_playing);
 
+// 原生 DSD 換歌、畫面提早換成下一首的那一刻（2026-12-11，見 now_playing_early_switch.h）：跟換歌一樣直接收掉提示，
+// 提早期間不再出現。只能在主執行緒呼叫
+void on_early_switch();
+
 inline constexpr uint32_t min_seconds = 3;
 inline constexpr uint32_t max_seconds = 30;
 // 有些歌結尾會有好幾秒無聲，5 秒太短，預設改 10 秒（2026-11-02）

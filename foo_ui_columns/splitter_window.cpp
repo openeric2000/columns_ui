@@ -10,6 +10,7 @@
 #include "now_playing_vu_meter.h"
 #include "cover_line.h"
 #include "nocturne_build_info.h"
+#include "nocturne_common.h"
 #include "nocturne_dcomp.h"
 
 namespace cui::panels::splitter {
@@ -25,31 +26,8 @@ namespace {
 
 constexpr UINT_PTR now_playing_bar_subclass_id = 1;
 
-// 自編版新增（展開頁動畫）：跟 CSS 的 cubic-bezier(x1, y1, x2, y2) 相同，給時間比例 x 求進度
-double cubic_bezier(double x1, double y1, double x2, double y2, double x)
-{
-    // 起點 (0,0)、終點 (1,1) 的三次貝茲曲線，在參數 t 的值
-    const auto sample = [](double p1, double p2, double t) {
-        return ((1 + 3 * p1 - 3 * p2) * t + (3 * p2 - 6 * p1)) * t * t + 3 * p1 * t;
-    };
-
-    // x 隨 t 單調遞增，用二分法找出對應的 t
-    double low = 0;
-    double high = 1;
-    double t = x;
-    for (int iteration = 0; iteration < 32; ++iteration) {
-        const auto value = sample(x1, x2, t);
-        if (std::abs(value - x) < 1e-6)
-            break;
-        if (value < x)
-            low = t;
-        else
-            high = t;
-        t = (low + high) / 2;
-    }
-
-    return sample(y1, y2, t);
-}
+// 自編版新增（展開頁動畫）：跟 CSS 的 cubic-bezier 相同的曲線，共用 nocturne_common.h 那份
+using nocturne_common::cubic_bezier;
 
 // 展開頁滑動的診斷紀錄（2026-11-17，只在開發版編進去；個人版、朋友版、公開版整段不存在）：
 // 每段的準備工作、每一格的時間與位置、收尾各花多久，寫到 profile\nocturne_slide_diag.log。
@@ -335,8 +313,7 @@ HWND create_now_playing_snapshot(HWND owner, std::unique_ptr<NowPlayingSnapshot>
     DwmSetWindowAttribute(wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
 
     // 不用 ShowWindow：它會把截圖視窗排到整個桌面最上面，fb2k 在背景用快速鍵切換時會閃到別的程式前面（2026-11-23）
-    SetWindowPos(wnd, nocturne_dcomp::overlay_insert_after(owner, wnd), 0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    nocturne_dcomp::show_above_owner(owner, wnd);
     UpdateWindow(wnd);
     return wnd;
 }
@@ -413,9 +390,7 @@ HWND create_now_playing_composition(
     if (!register_now_playing_snapshot_class())
         return nullptr;
 
-    const auto wnd = CreateWindowEx(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        now_playing_snapshot_class_name, L"", WS_POPUP, window_rect.left, window_rect.top, wil::rect_width(window_rect),
-        wil::rect_height(window_rect), owner, nullptr, core_api::get_my_instance(), nullptr);
+    const auto wnd = nocturne_dcomp::create_overlay_window(now_playing_snapshot_class_name, owner, window_rect);
     if (!wnd)
         return nullptr;
 
@@ -425,8 +400,7 @@ HWND create_now_playing_composition(
         DestroyWindow(wnd);
         return nullptr;
     };
-    if (FAILED(g->dcomp->CreateTargetForHwnd(wnd, TRUE, s.target.put())) || FAILED(g->dcomp->CreateVisual(s.root.put()))
-        || FAILED(s.target->SetRoot(s.root.get())))
+    if (!nocturne_dcomp::attach_root(*g, wnd, s.target, s.root))
         return fail();
     if (s.main && !add_snapshot_main_layer(*g, s, s.main.get()))
         return fail();
@@ -441,11 +415,8 @@ HWND create_now_playing_composition(
     s.notify_wnd = notify_wnd;
     SetWindowLongPtr(wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(snapshot.release()));
 
-    // 關掉 Windows 開視窗時的淡入動畫；不用 ShowWindow（會排到整個桌面最上面，見 overlay_insert_after）
-    BOOL disable_transitions = TRUE;
-    DwmSetWindowAttribute(wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
-    SetWindowPos(wnd, nocturne_dcomp::overlay_insert_after(owner, wnd), 0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    // 淡入動畫在建立視窗時已經關掉（create_overlay_window）
+    nocturne_dcomp::show_above_owner(owner, wnd);
     g->dcomp->WaitForCommitCompletion();
     return wnd;
 }
@@ -2067,12 +2038,7 @@ void FlatSplitterPanel::animate_now_playing_slide_composition()
 
     // DirectComposition 只吃分段三次多項式：切 12 段（219 量過跟原曲線最多差 0.18 px），斜率用數值微分
     const auto ease = [expanding](double x) { return now_playing_slide_ease(expanding, x); };
-    const auto slope = [expanding](double x) {
-        constexpr double h = 1e-4;
-        const auto a = std::max(0.0, x - h);
-        const auto b = std::min(1.0, x + h);
-        return (now_playing_slide_ease(expanding, b) - now_playing_slide_ease(expanding, a)) / (b - a);
-    };
+    const auto slope = nocturne_common::numeric_slope(ease);
     const auto animation = g && snapshot && snapshot->stage_visual
         ? nocturne_dcomp::make_animation(*g, static_cast<float>(from), static_cast<float>(to),
               now_playing_animation_duration_ms, ease, slope)
@@ -2431,6 +2397,30 @@ bool FlatSplitterPanel::s_get_now_playing_stage(RECT& screen_rect, HWND& owner)
 
         MapWindowPoints(splitter->m_wnd, HWND_DESKTOP, reinterpret_cast<POINT*>(&stage_rect), 2);
         screen_rect = stage_rect;
+        owner = GetAncestor(splitter->m_wnd, GA_ROOT);
+        return true;
+    }
+
+    return false;
+}
+
+bool FlatSplitterPanel::s_get_now_playing_bar(RECT& screen_rect, HWND& owner)
+{
+    for (size_t index = 0; index < g_instances.get_count(); index++) {
+        const auto splitter = g_instances[index];
+
+        if (!splitter->get_now_playing_bar_panel())
+            continue;
+
+        if (splitter->m_now_playing_animating || splitter->m_now_playing_snapshot_wnd || !splitter->m_wnd)
+            return false;
+
+        RECT bar_rect = splitter->m_now_playing_bar_rect;
+        if (bar_rect.right <= bar_rect.left || bar_rect.bottom <= bar_rect.top)
+            return false;
+
+        MapWindowPoints(splitter->m_wnd, HWND_DESKTOP, reinterpret_cast<POINT*>(&bar_rect), 2);
+        screen_rect = bar_rect;
         owner = GetAncestor(splitter->m_wnd, GA_ROOT);
         return true;
     }

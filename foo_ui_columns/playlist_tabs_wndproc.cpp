@@ -44,6 +44,9 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         wil::com_ptr<PlaylistTabsDropTarget> m_drop_target = new PlaylistTabsDropTarget(this);
         RegisterDragDrop(wnd, m_drop_target.get());
 
+        // Nocturne（2026-12-14）：大資料夾專用清單（見 playlist_tabs.h）
+        init_folder_playlists();
+
         create_tabs();
 
         m_host = fb2k::service_new<WindowHost>(this);
@@ -107,6 +110,7 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wnd_tabs)
             DestroyWindow(wnd_tabs);
         wnd_tabs = nullptr;
+        m_tab_names.clear();
         list_wnd.remove_item(this);
         if (!list_wnd.get_count()) {
             SendMessage(wnd, WM_SETFONT, 0, 0);
@@ -220,7 +224,10 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wnd_tabs) {
             uie::window_ptr p_this_temp = this;
             POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
-            unsigned idx = 0;
+            // Nocturne（2026-12-14）：tab 是點到的分頁，idx 是它對應的清單（整個選單用的都是清單索引）；
+            // 沒點在分頁上時兩個都是 pfc_infinite
+            size_t tab = pfc_infinite;
+            size_t idx = pfc_infinite;
 
             bool b_keyb_invoked = pt.x == -1 && pt.y == -1;
 
@@ -244,9 +251,11 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
                 DestroyMenu(menu);
             } else {
                 if (b_keyb_invoked) {
-                    idx = TabCtrl_GetCurSel(wnd_tabs);
+                    const auto current_tab = TabCtrl_GetCurSel(wnd_tabs);
+                    if (current_tab >= 0)
+                        tab = gsl::narrow<size_t>(current_tab);
                     RECT rc_sel;
-                    if (TabCtrl_GetItemRect(wnd_tabs, idx, &rc_sel)) {
+                    if (TabCtrl_GetItemRect(wnd_tabs, current_tab, &rc_sel)) {
                         MapWindowPoints(wnd_tabs, HWND_DESKTOP, (LPPOINT)&rc_sel, 2);
                         pt.x = rc_sel.left + (rc_sel.right - rc_sel.left) / 2;
                         pt.y = rc_sel.top + (rc_sel.bottom - rc_sel.top) / 2;
@@ -257,13 +266,22 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
                     TCHITTESTINFO hittest;
                     hittest.pt.x = pt_client.x;
                     hittest.pt.y = pt_client.y;
-                    idx = TabCtrl_HitTest(wnd_tabs, &hittest);
+                    const auto hit_tab = TabCtrl_HitTest(wnd_tabs, &hittest);
+                    if (hit_tab >= 0)
+                        tab = gsl::narrow<size_t>(hit_tab);
                 }
+
+                if (tab != pfc_infinite)
+                    idx = tab_to_playlist(tab);
 
                 const auto playlist_api = playlist_manager_v3::get();
 
                 auto num = playlist_api->get_playlist_count();
-                auto active = playlist_api->get_active_playlist();
+                // 這個分頁是不是亮著的那一頁（專用清單作用中時，亮的是主清單那一頁）
+                const bool tab_is_active = tab != pfc_infinite && playlist_to_tab(playlist_api->get_active_playlist()) == tab;
+                // 左右各有沒有分頁可以換位置
+                const auto left_playlist = tab != pfc_infinite && tab > 0 ? tab_to_playlist(tab - 1) : pfc_infinite;
+                const auto right_playlist = tab != pfc_infinite ? tab_to_playlist(tab + 1) : pfc_infinite;
                 bool b_index_valid = idx < num;
 
                 metadb_handle_list_t<pfc::alloc_fast_aggressive> data;
@@ -283,13 +301,13 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
                 position_tracker.m_playlist = idx;
 
                 if (b_index_valid) {
-                    if (active != idx)
+                    if (!tab_is_active)
                         AppendMenu(menu, MF_STRING, ID_SWITCH, _T("Activate"));
                     AppendMenu(menu, MF_STRING, ID_RENAME, _T("Rename..."));
                     AppendMenu(menu, MF_STRING, ID_REMOVE, _T("Remove"));
-                    if (idx > 0)
+                    if (left_playlist != pfc_infinite)
                         AppendMenu(menu, MF_STRING, ID_UP, _T("Move left"));
-                    if (idx + 1 < num)
+                    if (right_playlist != pfc_infinite)
                         AppendMenu(menu, MF_STRING, ID_DOWN, _T("Move right"));
                     if (autoplaylist.is_valid() && autoplaylist->show_ui_available()) {
                         AppendMenu(menu, MF_SEPARATOR, 0, nullptr);
@@ -337,15 +355,18 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
                     ID_CUSTOM_BASE = ID_RECYCLER_BASE + recycler_count;
                 }
                 if (b_index_valid) {
-                    data.prealloc(playlist_api->playlist_get_item_count(idx));
-                    playlist_api->playlist_get_all_items(idx, data);
+                    // 「Items」和「Save as」用的歌：這個分頁點下去會顯示的那一份
+                    // （「目前選取資料夾」背後可能是某份專用清單，使用者看到的是它的內容）
+                    const auto content_idx = resolve_tab_activation(idx);
+                    data.prealloc(playlist_api->playlist_get_item_count(content_idx));
+                    playlist_api->playlist_get_all_items(content_idx, data);
 
                     MENUITEMINFO mi{};
                     mi.cbSize = sizeof(MENUITEMINFO);
                     mi.fMask = MIIM_STATE;
                     mi.fState = MFS_DEFAULT;
 
-                    SetMenuItemInfo(menu, (active != idx) ? ID_SWITCH : ID_RENAME, FALSE, &mi);
+                    SetMenuItemInfo(menu, !tab_is_active ? ID_SWITCH : ID_RENAME, FALSE, &mi);
                 }
 
                 if (data.get_count() > 0) {
@@ -371,7 +392,6 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
                 DestroyMenu(menu);
 
                 num = playlist_api->get_playlist_count();
-                active = playlist_api->get_active_playlist();
                 b_index_valid = idx < num;
 
                 if (cmd) {
@@ -405,7 +425,7 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
                             break;
                         case ID_SWITCH:
                             if (b_index_valid) {
-                                playlist_api->set_active_playlist(idx);
+                                playlist_api->set_active_playlist(resolve_tab_activation(idx));
                             }
                             break;
                         case ID_REMOVE:
@@ -434,19 +454,14 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
                         case ID_SAVE_ALL: {
                             standard_commands::main_save_all_playlists();
                         } break;
+                        // 跟旁邊那個分頁的清單換位置（中間隔著沒分頁的專用清單也只移一格分頁）
                         case ID_UP:
-                            if (idx > 0) {
-                                order_helper order(num);
-                                order.swap(idx, idx - 1);
-                                playlist_api->reorder(order.get_ptr(), num);
-                            }
+                            if (b_index_valid && left_playlist < num)
+                                move_playlist(idx, left_playlist);
                             break;
                         case ID_DOWN:
-                            if (idx + 1 < num) {
-                                order_helper order(num);
-                                order.swap(idx, idx + 1);
-                                playlist_api->reorder(order.get_ptr(), num);
-                            }
+                            if (b_index_valid && right_playlist < num)
+                                move_playlist(idx, right_playlist);
                             break;
                         }
                     }
@@ -462,7 +477,12 @@ LRESULT PlaylistTabs::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         case 5002:
             switch (((LPNMHDR)lp)->code) {
             case TCN_SELCHANGE: {
-                playlist_manager::get()->set_active_playlist(TabCtrl_GetCurSel(((LPNMHDR)lp)->hwndFrom));
+                // Nocturne（2026-12-14）：分頁索引換成清單索引；點「目前選取資料夾」時回到資料夾清單最後看的那一份
+                const auto selected_tab = TabCtrl_GetCurSel(((LPNMHDR)lp)->hwndFrom);
+                const auto playlist
+                    = selected_tab >= 0 ? tab_to_playlist(gsl::narrow<size_t>(selected_tab)) : pfc_infinite;
+                if (playlist != pfc_infinite)
+                    playlist_manager::get()->set_active_playlist(resolve_tab_activation(playlist));
             } break;
             }
             break;

@@ -256,6 +256,15 @@
     <ClCompile Include="eslyric_search_owner.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
+    <ClCompile Include="eslyric_search_keep_pick.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="nocturne_occlusion.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="nocturne_static_page.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
     <ClCompile Include="eslyric_context_menu.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
@@ -263,6 +272,18 @@
       <Filter>Utilities</Filter>
     </ClCompile>
     <ClCompile Include="now_playing_dsd_source.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="now_playing_early_switch.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="now_playing_early_cover.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="now_playing_position_fix.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="now_playing_lyric_early.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
     <ClCompile Include="nocturne_segment.cpp">
@@ -719,6 +740,18 @@
     <ClCompile Include="nocturne_default_stub.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
+    <ClCompile Include="nocturne_update_check.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="nocturne_list_plays.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="nocturne_list_rows.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="nocturne_header_thumb.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
     <ClCompile Include="thin_scrollbar.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
@@ -834,6 +867,18 @@
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="now_playing_dsd_source.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="now_playing_early_switch.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="now_playing_early_cover.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="now_playing_position_fix.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="now_playing_lyric_early.h">
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="nocturne_segment.h">
@@ -1112,6 +1157,9 @@
     <ClInclude Include="next_track_toast.h">
       <Filter>Utilities</Filter>
     </ClInclude>
+    <ClInclude Include="orphan_playback.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="now_playing_progress.h">
       <Filter>Utilities</Filter>
     </ClInclude>
@@ -1136,6 +1184,27 @@
     <ClInclude Include="nocturne_surface.h">
       <Filter>Utilities</Filter>
     </ClInclude>
+    <ClInclude Include="nocturne_common.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_eslyric_overlay.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="eslyric_search_dialog.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_occlusion.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_static_page.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_layered.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_bar_child.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="nocturne_dcomp.h">
       <Filter>Utilities</Filter>
     </ClInclude>
@@ -1149,6 +1218,21 @@
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="nocturne_default_stub.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_update_check.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_list_plays.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_list_rows.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_header_thumb.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="nocturne_cover_decode.h">
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="thin_scrollbar.h">

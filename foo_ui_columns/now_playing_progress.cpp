@@ -5,7 +5,10 @@
 
 #include "now_playing_progress.h"
 #include "menu_items.h"
+#include "nocturne_occlusion.h"
 #include "nocturne_timing.h"
+#include "now_playing_dsd_source.h"
+#include "now_playing_early_switch.h"
 
 #pragma comment(lib, "winmm.lib")
 
@@ -450,7 +453,8 @@ View ProgressBar::sample_view()
     view.playing = true;
     view.paused = playback->is_paused();
 
-    const auto length = playback->playback_get_length();
+    // 原生 DSD 換歌、畫面已經提早換成下一首時（2026-12-11，見 now_playing_early_switch.h）用那首的長度
+    const auto length = early_switch::shown_length().value_or(playback->playback_get_length());
     if (length <= 0) {
         m_smoother.reset();
         return view;
@@ -478,14 +482,15 @@ View ProgressBar::sample_view()
     if (m_seek_hold) {
         position = m_seek_hold->seconds;
         view.preview_seconds = position;
+    } else if (const auto shown = main_menu::get_display_position(view.paused); shown.anchored) {
+        // ASIO 原生 DSD 跳轉、換歌後 fb2k 回報的位置會停約 1.6 秒、之後整首都慢那麼多，聲音其實馬上出來（2026-11-30，
+        // 見 now_playing_dsd_source.h）：改用跟 VU 同一套定錨時鐘。時間文字（%cui_time_text%）也跟著這個位置走，
+        // 每過一整秒通知一次重算，跟 fb2k 自己每秒更新的次數一樣。下一首提示的倒數圈也用同一個位置（get_display_position）
+        m_smoother.reset();
+        position = std::min(shown.seconds, length);
+        view.preview_seconds = position;
     } else {
-        auto source = playback->playback_get_position();
-        // 暫停中 ASIO+DSD 回報的位置會前後跳（見 menu_items.cpp），改用按下暫停時記下的位置
-        if (view.paused) {
-            if (const auto paused_position = main_menu::get_paused_position())
-                source = *paused_position;
-        }
-        position = m_smoother.filter(source, view.paused);
+        position = m_smoother.filter(shown.seconds, view.paused);
     }
 
     // 滾輪累積中：顯示「目前位置加上累積的秒數」（歌還在播，所以紅線會繼續往前走），等滾輪停下來才真的跳轉
@@ -531,10 +536,24 @@ void ProgressBar::apply_view(const View& view)
 void ProgressBar::tick()
 {
     if (!IsWindowVisible(m_wnd)) {
+        // 看不到時不再更新預覽位置；DSD 定錨中的位置留著會讓時間文字停住，交還給 fb2k 回報的位置
+        if (m_view.preview_seconds && !m_dragging) {
+            m_view.preview_seconds.reset();
+            main_menu::set_seek_preview({});
+        }
         set_interval(interval_hidden_ms);
         return;
     }
+    // 主視窗最小化時看不到，但視窗還算「可見」，原本照樣每 16 ms 讀位置、還把系統計時精度拉到 1 ms（2026-11-30）。
+    // 改成跟暫停一樣 100 ms 看一次、不讀位置；還原後下一次就回到 16 ms（最多晚 100 ms，被還原動畫蓋住）。
+    // 2026-12-09：主視窗被別的視窗完全蓋住時也一樣（nocturne_occlusion）
+    if (nocturne_occlusion::is_unseen(GetAncestor(m_wnd, GA_ROOT))) {
+        set_interval(interval_idle_ms);
+        return;
+    }
 
+    // 每格先看要不要提早換歌顯示（原生 DSD 時鐘走到舊歌結尾）；看不到進度條時畫面也看不到，不用提早
+    early_switch::poll();
     const auto view = sample_view();
     apply_view(view);
     set_interval(view.playing && !view.paused ? interval_active_ms : interval_idle_ms);

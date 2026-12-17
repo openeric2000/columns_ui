@@ -1167,6 +1167,15 @@ void PlaylistView::notify_on_create()
             & ~(flag_on_default_format_changed | flag_on_playlist_locked | flag_on_playlist_created
                 | flag_on_playlists_reorder | flag_on_playlists_removed | flag_on_playlists_removing));
 
+    // Nocturne：清單排在一般元件（預設 0）前面收到清單事件，加歌後才能搶在別的元件處理之前先畫。
+    // 點 5 萬首的資料夾時，foo_webview2 在加歌事件裡把整包路徑送進網頁要約 130 ms，清單原本要等它做完才畫得出來。
+    // 500 低於 callback_merit_indexer（1000）：那一級留給只更新內部狀態的元件，它們照樣比清單先跑。
+    // fb2k 2.0 beta 8 之前沒有 playlist_manager_v6，拿不到就照舊。
+    if (const auto api_v6 = playlist_manager_v6::tryGet(); api_v6.is_valid()) {
+        api_v6->set_callback_merit(static_cast<playlist_callback*>(this), 500);
+        m_early_playlist_callback = true;
+    }
+
     wil::com_ptr<PlaylistViewDropTarget> IDT_playlist = new PlaylistViewDropTarget(this);
     RegisterDragDrop(get_wnd(), IDT_playlist.get());
 

@@ -23,4 +23,10 @@ void run(std::function<void()> apply);
 // 透出底下真的新畫面（淡出也由 DWM 跑）；展開頁沒有完全展開時直接切換
 void run_stage(std::function<void()> apply);
 
+// 原生 DSD 換歌、畫面提早換成下一首的那一刻（2026-12-11，見 now_playing_early_switch.h）：歌尾蓋上的截圖跟換歌一樣開始淡出。主執行緒呼叫
+void on_early_switch();
+
+// 正在蓋著展開頁的轉場視窗（沒有就傳回 nullptr）。提早換歌的封面蓋層要放在它底下，才會跟著整頁一起淡進來
+HWND covering_window();
+
 } // namespace cui::style_transition

@@ -319,4 +319,10 @@ std::string mainpath_from_guid(GUID p_guid, GUID p_subguid, bool b_short)
     }
     return "Unknown command";
 }
+
+bool is_core_main_menu_root(const GUID& guid)
+{
+    return guid == mainmenu_groups::file || guid == mainmenu_groups::edit || guid == mainmenu_groups::view
+        || guid == mainmenu_groups::playback || guid == mainmenu_groups::library || guid == mainmenu_groups::help;
+}
 } // namespace menu_helpers

@@ -101,14 +101,18 @@ HRESULT STDMETHODCALLTYPE PlaylistTabs::PlaylistTabsDropTarget::DragOver(
                 TCHITTESTINFO hittest;
                 hittest.pt.x = pttab.x;
                 hittest.pt.y = pttab.y;
-                int idx = TabCtrl_HitTest(p_list->wnd_tabs, &hittest);
+                // Nocturne（2026-12-14）：分頁索引換成清單索引（idx）。停在分頁上自動切過去時，
+                // 「目前選取資料夾」切到資料夾清單最後看的那一份；歌還是加進這個分頁自己的清單
+                const int tab_idx = TabCtrl_HitTest(p_list->wnd_tabs, &hittest);
+                const auto idx = tab_idx >= 0 ? tab_to_playlist(gsl::narrow<size_t>(tab_idx)) : pfc_infinite;
+                const auto switch_target = resolve_tab_activation(idx);
                 const auto old = playlist_api->get_active_playlist();
-                if (cfg_drag_autoswitch && idx >= 0 && old != gsl::narrow<size_t>(idx) && !isAltDown)
-                    p_list->switch_to_playlist_delayed2(idx); // playlist_switcher::get()->set_active_playlist(idx);
+                if (cfg_drag_autoswitch && switch_target != pfc_infinite && old != switch_target && !isAltDown)
+                    p_list->switch_to_playlist_delayed2(switch_target);
                 else
                     p_list->kill_switch_timer();
 
-                if (idx != -1 && !isAltDown) {
+                if (idx != pfc_infinite && !isAltDown) {
                     pfc::string8 name;
                     playlist_manager::get()->playlist_get_name(idx, name);
                     uih::ole::set_drop_description(m_DataObject.get(), DROPIMAGE_COPY, "Add to %1", name);
@@ -220,11 +224,13 @@ HRESULT STDMETHODCALLTYPE PlaylistTabs::PlaylistTabsDropTarget::Drop(
             TCHITTESTINFO hittest;
             hittest.pt.x = pttab.x;
             hittest.pt.y = pttab.y;
-            int idx = TabCtrl_HitTest(p_list->wnd_tabs, &hittest);
+            // Nocturne（2026-12-14）：分頁索引換成清單索引
+            const int tab_idx = TabCtrl_HitTest(p_list->wnd_tabs, &hittest);
+            const auto idx = tab_idx >= 0 ? tab_to_playlist(gsl::narrow<size_t>(tab_idx)) : pfc_infinite;
 
-            if (send_new_playlist || idx < 0 || isAltDown) {
+            if (send_new_playlist || idx == pfc_infinite || isAltDown) {
                 send_new_playlist = true;
-                if (idx >= 0)
+                if (idx != pfc_infinite)
                     newPlaylistIndex = idx;
             } else
                 target_index = idx;

@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <deque>
+#include <emmintrin.h>
 #include <unordered_map>
 
 #if __has_include("nocturne_build_info.h")
@@ -10,10 +11,16 @@
 #endif
 
 #include "now_playing_vu_meter.h"
+#if defined(NOCTURNE_BUILD_DEV)
+#include "config_vars.h"
+#endif
 #include "now_playing_cover_zoom.h"
 #include "now_playing_dsd_source.h"
+#include "now_playing_early_switch.h"
+#include "now_playing_position_fix.h"
 #include "menu_items.h"
 #include "next_track_toast.h"
+#include "nocturne_occlusion.h"
 #include "nocturne_segment.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
@@ -32,6 +39,77 @@ constexpr double pi = 3.14159265358979323846;
 
 constexpr UINT_PTR frame_timer_id = 1;
 constexpr UINT frame_interval_ms = 15;
+// 跟著螢幕刷新畫（2026-11-30 開發版試驗：使用者主螢幕 240 Hz，15 ms 計時器實際約每秒 64 格，指針甩快時看得到一格一格）：
+// 用 nocturne_segment::FrameClock 平均每 frame_clock_every() 次畫面合成畫一格，目標約每秒 vsync_target_fps() 格
+// （240 Hz 每 2 次＝120 格、節奏平均；90 格的話每格輪流停 3、3、2 次刷新）。計時器留著做最小化偵測，放慢到 vsync_backup_interval_ms
+constexpr UINT vsync_backup_interval_ms = 100;
+#if defined(NOCTURNE_BUILD_DEV)
+advconfig_checkbox_factory dev_vsync("Nocturne 開發版：VU 跟著螢幕刷新畫（每秒格數見下一項）",
+    {0xa1682165, 0x6485, 0x4d5f, {0xb9, 0xab, 0x6e, 0x64, 0xed, 0xcc, 0x34, 0x92}}, cui::config::advconfig_branch_columns_ui_id,
+    101, true);
+// 2026-11-30 使用者比過 120 與 90 格，先說 90 就夠，看過三種的 CPU 後改回 120（預設 120）。
+// 219 ASIO 播 DSD、VU 展開，主執行緒每秒：計時器約 64 格 139 ms、90 格 169 ms、120 格 250 ms
+advconfig_integer_factory dev_vsync_fps("Nocturne 開發版：VU 跟著螢幕刷新時每秒幾格（30～240）",
+    {0x3c1e6f52, 0x9a7d, 0x4b18, {0x8e, 0x21, 0x5f, 0xd0, 0x7a, 0x43, 0xc9, 0x6b}}, cui::config::advconfig_branch_columns_ui_id,
+    101.5, 120, 30, 240);
+// 量測用：profile 裡有 nocturne_vu_fps 檔時，開啟時讀一次裡面的數字，蓋過上面兩項（0＝舊的計時器，約每秒 64 格）。
+// 2026-11-30 量測腳本改 config.sqlite 沒用：進階設定的值也存在 foo_ui_columns.dll.cfg，fb2k 開啟時會從那裡匯入蓋掉，
+// .cfg 又有完整性雜湊不能改。沒有這個檔時傳回 −1
+int dev_fps_override()
+{
+    static const int value = [] {
+        pfc::string8 profile;
+        if (!filesystem::g_get_native_path(core_api::get_profile_path(), profile))
+            return -1;
+        FILE* file{};
+        if (_wfopen_s(&file, (mmh::to_utf16(profile.c_str()) + L"\\nocturne_vu_fps").c_str(), L"rb") != 0 || !file)
+            return -1;
+        int fps = -1;
+        if (fscanf_s(file, "%d", &fps) != 1)
+            fps = -1;
+        fclose(file);
+        return fps < 0 ? -1 : std::min(fps, 240);
+    }();
+    return value;
+}
+#endif
+bool vsync_wanted()
+{
+#if defined(NOCTURNE_BUILD_DEV)
+    if (const auto fps = dev_fps_override(); fps >= 0)
+        return fps > 0;
+    return dev_vsync.get();
+#else
+    // release 版也跟著螢幕刷新畫（2026-11-30 使用者決定，跟 219 開發版一樣每秒 120 格）
+    return true;
+#endif
+}
+double vsync_target_fps()
+{
+#if defined(NOCTURNE_BUILD_DEV)
+    if (const auto fps = dev_fps_override(); fps > 0)
+        return std::max(30, fps);
+    return static_cast<double>(std::clamp<uint64_t>(dev_vsync_fps.get(), 30, 240));
+#else
+    return 120.0;
+#endif
+}
+UINT frame_interval() { return vsync_wanted() ? vsync_backup_interval_ms : frame_interval_ms; }
+double frame_clock_every()
+{
+    DWM_TIMING_INFO info{};
+    info.cbSize = sizeof(info);
+    if (FAILED(DwmGetCompositionTimingInfo(nullptr, &info)) || info.rateRefresh.uiDenominator == 0)
+        return 1.0;
+    const auto refresh = static_cast<double>(info.rateRefresh.uiNumerator) / info.rateRefresh.uiDenominator;
+    return std::max(1.0, refresh / vsync_target_fps());
+}
+double seconds_now()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// 主視窗最小化時：不算指針、不畫，只隔這麼久看一下還原了沒（2026-11-30，219 VU 模式最小化時主執行緒每秒還花 177 ms）
+constexpr UINT minimized_interval_ms = 100;
 // 換歌後背景（封面虛化）會換，過一下再重截兩次：ESLyric 換圖要一點時間
 constexpr UINT_PTR recapture_timer_id = 2;
 constexpr UINT_PTR recapture_late_timer_id = 3;
@@ -87,13 +165,14 @@ constexpr double auto_warm_seconds = 3.0;
 // 發現那版燈幾乎都亮在前奏轉折、副歌反而不亮，改成現在這樣：整首播 40 首中位每分鐘 2.1 次、最多 4.1 次，
 // 副歌組 60 首中位 3.2 次、最多 7.6 次，燈亮在整首最大聲段落的比例 25% → 66%
 constexpr double auto_lamp_vu = 1.5;
-constexpr int auto_lamp_frames = 8;
+// 1/8 秒原本寫成 8 格（每秒約 64 格時）；2026-11-30 起改用秒數換算格數，每秒 120 格時一樣是 1/8 秒
+constexpr double auto_lamp_window_s = 8 / 64.0;
 constexpr double auto_lamp_cooldown_db = 1.5;
 constexpr double auto_lamp_recover_db_per_second = 0.1;
 // 指針吃的音量：最近 needle_frames 格（約 50 毫秒）的平均功率。單格（16 毫秒）對低音太短，指針會細細抖動；
-// 55 首實錄比較：3 格時細抖少約兩成，其他表現幾乎不變
-constexpr int needle_frames = 3;
-constexpr int power_history = 8; // 留幾格的功率（取上面兩個的大者）
+// 55 首實錄比較：3 格時細抖少約兩成，其他表現幾乎不變。2026-11-30 起改用秒數（3 格 × 1/64 秒），格數照實際每格時間換算
+constexpr double needle_window_s = 3 / 64.0;
+constexpr int power_history = 32; // 留幾格的功率（每秒 256 格時峰值燈的 1/8 秒也裝得下）
 // 沒訊號（暫停、停止）時的回落：阻尼比 0.8、自然頻率 3.4。2026-11-12 實測（從 −11 VU 暫停）：約 0.35 秒落到一半、1.1 秒回到左邊停住、不反彈。
 // 第一版用「1.1 秒停穩」算，但大部分路程在前 0.3 秒就走完，看起來還是一下就掉回去（2026-11-11 實測）
 constexpr double rest_damping_ratio = 0.8;
@@ -259,6 +338,14 @@ struct State {
     std::vector<float> glow;
     int glow_w{};
     int glow_h{};
+    // 合成用（2026-11-30）：發光層每一格有沒有值、每一欄對應的發光層位置，每格重算，放這裡免得每格重配
+    std::vector<uint8_t> glow_lit;
+    std::vector<int> glow_x0;
+    std::vector<float> glow_ax;
+    std::vector<float> blur_temp;
+    std::vector<float> blur_sums;
+    std::vector<float> curve_top;
+    std::vector<int> curve_start;
     double last_frame_ms{};
     RECT bar_rect{};
     RECT window_rect{}; // 分割面板座標
@@ -275,6 +362,11 @@ struct State {
     // 截到的背景（視窗大小，BGRA）
     std::vector<uint32_t> backdrop;
     bool has_backdrop{};
+    // 最小化時排到的重截（2026-11-30）：主視窗最小化時展開頁截不到（客戶區是 0），背景會停在上一首的顏色；
+    // 先記著，還原後第一格再截
+    bool recapture_pending{};
+    // 最小化中，計時器已改成 minimized_interval_ms
+    bool minimized_slow{};
     // 不動的那一層：背景（錶框內已調飽和、壓暗）＋背光＋刻度與字
     std::vector<uint32_t> base;
     // 每格畫面：base＋指針、峰值燈、軸蓋
@@ -316,18 +408,21 @@ struct State {
     bool dsd_candidate{};
     double dsd_silent_for{};
     bool dsd_active{};
-    ULONGLONG last_tick{};
+    // 這一首是照「上一首要接手」直接接手的（見 use_dsd_source）：fb2k 其實有給資料就退回
+    bool dsd_presumed{};
+    // 上一格的時間（steady_clock 秒；2026-11-30 前用 GetTickCount64，只有 16 ms 解析度）與每格時間的平均（換算平均格數用）
+    double last_tick{};
+    double frame_dt{1 / 64.0};
+    // 跟著螢幕刷新畫的時脈（見 vsync_wanted）
+    nocturne_segment::FrameClock clock;
     ULONGLONG shown_at{};
     bool fading{};
     bool needs_present{true};
     // 展開動畫開始時已經照最後的位置排好、背景也取好了（draw_into_slide）：動畫結束顯示時不用再截一次背景
     bool slide_ready{};
 
-    wil::unique_hdc memory_dc;
-    wil::unique_hbitmap dib;
-    uint32_t* dib_bits{};
-    int dib_w{};
-    int dib_h{};
+    // 分層視窗緩衝用 nocturne_layered.h 那份（2026-12-01 抽共用）
+    nocturne_layered::Buffer dib;
 };
 
 std::unordered_map<HWND, std::unique_ptr<State>>& states()
@@ -353,21 +448,11 @@ std::unique_ptr<Gdiplus::FontFamily> theme_family()
 {
     if (!next_track_toast::gdiplus_fonts_ready())
         return {};
-    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-    if (family->GetLastStatus() != Gdiplus::Ok)
-        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-    return family;
+    return nocturne_surface::theme_family();
 }
 
-Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
-        return Gdiplus::FontStyleBold;
-    return Gdiplus::FontStyleItalic;
-}
+// 字型樣式統一用 nocturne_surface.h 那份（2026-12-01 抽共用）
+using nocturne_surface::regular_style;
 
 Gdiplus::FontStyle bold_style(const Gdiplus::FontFamily& family)
 {
@@ -521,8 +606,9 @@ std::optional<RECT> band_rect_in_stage(int stage_width, int stage_height)
     if (!base)
         return {};
 
+    // 最左不能壓到看得到的封面右緣（封面比欄寬時 ESLyric 只露出欄裡那一段，2026-12-14）
     auto min_left = 0;
-    if (const auto cover = cover_zoom::cover_rect_in_stage(stage_width, stage_height))
+    if (const auto cover = cover_zoom::cover_visible_rect_in_stage(stage_width, stage_height))
         min_left = cover->right + uih::scale_dpi_value(min_cover_gap_dip);
     min_left = std::min(min_left, static_cast<int>(base->left));
     const auto max_right = std::max(stage_width - uih::scale_dpi_value(min_right_gap_dip), static_cast<int>(base->right));
@@ -973,7 +1059,53 @@ void rebuild_geometry(State& state, int width, int height, float scale)
     }
 }
 
-// 讀整個展開頁的截圖（BGRA）
+// 只讀展開頁截圖裡錶周圍那一塊（BGRA）：(ox, oy)＝錶左上角在截圖裡的位置，w×h＝錶的大小。
+// fill_backdrop 最遠只取到錶外 10 像素（band_far），多留一點邊，結果跟讀整張一樣。
+// 讀整張（219 是 2947×1048、約 12 MB）要 22～24 ms（2026-11-17 實測）；這塊只有錶加一圈邊。
+// 回傳讀到的那塊在截圖裡的左上角 (sx, sy) 和大小，給 fill_backdrop 換算錶的位置
+bool read_stage_region(HBITMAP stage, int ox, int oy, int w, int h, std::vector<uint32_t>& pixels, int& sx, int& sy,
+    int& sub_w, int& sub_h)
+{
+    BITMAP info{};
+    GetObject(stage, sizeof(info), &info);
+    const auto stage_w = static_cast<int>(info.bmWidth);
+    const auto stage_h = static_cast<int>(info.bmHeight);
+    if (stage_w <= 0 || stage_h <= 0)
+        return false;
+
+    constexpr int margin = 16;
+    sx = std::clamp(ox - margin, 0, stage_w);
+    sy = std::clamp(oy - margin, 0, stage_h);
+    sub_w = std::clamp(ox + w + margin, 0, stage_w) - sx;
+    sub_h = std::clamp(oy + h + margin, 0, stage_h) - sy;
+    if (sub_w <= 0 || sub_h <= 0)
+        return false;
+    BITMAPINFO header{};
+    header.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    header.bmiHeader.biWidth = sub_w;
+    header.bmiHeader.biHeight = -sub_h;
+    header.bmiHeader.biPlanes = 1;
+    header.bmiHeader.biBitCount = 32;
+    header.bmiHeader.biCompression = BI_RGB;
+    const auto screen_dc = wil::GetDC(nullptr);
+    void* sub_bits{};
+    const wil::unique_hbitmap sub_bitmap(CreateDIBSection(screen_dc.get(), &header, DIB_RGB_COLORS, &sub_bits, nullptr, 0));
+    if (!sub_bitmap || !sub_bits)
+        return false;
+    const wil::unique_hdc stage_dc(CreateCompatibleDC(screen_dc.get()));
+    const auto _select_stage = wil::SelectObject(stage_dc.get(), stage);
+    {
+        const wil::unique_hdc sub_dc(CreateCompatibleDC(screen_dc.get()));
+        const auto _select_sub = wil::SelectObject(sub_dc.get(), sub_bitmap.get());
+        BitBlt(sub_dc.get(), 0, 0, sub_w, sub_h, stage_dc.get(), sx, sy, SRCCOPY);
+        GdiFlush();
+    }
+    const auto* sub_pixels = static_cast<const uint32_t*>(sub_bits);
+    pixels.assign(sub_pixels, sub_pixels + static_cast<size_t>(sub_w) * sub_h);
+    return true;
+}
+
+// 讀整個展開頁的截圖（BGRA）；只剩 debug_dump 用（它要整張），錶的背景用 read_stage_region
 bool read_stage_pixels(std::vector<uint32_t>& pixels, int& stage_w, int& stage_h, RECT& stage_screen)
 {
     HWND owner{};
@@ -1138,17 +1270,21 @@ void fill_backdrop(State& state, const std::vector<uint32_t>& pixels, int stage_
 // 取錶框後面的虛化背景
 void capture_backdrop(HWND wnd, State& state)
 {
-    std::vector<uint32_t> pixels;
-    int stage_w{};
-    int stage_h{};
     RECT stage_screen{};
-    if (!read_stage_pixels(pixels, stage_w, stage_h, stage_screen))
+    HWND owner{};
+    const auto stage = panels::splitter::FlatSplitterPanel::s_capture_now_playing_stage(stage_screen, owner);
+    if (!stage)
         return;
 
     RECT screen = state.window_rect;
     MapWindowPoints(GetParent(wnd), HWND_DESKTOP, reinterpret_cast<POINT*>(&screen), 2);
-    fill_backdrop(state, pixels, stage_w, stage_h, static_cast<int>(screen.left - stage_screen.left),
-        static_cast<int>(screen.top - stage_screen.top));
+    const auto ox = static_cast<int>(screen.left - stage_screen.left);
+    const auto oy = static_cast<int>(screen.top - stage_screen.top);
+    std::vector<uint32_t> pixels;
+    int sx{}, sy{}, sub_w{}, sub_h{};
+    if (!read_stage_region(stage.get(), ox, oy, state.width, state.height, pixels, sx, sy, sub_w, sub_h))
+        return;
+    fill_backdrop(state, pixels, sub_w, sub_h, ox - sx, oy - sy);
 }
 
 // ---- 錶面（不動的部分）----
@@ -1742,8 +1878,54 @@ void stroke_curve(Layer& layer, const State& state, const float* ys, float half,
     }
 }
 
-// 四個通道的三次方塊模糊（近似高斯，半徑≈標準差）
-void blur_rgba(std::vector<float>& buffer, int w, int h, int radius)
+// 四個通道的三次方塊模糊（近似高斯，半徑≈標準差）。
+// 2026-11-30 Step 13：直的那一趟原本一欄一欄往下掃，每一步都跨一整列，快取一直失效；改成一列一列往下掃，
+// 每一欄（含通道）各自的加總放在 sums，累加的順序和式子跟原本一樣，結果逐位元相同（開發版 nocturne_spec_verify 會對照）。
+// temp、sums 由呼叫端保管（每格都會用到，不要每格重配），每一格都會先寫再讀，不用清
+void blur_rgba(std::vector<float>& buffer, std::vector<float>& temp, std::vector<float>& sums, int w, int h, int radius)
+{
+    if (radius < 1 || w <= 0 || h <= 0)
+        return;
+    temp.resize(buffer.size());
+    const auto stride = static_cast<size_t>(w) * 4;
+    sums.resize(stride);
+    const auto norm = 1.f / (2 * radius + 1);
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int y = 0; y < h; ++y) {
+            const auto row = static_cast<size_t>(y) * w;
+            for (int c = 0; c < 4; ++c) {
+                float sum = 0;
+                for (int x = -radius; x <= radius; ++x)
+                    sum += buffer[(row + std::clamp(x, 0, w - 1)) * 4 + c];
+                for (int x = 0; x < w; ++x) {
+                    temp[(row + x) * 4 + c] = sum * norm;
+                    sum += buffer[(row + std::min(x + radius + 1, w - 1)) * 4 + c]
+                        - buffer[(row + std::max(x - radius, 0)) * 4 + c];
+                }
+            }
+        }
+        float* const sum = sums.data();
+        std::fill(sums.begin(), sums.end(), 0.f);
+        for (int y = -radius; y <= radius; ++y) {
+            const auto* src = &temp[static_cast<size_t>(std::clamp(y, 0, h - 1)) * stride];
+            for (size_t i = 0; i < stride; ++i)
+                sum[i] += src[i];
+        }
+        for (int y = 0; y < h; ++y) {
+            auto* dst = &buffer[static_cast<size_t>(y) * stride];
+            const auto* add = &temp[static_cast<size_t>(std::min(y + radius + 1, h - 1)) * stride];
+            const auto* sub = &temp[static_cast<size_t>(std::max(y - radius, 0)) * stride];
+            for (size_t i = 0; i < stride; ++i) {
+                dst[i] = sum[i] * norm;
+                sum[i] += add[i] - sub[i];
+            }
+        }
+    }
+}
+
+#if defined(NOCTURNE_BUILD_DEV)
+// 2026-11-30 以前的模糊，原封不動，給開發版比對
+void blur_rgba_reference(std::vector<float>& buffer, int w, int h, int radius)
 {
     if (radius < 1 || w <= 0 || h <= 0)
         return;
@@ -1776,6 +1958,211 @@ void blur_rgba(std::vector<float>& buffer, int w, int h, int radius)
             }
     }
 }
+#endif
+
+// 發光層的值小於這個就當成 0：模糊的滑動加總離開亮處後會留下 1e-8 這種誤差；乘上 glow_alpha 再 ×255 還遠小於 0.5，不影響捨入
+constexpr float glow_skip_eps = 1e-5f;
+
+// 合成：content（base）＋ 發光（加亮）＋ 這一層（蓋上去），傳回跳過的像素數。
+// 2026-11-30 Step 13：原本每個像素的四個通道逐一做浮點運算，曲線頻譜每格約 7.5 ms，每秒 120 格時主執行緒整秒都在畫頻譜，
+// 點擊排不到處理。改成：這一層透明、周圍四格發光也都是 0 的像素，算出來就是底圖本身，直接跳過；其餘的四個通道用 SSE 一起算。
+// 運算順序跟原本一樣（這個專案是 precise 浮點、沒有 FMA），結果逐位元相同；開發版可用 nocturne_spec_verify 檔跟舊算法對照
+size_t composite_spectrum(State& state, float glow_alpha)
+{
+    const auto& dr = state.dynamic_rect;
+    const auto lw = static_cast<int>(dr.right - dr.left);
+    const auto lh = static_cast<int>(dr.bottom - dr.top);
+    const auto gw = state.glow_w;
+    const auto gh = state.glow_h;
+
+    const auto cells = static_cast<size_t>(gw) * gh;
+    state.glow_lit.resize(cells);
+    for (size_t i = 0; i < cells; ++i) {
+        const auto* g = &state.glow[i * 4];
+        state.glow_lit[i] = std::abs(g[0]) > glow_skip_eps || std::abs(g[1]) > glow_skip_eps
+            || std::abs(g[2]) > glow_skip_eps || std::abs(g[3]) > glow_skip_eps;
+    }
+    // 每一欄對應的發光層位置：式子跟原本逐像素算的一樣，只是每格算一次
+    state.glow_x0.resize(lw);
+    state.glow_ax.resize(lw);
+    for (int x = 0; x < lw; ++x) {
+        const auto gx = std::clamp((x + 0.5f) / spec_glow_downsample - 0.5f, 0.f, gw - 1.001f);
+        state.glow_x0[x] = static_cast<int>(gx);
+        state.glow_ax[x] = gx - state.glow_x0[x];
+    }
+
+    const auto x_begin = std::max(0, static_cast<int>(-dr.left));
+    const auto x_end = std::min(lw, static_cast<int>(state.width - dr.left));
+    const __m128 v255 = _mm_set1_ps(255.f);
+    const __m128 one = _mm_set1_ps(1.f);
+    const __m128 half = _mm_set1_ps(0.5f);
+    const __m128 galpha = _mm_set1_ps(glow_alpha);
+    const __m128i zero = _mm_setzero_si128();
+    size_t skipped = 0;
+    for (int y = 0; y < lh; ++y) {
+        const auto wy = dr.top + y;
+        if (wy < 0 || wy >= state.height)
+            continue;
+        const auto gy = std::clamp((y + 0.5f) / spec_glow_downsample - 0.5f, 0.f, gh - 1.001f);
+        const auto gy0 = static_cast<int>(gy);
+        const auto ay = gy - gy0;
+        const __m128 vay = _mm_set1_ps(ay);
+        const __m128 omy = _mm_set1_ps(1 - ay);
+        const auto* lit0 = &state.glow_lit[static_cast<size_t>(gy0) * gw];
+        const auto* lit1 = lit0 + gw;
+        auto* row = &state.content[static_cast<size_t>(wy) * state.width];
+        const auto* live_row = &state.live[static_cast<size_t>(y) * lw * 4];
+        for (int x = x_begin; x < x_end; ++x) {
+            const auto* l = live_row + static_cast<size_t>(x) * 4;
+            const auto gx0 = state.glow_x0[x];
+            // 這一層只在 blend 過的地方有值，blend 過透明度一定大於 0，所以透明度是 0 就表示四個通道都是 0
+            if (l[3] == 0.f && !(lit0[gx0] | lit0[gx0 + 1] | lit1[gx0] | lit1[gx0 + 1])) {
+                ++skipped;
+                continue;
+            }
+            auto& dst = row[dr.left + x];
+            // 底圖 BGRA 位元組 → r g b a 浮點
+            __m128 c = _mm_cvtepi32_ps(
+                _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(dst)), zero), zero));
+            c = _mm_div_ps(_mm_shuffle_ps(c, c, _MM_SHUFFLE(3, 0, 1, 2)), v255);
+            // 發光：雙線性取樣後加亮
+            const auto ax = state.glow_ax[x];
+            const __m128 vax = _mm_set1_ps(ax);
+            const __m128 omx = _mm_set1_ps(1 - ax);
+            const auto* g00 = &state.glow[(static_cast<size_t>(gy0) * gw + gx0) * 4];
+            const auto* g01 = g00 + static_cast<size_t>(gw) * 4;
+            const __m128 upper = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(g00), omx), _mm_mul_ps(_mm_loadu_ps(g00 + 4), vax));
+            const __m128 lower = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(g01), omx), _mm_mul_ps(_mm_loadu_ps(g01 + 4), vax));
+            const __m128 v = _mm_add_ps(_mm_mul_ps(upper, omy), _mm_mul_ps(lower, vay));
+            c = _mm_min_ps(_mm_add_ps(c, _mm_mul_ps(v, galpha)), one);
+            // 這一層蓋上去
+            c = _mm_min_ps(_mm_add_ps(_mm_loadu_ps(l), _mm_mul_ps(c, _mm_set1_ps(1.f - l[3]))), one);
+            // 預乘：顏色不能超過透明度
+            c = _mm_min_ps(c, _mm_shuffle_ps(c, c, _MM_SHUFFLE(3, 3, 3, 3)));
+            // r g b a → BGRA 位元組（+0.5 後無條件捨去，跟原本的 static_cast 一樣）
+            __m128i q = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(c, v255), half));
+            q = _mm_shuffle_epi32(q, _MM_SHUFFLE(3, 0, 1, 2));
+            q = _mm_packus_epi16(_mm_packs_epi32(q, q), zero);
+            dst = static_cast<uint32_t>(_mm_cvtsi128_si32(q));
+        }
+    }
+    return skipped;
+}
+
+#if defined(NOCTURNE_BUILD_DEV)
+// 開發版：profile 裡有 nocturne_spec_verify 檔時（開啟時看一次），每格也用舊算法算一份，跟新算法逐像素比對，
+// 每 2 秒在 profile\nocturne_spec_verify.log 記一行（格數、比對像素、不同的像素、最大通道差、跳過的比例）
+bool spectrum_verify_enabled()
+{
+    static const bool value = [] {
+        pfc::string8 profile;
+        if (!filesystem::g_get_native_path(core_api::get_profile_path(), profile))
+            return false;
+        return GetFileAttributes((mmh::to_utf16(profile.c_str()) + L"\\nocturne_spec_verify").c_str())
+            != INVALID_FILE_ATTRIBUTES;
+    }();
+    return value;
+}
+
+// 曲線填色、模糊跟舊算法比，逐位元不同的浮點數個數（記進同一行 log 後歸零）
+uint64_t spectrum_verify_fill_mismatch{};
+uint64_t spectrum_verify_blur_mismatch{};
+
+void spectrum_verify_floats(const std::vector<float>& reference, const std::vector<float>& actual, uint64_t& mismatched)
+{
+    const auto n = std::min(reference.size(), actual.size());
+    mismatched += std::max(reference.size(), actual.size()) - n;
+    for (size_t i = 0; i < n; ++i)
+        if (std::memcmp(&reference[i], &actual[i], sizeof(float)) != 0)
+            ++mismatched;
+}
+
+// 2026-11-30 以前的合成，原封不動（只把寫入的地方換成參數）
+void composite_spectrum_reference(const State& state, std::vector<uint32_t>& content, float glow_alpha)
+{
+    const auto& dr = state.dynamic_rect;
+    const auto lw = static_cast<int>(dr.right - dr.left);
+    const auto lh = static_cast<int>(dr.bottom - dr.top);
+    for (int y = 0; y < lh; ++y) {
+        const auto wy = dr.top + y;
+        if (wy < 0 || wy >= state.height)
+            continue;
+        const auto gy = std::clamp((y + 0.5f) / spec_glow_downsample - 0.5f, 0.f, state.glow_h - 1.001f);
+        const auto gy0 = static_cast<int>(gy);
+        const auto ay = gy - gy0;
+        for (int x = 0; x < lw; ++x) {
+            const auto wx = dr.left + x;
+            if (wx < 0 || wx >= state.width)
+                continue;
+            auto& dst = content[static_cast<size_t>(wy) * state.width + wx];
+            float c[4]{static_cast<float>((dst >> 16) & 0xFF) / 255.f, static_cast<float>((dst >> 8) & 0xFF) / 255.f,
+                static_cast<float>(dst & 0xFF) / 255.f, static_cast<float>(dst >> 24) / 255.f};
+            const auto gx = std::clamp((x + 0.5f) / spec_glow_downsample - 0.5f, 0.f, state.glow_w - 1.001f);
+            const auto gx0 = static_cast<int>(gx);
+            const auto ax = gx - gx0;
+            const auto* g00 = &state.glow[(static_cast<size_t>(gy0) * state.glow_w + gx0) * 4];
+            const auto* g01 = g00 + state.glow_w * 4;
+            for (int ch = 0; ch < 4; ++ch) {
+                const auto v = (g00[ch] * (1 - ax) + g00[4 + ch] * ax) * (1 - ay) + (g01[ch] * (1 - ax) + g01[4 + ch] * ax) * ay;
+                c[ch] = std::min(1.f, c[ch] + v * glow_alpha);
+            }
+            const auto* l = &state.live[(static_cast<size_t>(y) * lw + x) * 4];
+            const auto keep = 1.f - l[3];
+            for (int ch = 0; ch < 4; ++ch)
+                c[ch] = std::min(1.f, l[ch] + c[ch] * keep);
+            for (int ch = 0; ch < 3; ++ch)
+                c[ch] = std::min(c[ch], c[3]);
+            dst = (static_cast<uint32_t>(c[3] * 255.f + 0.5f) << 24) | (static_cast<uint32_t>(c[0] * 255.f + 0.5f) << 16)
+                | (static_cast<uint32_t>(c[1] * 255.f + 0.5f) << 8) | static_cast<uint32_t>(c[2] * 255.f + 0.5f);
+        }
+    }
+}
+
+void spectrum_verify_report(const State& state, const std::vector<uint32_t>& reference, size_t skipped)
+{
+    static uint64_t frames{};
+    static uint64_t pixels{};
+    static uint64_t mismatched{};
+    static uint64_t skipped_total{};
+    static int max_diff{};
+    static ULONGLONG last = GetTickCount64();
+
+    const auto& dr = state.dynamic_rect;
+    for (auto wy = std::max(0L, dr.top); wy < std::min(static_cast<LONG>(state.height), dr.bottom); ++wy)
+        for (auto wx = std::max(0L, dr.left); wx < std::min(static_cast<LONG>(state.width), dr.right); ++wx) {
+            const auto index = static_cast<size_t>(wy) * state.width + wx;
+            const auto a = state.content[index];
+            const auto b = reference[index];
+            ++pixels;
+            if (a == b)
+                continue;
+            ++mismatched;
+            for (int shift = 0; shift < 32; shift += 8)
+                max_diff = std::max(max_diff, std::abs(static_cast<int>((a >> shift) & 0xFF) - static_cast<int>((b >> shift) & 0xFF)));
+        }
+    ++frames;
+    skipped_total += skipped;
+
+    const auto now = GetTickCount64();
+    if (now - last < 2000)
+        return;
+    last = now;
+    pfc::string8 profile;
+    FILE* file{};
+    if (filesystem::g_get_native_path(core_api::get_profile_path(), profile)
+        && _wfopen_s(&file, (mmh::to_utf16(profile.c_str()) + L"\\nocturne_spec_verify.log").c_str(), L"ab") == 0 && file) {
+        const auto line = fmt::format("{} frames={} pixels={} mismatched={} max_diff={} skipped={:.1f}% fill_mismatch={} blur_mismatch={}\n",
+            now, frames, pixels, mismatched, max_diff,
+            pixels ? 100.0 * static_cast<double>(skipped_total) / static_cast<double>(pixels) : 0.0,
+            spectrum_verify_fill_mismatch, spectrum_verify_blur_mismatch);
+        fwrite(line.data(), 1, line.size(), file);
+        fclose(file);
+    }
+    frames = pixels = mismatched = skipped_total = 0;
+    spectrum_verify_fill_mismatch = spectrum_verify_blur_mismatch = 0;
+    max_diff = 0;
+}
+#endif
 
 // 畫這一格的頻譜到 content 的 dynamic_rect（content 那塊要先還原成 base）
 void draw_spectrum(State& state)
@@ -1920,20 +2307,54 @@ void draw_spectrum(State& state)
             ys[i] = bottom - static_cast<float>(state.levels[i]) * height * 0.92f;
             peak_ys[i] = bottom - static_cast<float>(state.peaks[i]) * height * 0.92f - 4.f * s;
         }
-        // 曲線下面的淡填色（上 0.42 → 下 0）
+        // 曲線下面的淡填色（上 0.42 → 下 0）。
+        // 2026-11-30 Step 13：原本一欄一欄往下畫，每個像素都跨一整列、快取一直失效（佔頻譜每格約三分之一）；
+        // 改成先算好每一欄的曲線高度，再一列一列畫。每個像素的算式不變、各畫一次，結果逐位元相同
         const auto light = spectrum_light(state);
         const auto x_from = column_x(state, 0);
         const auto x_to = column_x(state, n - 1);
-        for (int x = std::max(0, static_cast<int>(std::floor(x_from - full.ox))); x < std::min(full.w, static_cast<int>(std::ceil(x_to - full.ox))); ++x) {
-            const auto wx = x + 0.5f + full.ox;
-            const auto yc = curve_y(state, ys, wx) - full.oy;
-            const auto y_end = std::min(full.h, static_cast<int>(std::ceil(bottom - full.oy)));
-            for (int y = std::max(0, static_cast<int>(std::floor(yc))); y < y_end; ++y) {
-                const auto coverage = std::clamp(y + 1.f - yc, 0.f, 1.f);
-                const auto a = 0.42f * std::clamp(1.f - (y + 0.5f + full.oy - top) / height, 0.f, 1.f);
-                blend(full, x, y, Rgba{light.r, light.g, light.b, a}, coverage);
+        const auto fill_x0 = std::max(0, static_cast<int>(std::floor(x_from - full.ox)));
+        const auto fill_x1 = std::min(full.w, static_cast<int>(std::ceil(x_to - full.ox)));
+        const auto y_end = std::min(full.h, static_cast<int>(std::ceil(bottom - full.oy)));
+#if defined(NOCTURNE_BUILD_DEV)
+        std::vector<float> fill_reference;
+        if (spectrum_verify_enabled()) {
+            fill_reference = state.live;
+            Layer ref{fill_reference.data(), full.w, full.h, full.k, full.ox, full.oy};
+            for (int x = fill_x0; x < fill_x1; ++x) {
+                const auto wx = x + 0.5f + full.ox;
+                const auto yc = curve_y(state, ys, wx) - full.oy;
+                for (int y = std::max(0, static_cast<int>(std::floor(yc))); y < y_end; ++y) {
+                    const auto coverage = std::clamp(y + 1.f - yc, 0.f, 1.f);
+                    const auto a = 0.42f * std::clamp(1.f - (y + 0.5f + full.oy - top) / height, 0.f, 1.f);
+                    blend(ref, x, y, Rgba{light.r, light.g, light.b, a}, coverage);
+                }
             }
         }
+#endif
+        const auto columns = std::max(0, fill_x1 - fill_x0);
+        state.curve_top.resize(columns);
+        state.curve_start.resize(columns);
+        auto y_first = y_end;
+        for (int i = 0; i < columns; ++i) {
+            const auto wx = fill_x0 + i + 0.5f + full.ox;
+            state.curve_top[i] = curve_y(state, ys, wx) - full.oy;
+            state.curve_start[i] = std::max(0, static_cast<int>(std::floor(state.curve_top[i])));
+            y_first = std::min(y_first, state.curve_start[i]);
+        }
+        for (int y = y_first; y < y_end; ++y) {
+            const auto a = 0.42f * std::clamp(1.f - (y + 0.5f + full.oy - top) / height, 0.f, 1.f);
+            for (int i = 0; i < columns; ++i) {
+                if (y < state.curve_start[i])
+                    continue;
+                const auto coverage = std::clamp(y + 1.f - state.curve_top[i], 0.f, 1.f);
+                blend(full, fill_x0 + i, y, Rgba{light.r, light.g, light.b, a}, coverage);
+            }
+        }
+#if defined(NOCTURNE_BUILD_DEV)
+        if (!fill_reference.empty())
+            spectrum_verify_floats(fill_reference, state.live, spectrum_verify_fill_mismatch);
+#endif
         stroke_curve(full, state, peak_ys, 0.6f * s, Rgba{1.f, 1.f, 1.f, 0.45f}, 2.f * s, 5.f * s);
         const auto bright = spectrum_bright(state);
         stroke_curve(full, state, ys, 1.2f * s, bright);
@@ -1942,44 +2363,34 @@ void draw_spectrum(State& state)
     }
     }
 
-    blur_rgba(state.glow, state.glow_w, state.glow_h,
-        std::max(1, static_cast<int>(std::lround(glow_radius * s / spec_glow_downsample))));
-
-    // 合成：content（base）＋ 發光（加亮）＋ 這一層（蓋上去）
-    for (int y = 0; y < lh; ++y) {
-        const auto wy = dr.top + y;
-        if (wy < 0 || wy >= state.height)
-            continue;
-        const auto gy = std::clamp((y + 0.5f) / spec_glow_downsample - 0.5f, 0.f, state.glow_h - 1.001f);
-        const auto gy0 = static_cast<int>(gy);
-        const auto ay = gy - gy0;
-        for (int x = 0; x < lw; ++x) {
-            const auto wx = dr.left + x;
-            if (wx < 0 || wx >= state.width)
-                continue;
-            auto& dst = state.content[static_cast<size_t>(wy) * state.width + wx];
-            float c[4]{static_cast<float>((dst >> 16) & 0xFF) / 255.f, static_cast<float>((dst >> 8) & 0xFF) / 255.f,
-                static_cast<float>(dst & 0xFF) / 255.f, static_cast<float>(dst >> 24) / 255.f};
-            const auto gx = std::clamp((x + 0.5f) / spec_glow_downsample - 0.5f, 0.f, state.glow_w - 1.001f);
-            const auto gx0 = static_cast<int>(gx);
-            const auto ax = gx - gx0;
-            const auto* g00 = &state.glow[(static_cast<size_t>(gy0) * state.glow_w + gx0) * 4];
-            const auto* g01 = g00 + state.glow_w * 4;
-            for (int ch = 0; ch < 4; ++ch) {
-                const auto v = (g00[ch] * (1 - ax) + g00[4 + ch] * ax) * (1 - ay) + (g01[ch] * (1 - ax) + g01[4 + ch] * ax) * ay;
-                c[ch] = std::min(1.f, c[ch] + v * glow_alpha);
-            }
-            const auto* l = &state.live[(static_cast<size_t>(y) * lw + x) * 4];
-            const auto keep = 1.f - l[3];
-            for (int ch = 0; ch < 4; ++ch)
-                c[ch] = std::min(1.f, l[ch] + c[ch] * keep);
-            // 預乘：顏色不能超過透明度
-            for (int ch = 0; ch < 3; ++ch)
-                c[ch] = std::min(c[ch], c[3]);
-            dst = (static_cast<uint32_t>(c[3] * 255.f + 0.5f) << 24) | (static_cast<uint32_t>(c[0] * 255.f + 0.5f) << 16)
-                | (static_cast<uint32_t>(c[1] * 255.f + 0.5f) << 8) | static_cast<uint32_t>(c[2] * 255.f + 0.5f);
-        }
+    const auto blur_radius = std::max(1, static_cast<int>(std::lround(glow_radius * s / spec_glow_downsample)));
+#if defined(NOCTURNE_BUILD_DEV)
+    std::vector<float> blur_reference;
+    if (spectrum_verify_enabled()) {
+        blur_reference = state.glow;
+        blur_rgba_reference(blur_reference, state.glow_w, state.glow_h, blur_radius);
     }
+#endif
+    blur_rgba(state.glow, state.blur_temp, state.blur_sums, state.glow_w, state.glow_h, blur_radius);
+#if defined(NOCTURNE_BUILD_DEV)
+    if (!blur_reference.empty())
+        spectrum_verify_floats(blur_reference, state.glow, spectrum_verify_blur_mismatch);
+#endif
+
+#if defined(NOCTURNE_BUILD_DEV)
+    std::vector<uint32_t> reference;
+    if (spectrum_verify_enabled()) {
+        reference = state.content;
+        composite_spectrum_reference(state, reference, glow_alpha);
+    }
+#endif
+    const auto skipped = composite_spectrum(state, glow_alpha);
+#if defined(NOCTURNE_BUILD_DEV)
+    if (!reference.empty())
+        spectrum_verify_report(state, reference, skipped);
+#else
+    (void)skipped;
+#endif
 }
 
 // ---- 每格 ----
@@ -2306,31 +2717,11 @@ void compose(State& state, uint32_t* out)
 
 bool ensure_dib(State& state)
 {
-    if (state.dib && state.dib_w == state.width && state.dib_h == state.height)
+    if (state.dib.valid() && state.dib.width() == state.width && state.dib.height() == state.height)
         return true;
-    state.dib.reset();
-    state.memory_dc.reset();
-    state.dib_bits = nullptr;
+    // 重建（大小變了）：整張重畫。原本換大小時先刪還選在 DC 裡的 bitmap（刪不掉、漏一個 GDI 物件），共用那份會先換出來再刪
     state.full_redraw = true;
-
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = state.width;
-    info.bmiHeader.biHeight = -state.height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    const auto screen_dc = wil::GetDC(nullptr);
-    void* bits{};
-    state.dib.reset(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!state.dib || !bits)
-        return false;
-    state.memory_dc.reset(CreateCompatibleDC(screen_dc.get()));
-    SelectObject(state.memory_dc.get(), state.dib.get());
-    state.dib_bits = static_cast<uint32_t*>(bits);
-    state.dib_w = state.width;
-    state.dib_h = state.height;
-    return true;
+    return state.dib.ensure(state.width, state.height);
 }
 
 // 重畫有變的地方，傳回要更新的範圍。content_changed＝指針或燈動了（只是淡入的話不用重新合成）。
@@ -2397,7 +2788,7 @@ void present(HWND wnd, State& state, bool content_changed = true)
 {
     if (state.width <= 0 || state.height <= 0 || !ensure_dib(state))
         return;
-    auto dirty = redraw(state, state.dib_bits, content_changed);
+    auto dirty = redraw(state, state.dib.pixels(), content_changed);
 
     BYTE opacity = 255;
     if (state.fading) {
@@ -2418,7 +2809,7 @@ void present(HWND wnd, State& state, bool content_changed = true)
     info.cbSize = sizeof(info);
     info.hdcDst = screen_dc.get();
     info.psize = &size;
-    info.hdcSrc = state.memory_dc.get();
+    info.hdcSrc = state.dib.dc();
     info.pptSrc = &source;
     info.pblend = &blend;
     info.dwFlags = ULW_ALPHA;
@@ -2475,13 +2866,25 @@ void log_needles(const State& state, double dt, const double* rms, double refere
     if (!log.checked) {
         log.checked = true;
         wchar_t path[MAX_PATH]{};
-        if (!GetEnvironmentVariable(L"NOCTURNE_VU_LOG", path, MAX_PATH)) {
-            log.disabled = true;
-            return;
+        if (GetEnvironmentVariable(L"NOCTURNE_VU_LOG", path, MAX_PATH)) {
+            log.prefix = path;
+            if (log.prefix.size() > 4 && _wcsicmp(log.prefix.c_str() + log.prefix.size() - 4, L".csv") == 0)
+                log.prefix.resize(log.prefix.size() - 4);
+        } else {
+            // 2026-11-30：219 只能經 explorer.exe 開（帶不進環境變數），改成 profile 裡有 nocturne_vu_log 資料夾就記在裡面，每段 10 秒
+            pfc::string8 profile;
+            if (filesystem::g_get_native_path(core_api::get_profile_path(), profile)) {
+                const auto dir = mmh::to_utf16(profile.c_str()) + L"\\nocturne_vu_log";
+                if (GetFileAttributes(dir.c_str()) & FILE_ATTRIBUTE_DIRECTORY && GetFileAttributes(dir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    log.prefix = dir + L"\\vu";
+                    log.max_ms = 10000.0;
+                }
+            }
+            if (log.prefix.empty()) {
+                log.disabled = true;
+                return;
+            }
         }
-        log.prefix = path;
-        if (log.prefix.size() > 4 && _wcsicmp(log.prefix.c_str() + log.prefix.size() - 4, L".csv") == 0)
-            log.prefix.resize(log.prefix.size() - 4);
         QueryPerformanceFrequency(&log.frequency);
         wchar_t seconds[32]{};
         if (GetEnvironmentVariable(L"NOCTURNE_VU_LOG_SECONDS", seconds, 32) && _wtof(seconds) > 0)
@@ -2525,11 +2928,41 @@ void log_needles(const State& state, double dt, const double* rms, double refere
 // 前 50 秒小約 1.5 dB，但平均版 3 秒就把副歌拉回平均，副歌紅區中位 0.5%、燈中位每分鐘 0 次，主副歌幾乎一樣高。
 // 這版：60 秒後每 10 秒一段，指針高低跟音訊大小的斜率 0.62 → 1.09（1＝音訊大幾 dB 指針就高幾 VU），
 // 最大聲段落紅區約 7%、小聲段落約 0%；整首紅區中位 6.9%、指針中位 −2.0 VU
+// 「自動」校準的起點（2026-11-30）：fb2k 剛開完（或 VU 視窗新建）時沒有上一首可接，原本拿第一格有聲音的音量當起點，
+// 前奏小聲時起點太低，指針頂到 +3、峰值燈亮約 0.7 秒（219 錄影：深愛前奏 −41 dB，校準值兩秒才從 −28.4 爬到 −24.8）。
+// 改成換歌和關掉 VU 視窗時記下段落音量與保持值，新開的第一首從記下的值接著走，跟換歌一樣
+constexpr auto auto_hold_config_key = "nocturne.vu.autoHoldDb";
+constexpr auto auto_power_config_key = "nocturne.vu.autoPowerDb";
+
+void save_auto_calibration(const State& state)
+{
+    if (!state.auto_hold_valid || state.auto_power <= 0)
+        return;
+    const auto store = fb2k::configStore::get();
+    store->setConfigFloat(auto_hold_config_key, state.auto_hold_db);
+    store->setConfigFloat(auto_power_config_key, 10.0 * std::log10(state.auto_power));
+}
+
+bool load_auto_calibration(State& state)
+{
+    const auto store = fb2k::configStore::get();
+    const auto hold = store->getConfigFloat(auto_hold_config_key, std::nan(""));
+    const auto power_db = store->getConfigFloat(auto_power_config_key, std::nan(""));
+    if (!std::isfinite(hold) || !std::isfinite(power_db))
+        return false;
+    state.auto_hold_db = hold;
+    state.auto_power = std::pow(10.0, power_db / 10.0);
+    state.auto_hold_valid = true;
+    return true;
+}
+
 void update_auto_reference(State& state, double dt, const double* rms)
 {
     const auto power = (rms[0] * rms[0] + rms[1] * rms[1]) / 2.0;
     if (power <= std::pow(10.0, auto_gate_dbfs / 10.0))
         return;
+    if (!state.auto_hold_valid)
+        load_auto_calibration(state);
     const auto warming = state.auto_warm < auto_warm_seconds;
     const auto tau = warming ? auto_fast_seconds : auto_section_seconds;
     state.auto_power = state.auto_power <= 0 ? power : state.auto_power + (power - state.auto_power) * std::min(1.0, dt / tau);
@@ -2550,12 +2983,27 @@ void update_auto_reference(State& state, double dt, const double* rms)
 
 // 播 DSD 時 fb2k 給的資料連續這麼久全是 0，就改成自己讀檔
 constexpr double dsd_takeover_seconds = 0.3;
+// 上一首 DSD 是不是靠自己讀檔（2026-11-30）：是的話下一首（含重開 fb2k 後）一開始就接手，不用先等 0.3 秒全是 0——
+// 播放中才展開頁面時，指針原本要停 0.3 秒才動。fb2k 其實有給資料（例如 SACD 輸出改回 PCM）就退回、清掉這個記憶
+constexpr auto dsd_takeover_config_key = "nocturne.vu.dsdTakeoverExpected";
+bool& dsd_takeover_expected()
+{
+    static bool value = fb2k::configStore::get()->getConfigBool(dsd_takeover_config_key, false);
+    return value;
+}
+void set_dsd_takeover_expected(bool value)
+{
+    if (std::exchange(dsd_takeover_expected(), value) != value)
+        fb2k::configStore::get()->setConfigBool(dsd_takeover_config_key, value);
+}
 
 // 這一格要不要改用自己讀 DSD 檔（見 now_playing_dsd_source.h）：本機的 .dff／.dsf，而且 fb2k 給的資料連續
 // dsd_takeover_seconds 秒全是 0。同一首接手後就一直自己讀，換歌重新判斷。fb2k_silent＝這一格 fb2k 的資料全是 0（或拿不到）
 bool use_dsd_source(State& state, double dt, bool fb2k_silent, metadb_handle_ptr& track)
 {
-    if (!play_control::get()->get_now_playing(track) || !track.is_valid()) {
+    // 原生 DSD 換歌、畫面已經提早換成下一首時（2026-12-11，見 now_playing_early_switch.h）讀那首；
+    // 不然這段時間讀的是舊歌檔尾之後，什麼都讀不到，指針掉到底約 1 秒
+    if (!early_switch::get_shown_track(track) || !track.is_valid()) {
         state.dsd_track.release();
         state.dsd_active = false;
         return false;
@@ -2565,12 +3013,30 @@ bool use_dsd_source(State& state, double dt, bool fb2k_silent, metadb_handle_ptr
         state.dsd_candidate = dsd_source::is_candidate(track);
         state.dsd_silent_for = 0;
         state.dsd_active = false;
+        state.dsd_presumed = false;
     }
     if (!state.dsd_candidate)
         return false;
+    // 照記憶直接接手的這首，fb2k 其實有給資料：退回用 fb2k 的，以後也先等 0.3 秒
+    if (state.dsd_presumed && !fb2k_silent) {
+        state.dsd_active = false;
+        state.dsd_presumed = false;
+        state.dsd_silent_for = 0;
+        set_dsd_takeover_expected(false);
+    }
+    if (!state.dsd_active && dsd_takeover_expected() && fb2k_silent) {
+        state.dsd_active = true;
+        state.dsd_presumed = true;
+        return true;
+    }
     if (!state.dsd_active) {
+        // 還沒接手也先讀一次播放位置：平滑時鐘要從換歌第一格定錨，等 0.3 秒接手時 fb2k 回報的位置可能已經停住了
+        // （2026-11-30，見 now_playing_dsd_source.cpp 的 PositionClock）
+        dsd_source::playback_seconds();
         state.dsd_silent_for = fb2k_silent ? state.dsd_silent_for + dt : 0;
         state.dsd_active = dsd_source::forced() || state.dsd_silent_for >= dsd_takeover_seconds;
+        if (state.dsd_active && !dsd_source::forced())
+            set_dsd_takeover_expected(true);
 #if defined(NOCTURNE_BUILD_DEV)
         if (state.dsd_active) {
             pfc::string8 profile;
@@ -2619,8 +3085,9 @@ void log_dsd(const double* fb2k_rms, const double* own_rms, double position)
     static std::string buffer;
     static ULONGLONG last_flush{};
     const auto db = [](double value) { return 20.0 * std::log10(std::max(value, 1e-9)); };
-    buffer += fmt::format("{} {:.4f} {:.2f} {:.2f} {:.2f} {:.2f}\n", GetTickCount64(), position, db(fb2k_rms[0]),
-        db(fb2k_rms[1]), db(own_rms[0]), db(own_rms[1]));
+    // 最後一欄是 fb2k 回報的原始播放位置（2026-11-30 起；position 是平滑後的，見 now_playing_dsd_source.cpp 的 PositionClock）
+    buffer += fmt::format("{} {:.4f} {:.2f} {:.2f} {:.2f} {:.2f} {:.4f}\n", GetTickCount64(), position, db(fb2k_rms[0]),
+        db(fb2k_rms[1]), db(own_rms[0]), db(own_rms[1]), position_fix::original_position());
     const auto now = GetTickCount64();
     if (now - last_flush < 2000)
         return;
@@ -2656,7 +3123,8 @@ bool update_needles(State& state, double dt)
         }
         double now{};
         audio_chunk_impl chunk;
-        const auto window = std::clamp(dt, 0.016, 0.05);
+        // 每秒 120 格時一格約 8 ms：下限 16 ms 會讓相鄰兩格的音訊重疊一半，改成 8 ms
+        const auto window = std::clamp(dt, 0.008, 0.05);
         bool measured = state.stream && state.stream->get_absolute_time(now)
             && state.stream->get_chunk_absolute(chunk, now - window, window) && measure_chunk(chunk, rms, peaks);
 
@@ -2664,7 +3132,7 @@ bool update_needles(State& state, double dt)
         metadb_handle_ptr track;
         if (use_dsd_source(state, dt, !measured || (peaks[0] == 0 && peaks[1] == 0), track)) {
             [[maybe_unused]] const double fb2k_rms[2]{rms[0], rms[1]};
-            const auto position = dsd_source::playback_seconds();
+            const auto position = early_switch::elapsed().value_or(dsd_source::playback_seconds());
             audio_chunk_impl own;
             const auto samples = static_cast<size_t>(window * dsd_source::output_rate);
             measured = dsd_source::read(track, position, samples, own) && measure_chunk(own, rms, peaks);
@@ -2683,7 +3151,10 @@ bool update_needles(State& state, double dt)
 
     const auto reference = tuning.automatic ? state.auto_reference : tuning.reference_dbfs;
     const auto gain = std::pow(10.0, -reference / 20.0) / std::pow(10.0, scale_top_vu / 20.0);
-    // 這一格的功率放進環狀紀錄，指針用最近 needle_frames 格、峰值燈用最近 auto_lamp_frames 格的平均
+    // 這一格的功率放進環狀紀錄，指針用最近 needle_window_s 秒、峰值燈用最近 auto_lamp_window_s 秒的平均（照每格平均時間換算成格數）
+    const auto frames_for = [&](double seconds) {
+        return std::clamp(static_cast<int>(std::lround(seconds / state.frame_dt)), 1, power_history);
+    };
     state.power_index = (state.power_index + 1) % power_history;
     double lamp_rms[2]{};
     for (int side = 0; side < 2; ++side) {
@@ -2694,8 +3165,8 @@ bool update_needles(State& state, double dt)
                 sum += state.power_history_[side][(state.power_index - k + power_history) % power_history];
             return std::sqrt(sum / frames);
         };
-        targets[side] = mean_of(needle_frames) * gain;
-        lamp_rms[side] = mean_of(auto_lamp_frames);
+        targets[side] = mean_of(frames_for(needle_window_s)) * gain;
+        lamp_rms[side] = mean_of(frames_for(auto_lamp_window_s));
     }
 
     const auto lamp_threshold = std::pow(10.0, peak_lamp_dbfs / 20.0);
@@ -2920,7 +3391,8 @@ bool update_spectrum(State& state, double dt)
             visualisation_stream_v3::ptr converter;
             audio_chunk_impl own;
             if (state.spectrum_stream.is_valid() && state.spectrum_stream->service_query_t(converter)
-                && dsd_source::read(track, dsd_source::playback_seconds() + half, spec_fft_size, own)) {
+                && dsd_source::read(track, early_switch::elapsed().value_or(dsd_source::playback_seconds()) + half,
+                    spec_fft_size, own)) {
                 converter->chunk_to_spectrum(own, chunk, half);
                 got = true;
             }
@@ -3030,8 +3502,8 @@ void debug_dump(HWND wnd)
     RECT stage_screen{};
     const auto ok = read_stage_pixels(stage, stage_w, stage_h, stage_screen);
     ShowWindow(wnd, SW_SHOWNA);
-    // 藏起來時 WM_SHOWWINDOW 會把指針的計時器關掉，要開回來（2026-11-12 第一次測時指針因此停住）
-    SetTimer(wnd, frame_timer_id, frame_interval_ms, nullptr);
+    // 藏起來時 WM_SHOWWINDOW 會把指針的計時器關掉（時脈也停了，下一格計時器會再開），要開回來（2026-11-12 第一次測時指針因此停住）
+    SetTimer(wnd, frame_timer_id, frame_interval(), nullptr);
     if (!ok)
         return;
 
@@ -3970,7 +4442,8 @@ void apply_layout(HWND wnd, bool instant = false)
     const auto style
         = content && content->combined && !content->spectrum && cached_style() == Style::round ? Style::box : cached_style();
     const auto target = compute_window_rect(state->bar_rect, style);
-    if (IsRectEmpty(&target) || !content) {
+    // 主視窗被蓋住、墊著靜態頁面時也藏起來（2026-12-09，nocturne_occlusion）
+    if (IsRectEmpty(&target) || !content || nocturne_occlusion::hides_overlays()) {
         if (const auto& open_picker = picker::current(); open_picker && open_picker->meter == wnd)
             picker::close();
         if (IsWindowVisible(wnd)) {
@@ -3998,10 +4471,13 @@ void apply_layout(HWND wnd, bool instant = false)
             capture_backdrop(wnd, *state);
         state->shown_at = GetTickCount64();
         state->fading = !visible && !instant;
-        state->last_tick = GetTickCount64();
+        state->last_tick = seconds_now();
         present(wnd, *state);
         SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        SetTimer(wnd, frame_timer_id, frame_interval_ms, nullptr);
+        SetTimer(wnd, frame_timer_id, frame_interval(), nullptr);
+        // 時脈在 WM_SHOWWINDOW 藏起來時停了，直接開回來，不等放慢的計時器
+        if (vsync_wanted() && !nocturne_occlusion::is_unseen(GetAncestor(wnd, GA_ROOT)))
+            state->clock.ensure(wnd, frame_clock_every());
         // 剛切到 VU 模式時，背景可能還在交叉淡化、或封面虛化圖還沒換好，過一下再截兩次
         schedule_recapture(wnd);
         return;
@@ -4017,6 +4493,11 @@ void recapture(HWND wnd)
     auto* state = state_of(wnd);
     if (!state || !IsWindowVisible(wnd))
         return;
+    if (nocturne_occlusion::is_unseen(GetAncestor(wnd, GA_ROOT))) {
+        state->recapture_pending = true;
+        return;
+    }
+    state->recapture_pending = false;
     capture_backdrop(wnd, *state);
     present(wnd, *state);
 }
@@ -4034,8 +4515,69 @@ std::vector<HWND>& live_windows()
     return windows;
 }
 
+// 一格：計時器（from_clock＝false）或跟著螢幕刷新的時脈都走這裡
+void on_frame(HWND wnd, State& state, bool from_clock)
+{
+    if (!IsWindowVisible(wnd)) {
+        KillTimer(wnd, frame_timer_id);
+        state.clock.stop();
+        return;
+    }
+    // 最小化時看不到：時脈停掉、計時器放慢、不算也不畫（別處重設成 frame_interval() 的話這裡會再放慢）。
+    // 還原後第一格回到 frame_interval()；指針的 dt 最多算 0.1 秒，不會一下甩太遠。
+    // 2026-12-09：主視窗被別的視窗完全蓋住時也一樣（nocturne_occlusion）
+    if (nocturne_occlusion::is_unseen(GetAncestor(wnd, GA_ROOT))) {
+        state.clock.stop();
+        SetTimer(wnd, frame_timer_id, minimized_interval_ms, nullptr);
+        state.minimized_slow = true;
+        return;
+    }
+    if (std::exchange(state.minimized_slow, false))
+        SetTimer(wnd, frame_timer_id, frame_interval(), nullptr);
+    // 開發版的「跟著螢幕刷新畫」開關可以隨時切：時脈跟著開關起停，計時器改成對應的間隔
+    if (const auto want = vsync_wanted(); want != state.clock.active()) {
+        if (want)
+            state.clock.ensure(wnd, frame_clock_every());
+        else
+            state.clock.stop();
+        SetTimer(wnd, frame_timer_id, frame_interval(), nullptr);
+    } else if (want && !from_clock) {
+        // 每秒格數改了：計時器那一格（約 0.1 秒一次）看到就重開時脈
+        if (const auto every = frame_clock_every(); std::abs(every - state.clock.every()) > 1e-3) {
+            state.clock.stop();
+            state.clock.ensure(wnd, every);
+        }
+    }
+    const auto now = seconds_now();
+    // 時脈在跑時，計時器那一格只做上面的檢查，不多畫一格
+    if (!from_clock && state.clock.active() && now - state.last_tick < 0.05)
+        return;
+    // 最小化期間排到的重截：還原後第一格補截
+    if (state.recapture_pending)
+        recapture(wnd);
+    const auto dt = std::clamp(now - state.last_tick, 0.001, 0.1);
+    state.last_tick = now;
+    state.frame_dt += (dt - state.frame_dt) * 0.1;
+    const auto changed = state.spectrum ? update_spectrum(state, dt) : update_needles(state, dt);
+    if (changed || state.fading || state.needs_present) {
+        LARGE_INTEGER start{}, end{}, frequency{};
+        QueryPerformanceCounter(&start);
+        present(wnd, state, changed || state.needs_present);
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&frequency);
+        state.last_frame_ms = (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
+    }
+}
+
 LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == nocturne_segment::FrameClock::message()) {
+        if (auto* state = state_of(wnd)) {
+            state->clock.frame_done();
+            on_frame(wnd, *state, true);
+        }
+        return 0;
+    }
     switch (msg) {
     case WM_NCCREATE:
         live_windows().push_back(wnd);
@@ -4046,6 +4588,8 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         windows.erase(std::remove(windows.begin(), windows.end(), wnd), windows.end());
         if (const auto& open_picker = picker::current(); open_picker && open_picker->meter == wnd)
             picker::close();
+        if (const auto* state = state_of(wnd))
+            save_auto_calibration(*state);
         states().erase(wnd);
         break;
     }
@@ -4088,22 +4632,7 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!state)
             break;
         if (wp == frame_timer_id) {
-            if (!IsWindowVisible(wnd)) {
-                KillTimer(wnd, frame_timer_id);
-                return 0;
-            }
-            const auto now = GetTickCount64();
-            const auto dt = std::clamp((now - state->last_tick) / 1000.0, 0.001, 0.1);
-            state->last_tick = now;
-            const auto changed = state->spectrum ? update_spectrum(*state, dt) : update_needles(*state, dt);
-            if (changed || state->fading || state->needs_present) {
-                LARGE_INTEGER start{}, end{}, frequency{};
-                QueryPerformanceCounter(&start);
-                present(wnd, *state, changed || state->needs_present);
-                QueryPerformanceCounter(&end);
-                QueryPerformanceFrequency(&frequency);
-                state->last_frame_ms = (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
-            }
+            on_frame(wnd, *state, false);
             return 0;
         }
         if (wp == recapture_timer_id || wp == recapture_late_timer_id || wp == recapture_early_timer_id) {
@@ -4118,8 +4647,11 @@ LRESULT CALLBACK window_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
     }
     case WM_SHOWWINDOW:
-        if (!wp)
+        if (!wp) {
             KillTimer(wnd, frame_timer_id);
+            if (auto* state = state_of(wnd))
+                state->clock.stop();
+        }
         break;
     }
     return DefWindowProc(wnd, msg, wp, lp);
@@ -4139,6 +4671,7 @@ public:
         }
         // 換歌：「自動」校準重新快速找位置（保留上一首的平均當起點，同一張專輯不會跳）
         for (const auto& [wnd, state] : states()) {
+            save_auto_calibration(*state);
             state->auto_warm = 0;
             state->spec_auto_warm = 0;
         }
@@ -4316,9 +4849,7 @@ void draw_into_slide(HWND wnd, const RECT& bar_rect, HBITMAP stage, const RECT& 
 
     BITMAP info{};
     GetObject(stage, sizeof(info), &info);
-    const auto stage_w = static_cast<int>(info.bmWidth);
-    const auto stage_h = static_cast<int>(info.bmHeight);
-    if (stage_w <= 0 || stage_h <= 0)
+    if (info.bmWidth <= 0 || info.bmHeight <= 0)
         return;
     const auto moved = !EqualRect(&state->window_rect, &target) || is_restyled(*state, *content, style);
     adopt_target(*state, *content, style, target, moved);
@@ -4329,48 +4860,25 @@ void draw_into_slide(HWND wnd, const RECT& bar_rect, HBITMAP stage, const RECT& 
     const auto ox = static_cast<int>(screen.left - stage_screen.left);
     const auto oy = static_cast<int>(screen.top - stage_screen.top);
 
-    // 只讀錶周圍那一塊（2026-11-17）：fill_backdrop 最遠只取到錶外 10 像素（band_far），多留一點邊，結果跟讀整張一樣。
-    // 以前用 GetDIBits 把整張展開頁截圖（219 是 2947×1048、約 12 MB）讀成陣列，這一格要 22～24 ms，展開要等它畫完才開始滑
-    constexpr int margin = 16;
-    const auto sx = std::clamp(ox - margin, 0, stage_w);
-    const auto sy = std::clamp(oy - margin, 0, stage_h);
-    const auto sub_w = std::clamp(ox + state->width + margin, 0, stage_w) - sx;
-    const auto sub_h = std::clamp(oy + state->height + margin, 0, stage_h) - sy;
-    if (sub_w <= 0 || sub_h <= 0)
+    // 只讀錶周圍那一塊（2026-11-17，2026-11-30 抽成 read_stage_region 跟 capture_backdrop 共用）：
+    // 以前讀整張，這一格要 22～24 ms，展開要等它畫完才開始滑
+    std::vector<uint32_t> pixels;
+    int sx{}, sy{}, sub_w{}, sub_h{};
+    if (!read_stage_region(stage, ox, oy, state->width, state->height, pixels, sx, sy, sub_w, sub_h))
         return;
-    BITMAPINFO header{};
-    header.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    header.bmiHeader.biWidth = sub_w;
-    header.bmiHeader.biHeight = -sub_h;
-    header.bmiHeader.biPlanes = 1;
-    header.bmiHeader.biBitCount = 32;
-    header.bmiHeader.biCompression = BI_RGB;
-    const auto screen_dc = wil::GetDC(nullptr);
-    void* sub_bits{};
-    const wil::unique_hbitmap sub_bitmap(
-        CreateDIBSection(screen_dc.get(), &header, DIB_RGB_COLORS, &sub_bits, nullptr, 0));
-    if (!sub_bitmap || !sub_bits)
-        return;
-    const wil::unique_hdc stage_dc(CreateCompatibleDC(screen_dc.get()));
-    const auto _select_stage = wil::SelectObject(stage_dc.get(), stage);
-    {
-        const wil::unique_hdc sub_dc(CreateCompatibleDC(screen_dc.get()));
-        const auto _select_sub = wil::SelectObject(sub_dc.get(), sub_bitmap.get());
-        BitBlt(sub_dc.get(), 0, 0, sub_w, sub_h, stage_dc.get(), sx, sy, SRCCOPY);
-        GdiFlush();
-    }
-    const auto* sub_pixels = static_cast<const uint32_t*>(sub_bits);
-    const std::vector<uint32_t> pixels(sub_pixels, sub_pixels + static_cast<size_t>(sub_w) * sub_h);
 
     fill_backdrop(*state, pixels, sub_w, sub_h, ox - sx, oy - sy);
     if (!ensure_dib(*state))
         return;
     state->full_redraw = true;
-    redraw(*state, state->dib_bits, true);
+    redraw(*state, state->dib.pixels(), true);
 
     // 畫好的那一格是預乘透明度的（跟分層視窗用的同一張），照樣疊上去
     const BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    GdiAlphaBlend(stage_dc.get(), ox, oy, state->width, state->height, state->memory_dc.get(), 0, 0, state->width,
+    const auto screen_dc = wil::GetDC(nullptr);
+    const wil::unique_hdc stage_dc(CreateCompatibleDC(screen_dc.get()));
+    const auto _select_stage = wil::SelectObject(stage_dc.get(), stage);
+    GdiAlphaBlend(stage_dc.get(), ox, oy, state->width, state->height, state->dib.dc(), 0, 0, state->width,
         state->height, blend);
     state->slide_ready = true;
 }
@@ -4383,7 +4891,7 @@ HDWP defer_layout(HDWP dwp, HWND wnd, const RECT& bar_rect)
     state->bar_rect = bar_rect;
     const auto target = compute_window_rect(bar_rect, cached_style());
 
-    if (IsRectEmpty(&target)) {
+    if (IsRectEmpty(&target) || nocturne_occlusion::hides_overlays()) {
         if (IsWindowVisible(wnd))
             return DeferWindowPos(
                 dwp, wnd, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);

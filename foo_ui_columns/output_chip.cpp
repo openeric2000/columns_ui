@@ -10,9 +10,14 @@
 #include "fb2k_misc.h"
 #include "font_utils.h"
 #include "next_track_toast.h"
+#include "nocturne_bar_child.h"
 #include "nocturne_dcomp.h"
+#include "nocturne_common.h"
+#include "nocturne_layered.h"
+#include "nocturne_popup_motion.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
+#include "nocturne_timing.h"
 #include "volume_chip.h"
 
 #pragma comment(lib, "winmm.lib")
@@ -136,15 +141,8 @@ Gdiplus::Color tone_border_colour(Tone tone)
                                                                          : Gdiplus::Color(102, 241, 241, 241);
 }
 
-int dip(int value)
-{
-    return uih::scale_dpi_value(value);
-}
-
-float dip_f(float value)
-{
-    return value * static_cast<float>(uih::scale_dpi_value(1000)) / 1000.0f;
-}
+using nocturne_common::dip;
+using nocturne_common::dip_f;
 
 int tag_gap_px()
 {
@@ -413,25 +411,9 @@ void refresh_state()
     g_state = std::move(state);
 }
 
-std::unique_ptr<Gdiplus::FontFamily> create_font_family()
-{
-    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-
-    if (family->GetLastStatus() != Gdiplus::Ok)
-        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-
-    return family;
-}
-
-Gdiplus::FontStyle pick_font_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
-        return Gdiplus::FontStyleBold;
-    return Gdiplus::FontStyleItalic;
-}
+// 主題字型的字族與樣式統一用 nocturne_surface.h 那份（2026-12-01 抽共用）
+using nocturne_surface::regular_style;
+using nocturne_surface::theme_family;
 
 // 量文字寬度（像素）
 float measure_text(const std::wstring& text, float px_size)
@@ -439,8 +421,8 @@ float measure_text(const std::wstring& text, float px_size)
     if (text.empty())
         return 0;
 
-    const auto family = create_font_family();
-    const Gdiplus::Font font(family.get(), px_size, pick_font_style(*family), Gdiplus::UnitPixel);
+    const auto family = theme_family();
+    const Gdiplus::Font font(family.get(), px_size, regular_style(*family), Gdiplus::UnitPixel);
     const wil::unique_hdc_window dc(GetDC(nullptr));
     Gdiplus::Graphics graphics(dc.get());
     graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
@@ -450,18 +432,11 @@ float measure_text(const std::wstring& text, float px_size)
     return bounds.Width;
 }
 
-void add_round_rect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
-{
-    const auto d = radius * 2;
-    path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-    path.AddArc(rect.GetRight() - d, rect.Y, d, d, 270, 90);
-    path.AddArc(rect.GetRight() - d, rect.GetBottom() - d, d, d, 0, 90);
-    path.AddArc(rect.X, rect.GetBottom() - d, d, d, 90, 90);
-    path.CloseFigure();
-}
+using nocturne_surface::add_rounded;
 
 // ---------------------------------------------------------------------------------------------------------------
 // 滑過面板：浮在裝置顯示正上方的圓角面板（分層視窗，不吃滑鼠）
+// 2026-12-08 起進出場走 nocturne_popup_motion.h：淡入＋從下方往上浮，離開時淡出＋沉回裝置顯示
 // ---------------------------------------------------------------------------------------------------------------
 class Panel {
 public:
@@ -476,15 +451,17 @@ public:
     static void hide()
     {
         auto& self = instance();
-        if (self.m_wnd && IsWindowVisible(self.m_wnd))
-            ShowWindow(self.m_wnd, SW_HIDE);
+        if (self.m_wnd)
+            self.m_motion.close();
     }
 
     static void destroy()
     {
         auto& self = instance();
-        if (self.m_wnd)
+        if (self.m_wnd) {
+            self.m_motion.hide_now();
             DestroyWindow(std::exchange(self.m_wnd, nullptr));
+        }
     }
 
 private:
@@ -492,6 +469,13 @@ private:
     {
         static Panel panel;
         return panel;
+    }
+
+    static LRESULT CALLBACK s_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        if (instance().m_motion.on_message(msg))
+            return 0;
+        return DefWindowProc(wnd, msg, wp, lp);
     }
 
     bool ensure_window(HWND chip)
@@ -507,7 +491,7 @@ private:
         static const auto class_registered = [] {
             WNDCLASSEX window_class{};
             window_class.cbSize = sizeof(window_class);
-            window_class.lpfnWndProc = DefWindowProc;
+            window_class.lpfnWndProc = &Panel::s_wndproc;
             window_class.hInstance = core_api::get_my_instance();
             window_class.lpszClassName = panel_class_name;
             return RegisterClassEx(&window_class) != 0;
@@ -519,13 +503,22 @@ private:
         m_wnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             panel_class_name, L"", WS_POPUP, 0, 0, 1, 1, owner, nullptr, core_api::get_my_instance(), nullptr);
         m_owner = owner;
-        return m_wnd != nullptr;
+        if (!m_wnd)
+            return false;
+        nocturne_popup_motion::disable_system_transitions(m_wnd);
+        m_motion.attach(m_wnd, [this](int dy, BYTE alpha) {
+            POINT origin{m_origin.x, m_origin.y + dy};
+            m_buffer.present(m_wnd, nullptr, &origin, alpha);
+        });
+        // 離開時收慢一點（使用者 2026-12-08：原本 0.16 秒先快後慢「離開時有點快」）
+        m_motion.set_close(nocturne_popup_motion::gentle_close_ms, nocturne_popup_motion::Curve::in_out);
+        return true;
     }
 
     void render_and_present(const RECT& chip_rect, const DeviceView& view)
     {
-        const auto family = create_font_family();
-        const auto style = pick_font_style(*family);
+        const auto family = theme_family();
+        const auto style = regular_style(*family);
         const auto small_px = dip_f(panel_small_font_dip);
         const auto name_px = dip_f(panel_name_font_dip);
         const Gdiplus::Font small_font(family.get(), small_px, style, Gdiplus::UnitPixel);
@@ -549,28 +542,10 @@ private:
         const auto width = body_width + 2 * shadow;
         const auto height = body_height + 2 * shadow;
 
-        BITMAPINFO info{};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        void* bits{};
-        const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-        const wil::unique_hdc memory_dc(CreateCompatibleDC(screen_dc.get()));
-        const wil::unique_hbitmap bitmap(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-        if (!bitmap || !bits)
+        if (!m_buffer.ensure(width, height))
             return;
-        const auto _select_bitmap = wil::SelectObject(memory_dc.get(), bitmap.get());
 
-        {
-            Gdiplus::Bitmap canvas(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
-            Gdiplus::Graphics g(&canvas);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-            g.Clear(Gdiplus::Color(0, 0, 0, 0));
-
+        nocturne_layered::paint(m_buffer, [&](Gdiplus::Graphics& g) {
             const Gdiplus::RectF body(static_cast<float>(shadow), static_cast<float>(shadow),
                 static_cast<float>(body_width), static_cast<float>(body_height));
             // 統一外觀（nocturne_surface.h）：柔和陰影＋實心底＋細邊
@@ -593,7 +568,7 @@ private:
                 y += line_name + dip(4);
                 g.DrawString(hint.c_str(), -1, &small_font, Gdiplus::PointF(x, y), &format, &hint_brush);
             }
-        }
+        });
 
         // 位置：面板的中線對齊裝置顯示的中線，面板底邊在裝置顯示上緣再往上 panel_gap_above_chip；不超出該螢幕的工作區
         const auto monitor = MonitorFromRect(&chip_rect, MONITOR_DEFAULTTONEAREST);
@@ -605,16 +580,17 @@ private:
         x = std::clamp<LONG>(x, monitor_info.rcWork.left - shadow, monitor_info.rcWork.right - width + shadow);
         y = std::max<LONG>(y, monitor_info.rcWork.top - shadow);
 
-        POINT origin{x, y};
-        SIZE size{width, height};
-        POINT source{0, 0};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        UpdateLayeredWindow(m_wnd, screen_dc.get(), &origin, &size, memory_dc.get(), &source, 0, &blend, ULW_ALPHA);
+        // 面板在裝置顯示上方：收起時的位置在定位下方，出現時往上浮
+        m_origin = {x, y};
+        m_motion.open(dip(nocturne_popup_motion::shift_dip));
         ShowWindow(m_wnd, SW_SHOWNOACTIVATE);
     }
 
     HWND m_wnd{};
     HWND m_owner{};
+    POINT m_origin{};
+    nocturne_layered::Buffer m_buffer;
+    nocturne_popup_motion::Motion m_motion;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -633,39 +609,6 @@ struct MenuItem {
     int rank{};
 };
 
-// 把 draw 畫好的內容用 UpdateLayeredWindow 貼到 wnd（32 位元預乘 alpha 的 DIB）
-void present_layered(HWND wnd, const POINT* origin, int width, int height, const std::function<void(Gdiplus::Graphics&)>& draw)
-{
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* bits{};
-    const wil::unique_hdc_window screen_dc(GetDC(nullptr));
-    const wil::unique_hdc memory_dc(CreateCompatibleDC(screen_dc.get()));
-    const wil::unique_hbitmap bitmap(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!bitmap || !bits)
-        return;
-    const auto _select_bitmap = wil::SelectObject(memory_dc.get(), bitmap.get());
-
-    {
-        Gdiplus::Bitmap canvas(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
-        Gdiplus::Graphics g(&canvas);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-        g.Clear(Gdiplus::Color(0, 0, 0, 0));
-        draw(g);
-    }
-
-    SIZE size{width, height};
-    POINT source{0, 0};
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(wnd, screen_dc.get(), const_cast<POINT*>(origin), &size, memory_dc.get(), &source, 0, &blend, ULW_ALPHA);
-}
-
 // 面板底：柔和陰影＋圓角底＋細框（滑過面板與清單共用的樣子，外觀統一在 nocturne_surface.h）
 void draw_panel_body(Gdiplus::Graphics& g, const Gdiplus::RectF& body, int shadow)
 {
@@ -674,10 +617,11 @@ void draw_panel_body(Gdiplus::Graphics& g, const Gdiplus::RectF& body, int shado
 
 class DeviceMenu {
 public:
+    // 淡出中不算開著（清單已經關了，只是還在消失）
     static bool is_open()
     {
         auto& self = instance();
-        return self.m_wnd && IsWindowVisible(self.m_wnd);
+        return self.m_wnd && IsWindowVisible(self.m_wnd) && !self.m_motion.closing();
     }
 
     // chip_rect：裝置顯示的螢幕座標。on_choose(第幾項)、on_closed() 都在主執行緒呼叫
@@ -698,6 +642,9 @@ public:
         self.layout(chip_rect);
         self.render();
 
+        // 清單在裝置顯示上方：從下方往上浮出（淡出到一半又被點開就接著浮回來）
+        self.set_click_through(false);
+        self.m_motion.open(dip(nocturne_popup_motion::shift_dip));
         ShowWindow(self.m_wnd, SW_SHOW);
         SetForegroundWindow(self.m_wnd);
         SetFocus(self.m_wnd);
@@ -710,6 +657,7 @@ public:
     {
         auto& self = instance();
         self.hide(false);
+        self.m_motion.hide_now();
         if (self.m_wnd)
             DestroyWindow(std::exchange(self.m_wnd, nullptr));
     }
@@ -755,14 +703,30 @@ private:
         m_wnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TOOLWINDOW, menu_class_name, L"", WS_POPUP, 0, 0, 1, 1, owner,
             nullptr, core_api::get_my_instance(), nullptr);
         m_owner = owner;
-        return m_wnd != nullptr;
+        if (!m_wnd)
+            return false;
+        nocturne_popup_motion::disable_system_transitions(m_wnd);
+        m_motion.attach(m_wnd, [this](int dy, BYTE alpha) {
+            POINT origin{m_origin.x, m_origin.y + dy};
+            m_buffer.present(m_wnd, nullptr, &origin, alpha);
+        });
+        return true;
+    }
+
+    // 淡出那段時間滑鼠穿過去（點得到底下的裝置顯示，可以馬上再打開）
+    void set_click_through(bool on)
+    {
+        const auto style = GetWindowLongPtr(m_wnd, GWL_EXSTYLE);
+        const auto wanted = on ? (style | WS_EX_TRANSPARENT) : (style & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT));
+        if (wanted != style)
+            SetWindowLongPtr(m_wnd, GWL_EXSTYLE, wanted);
     }
 
     // 排版：算每一列的位置與整個視窗的位置、大小
     void layout(const RECT& chip_rect)
     {
-        const auto family = create_font_family();
-        const auto style = pick_font_style(*family);
+        const auto family = theme_family();
+        const auto style = regular_style(*family);
         const auto tag_px = dip_f(tag_font_dip);
         const auto name_px = dip_f(name_font_dip);
 
@@ -826,14 +790,16 @@ private:
 
     void render()
     {
-        const auto family = create_font_family();
-        const auto style = pick_font_style(*family);
+        const auto family = theme_family();
+        const auto style = regular_style(*family);
         const Gdiplus::Font tag_font(family.get(), dip_f(tag_font_dip), style, Gdiplus::UnitPixel);
         const Gdiplus::Font name_font(family.get(), dip_f(name_font_dip), style, Gdiplus::UnitPixel);
         const Gdiplus::FontFamily icon_family(L"Segoe MDL2 Assets");
         const Gdiplus::Font icon_font(&icon_family, dip_f(12), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
-        present_layered(m_wnd, &m_origin, m_width, m_height, [&](Gdiplus::Graphics& g) {
+        if (!m_buffer.ensure(m_width, m_height))
+            return;
+        nocturne_layered::paint(m_buffer, [&](Gdiplus::Graphics& g) {
             const auto shadow = static_cast<float>(m_shadow);
             draw_panel_body(g,
                 Gdiplus::RectF(shadow, shadow, static_cast<float>(m_body_w), static_cast<float>(m_body_h)), m_shadow);
@@ -868,7 +834,7 @@ private:
 
                 if (hover) {
                     Gdiplus::GraphicsPath path;
-                    add_round_rect(path, row_rect, static_cast<float>(dip(6)));
+                    add_rounded(path, row_rect, static_cast<float>(dip(6)));
                     const Gdiplus::SolidBrush brush(Gdiplus::Color(28, 255, 255, 255));
                     g.FillPath(&brush, &path);
                 }
@@ -884,7 +850,7 @@ private:
                     static_cast<float>(m_tag_w), tag_h - 1.f);
                 {
                     Gdiplus::GraphicsPath path;
-                    add_round_rect(path, tag_rect, tag_h / 2.f);
+                    add_rounded(path, tag_rect, tag_h / 2.f);
                     const Gdiplus::Pen pen(tone_border_colour(item.tone), 1.f);
                     g.DrawPath(&pen, &path);
                 }
@@ -898,6 +864,7 @@ private:
                 g.DrawString(item.name.c_str(), -1, &name_font, name_rect, &left, &name_brush);
             }
         });
+        m_motion.repaint();
     }
 
     // 視窗座標（用了滑鼠捕捉，點到視窗外面時座標可能是負的）→ 第幾列；不在任何一列上傳回 npos
@@ -930,12 +897,22 @@ private:
 
     void hide(bool notify)
     {
-        if (!m_wnd || !IsWindowVisible(m_wnd))
+        if (!m_wnd || !IsWindowVisible(m_wnd) || m_motion.closing())
             return;
 
         if (GetCapture() == m_wnd)
             ReleaseCapture();
-        ShowWindow(m_wnd, SW_HIDE);
+        m_dismiss_pending = false;
+        m_pressed = npos;
+        // 淡出＋沉回裝置顯示，跑完才真的藏起來（Windows 動畫效果關掉時這裡就藏了）
+        m_motion.close();
+        if (IsWindowVisible(m_wnd)) {
+            // 原本一藏起來，系統就把「使用中」還給主視窗；現在視窗還要淡一下，先自己還，
+            // 淡出這段時間的按鍵才會送到主視窗。是切到別的程式才關的（清單已經不是前景）就不搶回來
+            set_click_through(true);
+            if (GetForegroundWindow() == m_wnd && m_owner)
+                SetForegroundWindow(m_owner);
+        }
 
         m_items.clear();
         m_on_choose = nullptr;
@@ -957,6 +934,26 @@ private:
 
     LRESULT on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     {
+        if (m_motion.on_message(msg))
+            return 0;
+
+        // 淡出中：清單已經關了，滑鼠、鍵盤都不理（m_items 也清掉了）
+        if (m_motion.closing()) {
+            switch (msg) {
+            case WM_MOUSEMOVE:
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONUP:
+            case WM_RBUTTONDOWN:
+            case WM_RBUTTONUP:
+            case WM_MBUTTONDOWN:
+            case WM_MBUTTONUP:
+            case WM_KEYDOWN:
+                return 0;
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
+            }
+        }
+
         switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_ACTIVATE;
@@ -1048,18 +1045,14 @@ private:
     int m_width{};
     int m_height{};
     POINT m_origin{};
+    nocturne_layered::Buffer m_buffer;
+    nocturne_popup_motion::Motion m_motion;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
 // 裝置顯示本體：分割面板的子視窗
+// 視窗外殼（建立、銷毀、貼圖、排版批次）在 nocturne_bar_child.h，跟音量圖示共用
 // ---------------------------------------------------------------------------------------------------------------
-class Chip;
-std::vector<Chip*>& live_chips()
-{
-    static std::vector<Chip*> chips;
-    return chips;
-}
-
 cui::fb2k_utils::LeakyServicePtr<> g_callback_handle;
 
 // 目前是否在播放（含暫停）：由播放回呼在事件當下更新。on_playback_stop 當下 playback_control::is_playing() 不一定已經是 false，
@@ -1078,10 +1071,11 @@ bool g_long_track{};
 // 位置又照時間算，所以會一次跳一大段；10 ms 跟螢幕 16.7 ms 不同步、位置取整數像素也讓步距忽大忽小。
 // 現在滑動時把裝置顯示畫成一張圖、放進一個蓋在上面的 DirectComposition 視窗，位移交給 DWM 照螢幕更新跑（子像素、主執行緒卡住也照跑），
 // 底下的分層視窗這段期間清空；滑完再畫回分層視窗、拿掉蓋層。建不起 DirectComposition 時照舊用計時器
-class Chip {
+class Chip : public nocturne_bar_child::LayeredChild<Chip> {
+    friend LayeredChild;
+
 public:
-    static LRESULT CALLBACK s_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp);
-    static Chip* from(HWND wnd) { return reinterpret_cast<Chip*>(GetWindowLongPtr(wnd, GWLP_USERDATA)); }
+    static constexpr const wchar_t* window_class = chip_class_name;
 
     void set_bar_rect(const RECT& rect)
     {
@@ -1155,8 +1149,6 @@ public:
         apply_layout();
     }
 
-    // 給排版批次（defer_layout）用：視窗該放的位置，空矩形＝要藏起來
-    RECT target_rect() { return compute_layout(); }
     void apply_layout();
     // 輸出裝置變了：重量文字、重排、重畫
     void on_state_changed()
@@ -1209,11 +1201,18 @@ private:
     void end_slide();
 
     LRESULT on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp);
+    void on_destroy();
+    static void on_last_destroyed();
     void ensure_measure();
     void ensure_time_measure();
     // 算視窗該放的位置（分割面板座標）與裝置顯示在視窗裡的位置；放不下或沒有輸出資訊時傳回空矩形
     RECT compute_layout();
-    void render();
+    // 滑動蓋層在的時候，裝置顯示由蓋層畫，分層視窗整片透明（不然會疊兩份）
+    void draw(Gdiplus::Graphics& g, int /*width*/, int height) const
+    {
+        if (!m_overlay)
+            draw_chip(g, height);
+    }
     void draw_chip(Gdiplus::Graphics& g, int height) const;
     void show_menu();
     void show_panel();
@@ -1227,30 +1226,16 @@ private:
         return rect;
     }
 
-    void begin_high_resolution_timer()
-    {
-        if (!m_high_resolution_timer) {
-            timeBeginPeriod(1);
-            m_high_resolution_timer = true;
-        }
-    }
+    void begin_high_resolution_timer() { m_timer_resolution.request(true); }
 
     void stop_sliding_timer()
     {
         if (m_wnd)
             KillTimer(m_wnd, slide_timer_id);
-        if (m_high_resolution_timer) {
-            timeEndPeriod(1);
-            m_high_resolution_timer = false;
-        }
+        m_timer_resolution.request(false);
     }
 
-    HWND m_wnd{};
-    RECT m_bar_rect{};
-    bool m_hot{};
-    // 是否已要求 WM_MOUSELEAVE（要求一次只送一次；清單開著時送來的那次被略過，關掉後要重新要求，否則反白會卡住不退）
-    bool m_tracking{};
-    bool m_pressed{};
+    // m_tracking（基底）：清單開著時送來的那次 WM_MOUSELEAVE 被略過，關掉後要重新要求，否則反白會卡住不退
     bool m_menu_open{};
     // 時間文字兩種版本量好的寬度（像素），縮放變了才重量：不到一小時「59:59 / 59:59」、一小時以上「11:52:32 / 11:52:32」
     int m_time_dpi{};
@@ -1265,7 +1250,8 @@ private:
     bool m_slide_back{};
     double m_slide_from{};
     std::chrono::steady_clock::time_point m_slide_start;
-    bool m_high_resolution_timer{};
+    // 滑動動畫中要求 1 ms 計時精度；物件解構時自動還原（原本自己配對 timeBeginPeriod／timeEndPeriod，滑到一半被銷毀會漏還原）
+    nocturne_timing::TimerResolution m_timer_resolution;
     std::unique_ptr<SlideOverlay> m_overlay;
     // 裝置顯示在視窗裡的位置（左緣、寬度）
     int m_chip_x{};
@@ -1395,23 +1381,6 @@ void Chip::apply_layout()
     render();
 }
 
-void Chip::render()
-{
-    if (!m_wnd || !IsWindowVisible(m_wnd))
-        return;
-
-    RECT client{};
-    GetClientRect(m_wnd, &client);
-    if (client.right <= 0 || client.bottom <= 0)
-        return;
-
-    // 滑動蓋層在的時候，裝置顯示由蓋層畫，這裡整片透明（不然會疊兩份）
-    present_layered(m_wnd, nullptr, client.right, client.bottom, [&](Gdiplus::Graphics& g) {
-        if (!m_overlay)
-            draw_chip(g, client.bottom);
-    });
-}
-
 LRESULT CALLBACK slide_overlay_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -1464,19 +1433,13 @@ std::unique_ptr<Chip::SlideOverlay> Chip::create_overlay(nocturne_dcomp::Graphic
     overlay->screen = screen;
     overlay->chip_width = m_chip_width;
 
-    // 沒有重新導向點陣圖：畫面完全由 DirectComposition 提供，沒放內容的地方是透明的。掛在主視窗底下，跟著它在最上層
-    overlay->wnd = CreateWindowEx(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-        slide_class_name, L"", WS_POPUP, screen.left, screen.top, wil::rect_width(screen), height,
-        GetAncestor(m_wnd, GA_ROOT), nullptr, core_api::get_my_instance(), nullptr);
+    // 掛在主視窗底下，跟著它在最上層；滑鼠穿過去（WS_EX_TRANSPARENT）。淡入動畫在建立時就關掉
+    overlay->wnd = nocturne_dcomp::create_overlay_window(
+        slide_class_name, GetAncestor(m_wnd, GA_ROOT), screen, WS_EX_TRANSPARENT);
     if (!overlay->wnd)
         return {};
 
-    // 關掉 Windows 開視窗時的淡入動畫，一出現就要跟底下的裝置顯示一模一樣
-    BOOL disable_transitions = TRUE;
-    DwmSetWindowAttribute(overlay->wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
-
-    if (FAILED(g.dcomp->CreateTargetForHwnd(overlay->wnd, TRUE, overlay->target.put()))
-        || FAILED(g.dcomp->CreateVisual(overlay->visual.put()))) {
+    if (!nocturne_dcomp::attach_root(g, overlay->wnd, overlay->target, overlay->visual)) {
         destroy_overlay(overlay);
         return {};
     }
@@ -1485,7 +1448,7 @@ std::unique_ptr<Chip::SlideOverlay> Chip::create_overlay(nocturne_dcomp::Graphic
     overlay->visual->SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
     overlay->visual->SetOffsetX(offset_x);
     overlay->visual->SetOffsetY(0.f);
-    if (FAILED(overlay->target->SetRoot(overlay->visual.get())) || FAILED(g.dcomp->Commit())) {
+    if (FAILED(g.dcomp->Commit())) {
         destroy_overlay(overlay);
         return {};
     }
@@ -1617,7 +1580,7 @@ void Chip::draw_chip(Gdiplus::Graphics& g, int height) const
     // 所以裝置顯示範圍鋪一層幾乎看不見的底（透明度 1/255），滑鼠才碰得到
     {
         Gdiplus::GraphicsPath path;
-        add_round_rect(path, Gdiplus::RectF(0.f, 0.f, static_cast<float>(width), static_cast<float>(height)),
+        add_rounded(path, Gdiplus::RectF(0.f, 0.f, static_cast<float>(width), static_cast<float>(height)),
             static_cast<float>(dip(6)));
         const Gdiplus::SolidBrush hit_brush(Gdiplus::Color(1, 24, 24, 24));
         g.FillPath(&hit_brush, &path);
@@ -1631,8 +1594,8 @@ void Chip::draw_chip(Gdiplus::Graphics& g, int height) const
 
     const auto lit = m_hot || m_menu_open;
     const auto& view = g_state.view;
-    const auto family = create_font_family();
-    const auto style = pick_font_style(*family);
+    const auto family = theme_family();
+    const auto style = regular_style(*family);
     const Gdiplus::Font tag_font(family.get(), dip_f(tag_font_dip), style, Gdiplus::UnitPixel);
     const Gdiplus::Font name_font(family.get(), dip_f(name_font_dip), style, Gdiplus::UnitPixel);
 
@@ -1642,7 +1605,7 @@ void Chip::draw_chip(Gdiplus::Graphics& g, int height) const
     const Gdiplus::RectF tag_rect(static_cast<float>(dip(chip_padding)), (height - tag_h) / 2.f, tag_width, tag_h - 1.f);
     {
         Gdiplus::GraphicsPath path;
-        add_round_rect(path, tag_rect, tag_h / 2.f);
+        add_rounded(path, tag_rect, tag_h / 2.f);
         const Gdiplus::Pen pen(tone_border_colour(view.tone), 1.f);
         g.DrawPath(&pen, &path);
     }
@@ -1775,48 +1738,31 @@ void Chip::on_menu_closed()
     render();
 }
 
+// 視窗被摧毀（移出存活清單之前）：清單開著就關掉、把計時精度還回去、拿掉滑動蓋層
+void Chip::on_destroy()
+{
+    if (m_menu_open)
+        DeviceMenu::close(false);
+    release_timer_resolution();
+}
+
+// 最後一個裝置顯示關掉：滑過面板、裝置清單、輸出設定的回呼一起放掉
+void Chip::on_last_destroyed()
+{
+    Panel::destroy();
+    DeviceMenu::destroy();
+    g_callback_handle.reset();
+}
+
 LRESULT Chip::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
-    case WM_NCCREATE:
-        m_wnd = wnd;
-        SetWindowLongPtr(wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-        live_chips().push_back(this);
-        break;
-    case WM_NCDESTROY: {
-        auto& chips = live_chips();
-        if (m_menu_open)
-            DeviceMenu::close(false);
-        release_timer_resolution();
-        chips.erase(std::remove(chips.begin(), chips.end(), this), chips.end());
-        if (chips.empty()) {
-            Panel::destroy();
-            DeviceMenu::destroy();
-            g_callback_handle.reset();
-        }
-        SetWindowLongPtr(wnd, GWLP_USERDATA, 0);
-        delete this;
-        return DefWindowProc(wnd, msg, wp, lp);
-    }
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_PAINT: {
-        // 分層視窗的畫面由 render() 貼上去，這裡只要把更新區域標成已處理
-        PAINTSTRUCT ps{};
-        BeginPaint(wnd, &ps);
-        EndPaint(wnd, &ps);
-        return 0;
-    }
     case WM_SHOWWINDOW:
         if (!wp)
             Panel::hide();
         break;
     case WM_MOUSEMOVE:
-        if (!m_tracking) {
-            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, wnd, 0};
-            if (TrackMouseEvent(&tme))
-                m_tracking = true;
-        }
+        track_mouse_leave();
         if (!m_hot) {
             m_hot = true;
             SetTimer(wnd, hover_timer_id, hover_delay_ms, nullptr);
@@ -1868,12 +1814,6 @@ LRESULT Chip::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             render();
         return 0;
     }
-    case WM_CAPTURECHANGED:
-        if (m_pressed) {
-            m_pressed = false;
-            render();
-        }
-        break;
     case WM_SETCURSOR:
         SetCursor(LoadCursor(nullptr, click_to_switch.get() ? IDC_HAND : IDC_ARROW));
         return TRUE;
@@ -1882,25 +1822,10 @@ LRESULT Chip::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProc(wnd, msg, wp, lp);
 }
 
-LRESULT CALLBACK Chip::s_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    Chip* chip = from(wnd);
-
-    if (msg == WM_NCCREATE) {
-        chip = new Chip();
-        return chip->on_message(wnd, msg, wp, lp);
-    }
-
-    if (!chip)
-        return DefWindowProc(wnd, msg, wp, lp);
-
-    return chip->on_message(wnd, msg, wp, lp);
-}
-
 void refresh_all()
 {
     refresh_state();
-    for (const auto chip : live_chips())
+    for (const auto chip : Chip::live())
         chip->on_state_changed();
 }
 
@@ -1972,7 +1897,7 @@ private:
 
     static void relayout()
     {
-        for (const auto chip : live_chips())
+        for (const auto chip : Chip::live())
             chip->refresh_layout();
     }
 };
@@ -1983,26 +1908,14 @@ play_callback_static_factory_t<ChipPlayCallback> chip_play_callback;
 
 HWND create(HWND parent)
 {
-    static const auto class_registered = [] {
-        WNDCLASSEX window_class{};
-        window_class.cbSize = sizeof(window_class);
-        window_class.style = CS_HREDRAW | CS_VREDRAW;
-        window_class.lpfnWndProc = Chip::s_wndproc;
-        window_class.hInstance = core_api::get_my_instance();
-        window_class.hCursor = LoadCursor(nullptr, IDC_HAND);
-        window_class.lpszClassName = chip_class_name;
-        return RegisterClassEx(&window_class) != 0;
-    }();
-
-    if (!class_registered)
+    if (!Chip::register_class())
         return nullptr;
 
     refresh_state();
     g_playing = playback_control::get()->is_playing();
     g_long_track = g_playing && playback_control::get()->playback_get_length() >= 3600.0;
 
-    const auto wnd = CreateWindowEx(WS_EX_LAYERED, chip_class_name, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, parent,
-        nullptr, core_api::get_my_instance(), nullptr);
+    const auto wnd = Chip::create_window(parent);
 
     // 輸出設定一變就更新（回呼可能在別的執行緒，轉回主執行緒）；最後一個視窗關掉時放掉
     if (wnd && g_callback_handle.get().is_empty() && api_available()) {
@@ -2011,9 +1924,16 @@ HWND create(HWND parent)
 
     // GDI+ 字型表暖機做完要重排：暖機沒做完時 compute_layout() 傳回空矩形（先藏起來，不在主執行緒建字型表），
     // 做完才第一次真正排版、顯示。只登記一次（已經做完就馬上重排，那時還沒有版面資訊，什麼也不會發生）
+    // 只重量文字、重排，不重問裝置清單（2026-12-16，開機讓路給標頭網頁計畫書 Step 2）：上面已經問過，暖機做完時
+    // 裝置沒變；再問一次 ASIO 元件會開 ASIOhost64.exe，開機時佔主執行緒約 50 ms（219 錄 wpr 時量的），卡在標頭網頁
+    // 兩次輪到主執行緒之間。
+    // 輸出設定真的改了走上面 addCallback 那條，照舊重問
     if (wnd) {
         static const auto registered = [] {
-            next_track_toast::when_gdiplus_fonts_ready([] { refresh_all(); });
+            next_track_toast::when_gdiplus_fonts_ready([] {
+                for (const auto chip : Chip::live())
+                    chip->on_state_changed();
+            });
             return true;
         }();
         (void)registered;
@@ -2024,30 +1944,12 @@ HWND create(HWND parent)
 
 void layout(HWND wnd, const RECT& bar_rect)
 {
-    if (const auto chip = Chip::from(wnd)) {
-        chip->set_bar_rect(bar_rect);
-        chip->apply_layout();
-    }
+    Chip::layout(wnd, bar_rect);
 }
 
 HDWP defer_layout(HDWP dwp, HWND wnd, const RECT& bar_rect)
 {
-    const auto chip = Chip::from(wnd);
-    if (!chip)
-        return dwp;
-
-    chip->set_bar_rect(bar_rect);
-    const auto target = chip->target_rect();
-
-    if (IsRectEmpty(&target)) {
-        if (IsWindowVisible(wnd))
-            return DeferWindowPos(dwp, wnd, nullptr, 0, 0, 0, 0,
-                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        return dwp;
-    }
-
-    return DeferWindowPos(dwp, wnd, HWND_TOP, target.left, target.top, target.right - target.left,
-        target.bottom - target.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    return Chip::defer_layout(dwp, wnd, bar_rect);
 }
 
 // 排版常數變了（例如 volume_chip 的開關改了右邊那串的寬度）：重排所有裝置顯示

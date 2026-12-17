@@ -6,6 +6,10 @@
 
 #include "pch.h"
 
+#if __has_include("nocturne_build_info.h")
+#include "nocturne_build_info.h"
+#endif
+
 #include "main_window.h"
 
 #include "status_pane.h"
@@ -144,6 +148,11 @@ HWND cui::MainWindow::initialise(user_interface::HookProc_t hook, bool is_hidden
 
     m_wnd = CreateWindowEx(ex_styles, main_window_class_name, L"foobar2000", styles, left, top, cx, cy, nullptr,
         nullptr, core_api::get_my_instance(), &main_window);
+#if defined(NOCTURNE_BUILD_DEV)
+    // 開機還沒播放時標題也要帶環境名（見 set_title）
+    if (m_wnd)
+        reset_title();
+#endif
 
     main_window::on_transparency_enabled_change();
 
@@ -228,6 +237,21 @@ void cui::MainWindow::reset_title()
 
 void cui::MainWindow::set_title(const char* ptr)
 {
+#if defined(NOCTURNE_BUILD_DEV) && defined(NOCTURNE_BUILD_LABEL)
+    // 自編版新增（2026-12-11）：219、169 多開時分得出是哪個，標題後面加環境名（工作列、Alt+Tab 也看得到）。
+    // 看「關於」頁的字樣（開發版 219／開發版 169）決定；筆電版、個人版、朋友版、公開版不加
+    static const char* const env_suffix = [] {
+        const std::wstring_view label{NOCTURNE_BUILD_LABEL};
+        if (label.find(L"219") != std::wstring_view::npos)
+            return " 219";
+        if (label.find(L"169") != std::wstring_view::npos)
+            return " 169";
+        return "";
+    }();
+    pfc::string8 title{ptr};
+    title << env_suffix;
+    ptr = title.c_str();
+#endif
     if (strcmp(m_window_title, ptr) != 0)
         uSetWindowText(m_wnd, ptr);
     m_window_title = ptr;
@@ -333,6 +357,11 @@ void cui::MainWindow::set_window_placement(WINDOWPLACEMENT placement, bool is_in
 
             if (is_hidden)
                 placement.showCmd = SW_SHOWMINNOACTIVE;
+            else if (placement.showCmd == SW_SHOWMINIMIZED || placement.showCmd == SW_MINIMIZE
+                || placement.showCmd == SW_SHOWMINNOACTIVE)
+                // 上次是縮在工作列時關閉的：再開照第一次的樣子顯示（之後才能隱形再淡入），
+                // 不要一開就縮著、點開才看到還沒畫好的白畫面
+                placement.showCmd = (placement.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
         }
     } else {
         cfg_main_window_is_hidden = false;
@@ -443,7 +472,8 @@ void cui::MainWindow::stop_startup_hold_watchdog()
 
 bool cui::MainWindow::should_hold_startup_show(const WINDOWPLACEMENT& placement, bool is_hidden)
 {
-    // 啟動時要縮到系統匣／最小化、上次是最小化關閉的：本來就不會顯示視窗，沒有空殼可言，照舊
+    // 啟動時要縮到系統匣／最小化（命令列要求或縮到系統匣）：本來就不會顯示視窗，沒有空殼可言，照舊
+    // （上次縮在工作列時關閉的，set_window_placement 已經改回一般／最大化，會走到下面）
     if (is_hidden || !startup_hold_until_ready.get())
         return false;
 

@@ -3,13 +3,17 @@
 #include <shlwapi.h>
 #include <timeapi.h>
 #include <thread>
+#include <unordered_map>
 
 #include "next_track_toast.h"
 #include "font_utils.h"
 #include "menu_items.h"
+#include "nocturne_cover_decode.h"
+#include "nocturne_segment.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
 #include "nocturne_timing.h"
+#include "now_playing_early_switch.h"
 #include "splitter.h"
 
 #pragma comment(lib, "shlwapi.lib")
@@ -50,8 +54,22 @@ using Clock = std::chrono::steady_clock;
 constexpr wchar_t toast_class_name[] = L"columns_ui_next_track_toast";
 constexpr wchar_t timer_class_name[] = L"columns_ui_next_track_toast_timer";
 constexpr UINT_PTR timer_id = 1;
+// 「動畫中」的代號：實際改由 FrameClock 跟著螢幕刷新驅動（每秒約 frame_target_fps 格），閒置時才用 interval_idle_ms 的 WM_TIMER
 constexpr UINT interval_active_ms = 16;
 constexpr UINT interval_idle_ms = 150;
+// 倒數圈、淡入淡出每秒幾格（2026-11-30）：原本 16 ms 的 WM_TIMER 就算要求 1 ms 計時精度，錄影量到只有每秒約 40 次、間隔不平均。
+// 改跟 VU 一樣用 FrameClock，240 Hz 螢幕每 2 次刷新一格
+constexpr double frame_target_fps = 120.0;
+
+double frame_clock_every()
+{
+    DWM_TIMING_INFO info{};
+    info.cbSize = sizeof(info);
+    if (FAILED(DwmGetCompositionTimingInfo(nullptr, &info)) || info.rateRefresh.uiDenominator == 0)
+        return 1.0;
+    const auto refresh = static_cast<double>(info.rateRefresh.uiNumerator) / info.rateRefresh.uiDenominator;
+    return std::max(1.0, refresh / frame_target_fps);
+}
 // 淡入拉長到 0.8 秒、淡出 0.5 秒，原本 0.3 秒太突然（2026-11-02）
 constexpr double fade_in_seconds = 0.8;
 constexpr double fade_out_seconds = 0.5;
@@ -140,6 +158,65 @@ OrderKind get_order_kind(const service_ptr_t<playlist_manager>& playlists)
     }
 }
 
+// 每份清單上次播到哪一列（清單索引 → 那一列與那首歌）。核心自己有記但沒有 API 可讀，所以換歌時自己記；
+// 清單新增、刪除、重排時索引會錯位，整個清掉。只在主執行緒讀寫（清單與播放回呼、計時器）
+struct LastPlayed {
+    size_t item{};
+    metadb_handle_ptr handle;
+};
+std::unordered_map<size_t, LastPlayed> g_last_played;
+
+// 那份清單上次播到的是現在的第幾列（清單內容變過就用那首歌找）；沒記錄或找不到傳回 pfc_infinite
+size_t last_played_item(const service_ptr_t<playlist_manager>& playlists, size_t playlist)
+{
+    const auto found = g_last_played.find(playlist);
+    if (found == g_last_played.end())
+        return pfc_infinite;
+
+    metadb_handle_ptr handle;
+    if (playlists->playlist_get_item_handle(handle, playlist, found->second.item) && handle == found->second.handle)
+        return found->second.item;
+
+    pfc::list_t<metadb_handle_ptr> items;
+    playlists->playlist_get_all_items(playlist, items);
+    return items.find_item(found->second.handle);
+}
+
+// 播放跟隨游標、而且目前顯示的清單不是播放中那份時，核心播完看的是目前顯示那份清單的游標。
+// 2026-12-08 使用者錄了三支影片，再用開發版的自我測試（Help/NocturneSelfTestNextTrack）逐項證實：
+// - 游標停在那份清單上次播到的那首：接它的下一列（切過去沒點、反白是上次播的那首）
+// - 游標停在別首：接游標那首（不管是播放中點的，還是更早就停在那裡）
+// - 沒有游標：接上次播到那首的下一列；那份清單沒播過時接第一列（推測，自我測試裡核心一定有播放紀錄）
+// 限制：fb2k 剛開起來時還沒有記錄，游標停在上次播的那首會被當成「別首」（推測）
+std::optional<NextTrack> resolve_in_active_playlist(
+    const service_ptr_t<playlist_manager>& playlists, size_t playlist, OrderKind order)
+{
+    const auto count = playlists->playlist_get_item_count(playlist);
+    auto focus = playlists->playlist_get_focus_item(playlist);
+    if (focus >= count)
+        focus = pfc_infinite;
+    const auto last = last_played_item(playlists, playlist);
+
+    size_t next = 0;
+    if (focus != pfc_infinite && focus != last) {
+        next = focus;
+    } else {
+        const auto base = focus != pfc_infinite ? focus : last;
+        next = base == pfc_infinite ? 0 : base + 1;
+        if (next >= count) {
+            if (order != OrderKind::repeat_playlist || count == 0)
+                return {};
+            next = 0;
+        }
+    }
+
+    metadb_handle_ptr handle;
+    if (!playlists->playlist_get_item_handle(handle, playlist, next))
+        return {};
+
+    return NextTrack{std::move(handle), false};
+}
+
 // 決定下一首（行為邊界 B，見 docs 預覽頁）；沒有下一首或猜不準（隨機、單曲循環）傳回空
 // now_playing 為空表示沒在播放，只認佇列
 std::optional<NextTrack> resolve_next(const metadb_handle_ptr& now_playing)
@@ -160,6 +237,16 @@ std::optional<NextTrack> resolve_next(const metadb_handle_ptr& now_playing)
     if (order == OrderKind::random || order == OrderKind::repeat_track)
         return {};
 
+    const bool follows_cursor
+        = config_object::g_get_data_bool_simple(standard_config_objects::bool_playback_follows_cursor, false);
+
+    // 播放中切到別份清單：照那份清單的游標算（見 resolve_in_active_playlist）
+    if (follows_cursor) {
+        const auto active = playlists->get_active_playlist();
+        if (active != pfc_infinite && active != playlists->get_playing_playlist())
+            return resolve_in_active_playlist(playlists, active, order);
+    }
+
     size_t playlist = pfc_infinite;
     size_t index = pfc_infinite;
 
@@ -177,7 +264,7 @@ std::optional<NextTrack> resolve_next(const metadb_handle_ptr& now_playing)
 
     // 播放跟隨游標：游標（反白）停在別的項目時，下一首就是它（2026-11-03 錄影證實：Album list 換了資料夾、
     // 正在播的那首已不在清單裡，核心播完仍接新清單反白的那首，所以這裡不能要求找得到正在播的那首）
-    if (config_object::g_get_data_bool_simple(standard_config_objects::bool_playback_follows_cursor, false)) {
+    if (follows_cursor) {
         const auto focus = playlists->playlist_get_focus_item(playlist);
         if (focus != pfc_infinite && focus != index) {
             metadb_handle_ptr handle;
@@ -231,27 +318,10 @@ Gdiplus::Color rgba(BYTE a, BYTE r, BYTE g, BYTE b)
     return Gdiplus::Color(a, r, g, b);
 }
 
-void add_round_rect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect, float radius)
-{
-    const auto d = radius * 2;
-    path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-    path.AddArc(rect.GetRight() - d, rect.Y, d, d, 270, 90);
-    path.AddArc(rect.GetRight() - d, rect.GetBottom() - d, d, d, 0, 90);
-    path.AddArc(rect.X, rect.GetBottom() - d, d, d, 90, 90);
-    path.CloseFigure();
-}
-
-// 主題字型（Columns UI 的 Common (labels)）；找不到就用系統無襯線
-std::unique_ptr<Gdiplus::FontFamily> create_font_family()
-{
-    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
-    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
-
-    if (family->GetLastStatus() != Gdiplus::Ok)
-        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
-
-    return family;
-}
+using nocturne_surface::add_rounded;
+// 主題字型（Columns UI 的 Common (labels)，找不到就用系統無襯線）與樣式統一用 nocturne_surface.h 那份（2026-12-01 抽共用）
+using nocturne_surface::regular_style;
+using nocturne_surface::theme_family;
 
 // 暖機 GDI+ 的字型表：進程裡第一次依名稱建立字型家族時，GDI+ 要列舉整台電腦的字型、建內部字型表，
 // 實測 219 要 1.4 秒、169 要 3 秒左右（跟裝了多少字型有關），之後都有快取。不先做的話，第一次顯示提示就在
@@ -324,15 +394,6 @@ void stop()
 
 } // namespace font_warm_up
 
-Gdiplus::FontStyle pick_font_style(const Gdiplus::FontFamily& family)
-{
-    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
-        return Gdiplus::FontStyleRegular;
-    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
-        return Gdiplus::FontStyleBold;
-    return Gdiplus::FontStyleItalic;
-}
-
 // 卡片底的不透明度（0～255）。原本 242（約 95%，幾乎實心）；展開頁封面虛化背景預設開啟後背景會依封面變藍、綠、粉紅，
 // 實心深灰卡片和背景色不搭，所以透出底色（2026-11-08 使用者要求）。第一次調到 205（80%）在深色底上肉眼幾乎看不出差別，
 // 使用者回報「似乎沒動」，所以再降到 150（約 59%）。再透明的話，卡片後面若剛好是亮的文字或圖（播放清單、封面）會透出殘影、壓到卡片上的字
@@ -355,7 +416,7 @@ void draw_static_layer(Gdiplus::Bitmap& bitmap, const Layout& layout, const Cont
 
     // 底色、細邊跟其他浮動元件統一（nocturne_surface.h），不透明度維持 card_alpha（半透明，透出展開頁背景色）
     Gdiplus::GraphicsPath card;
-    add_round_rect(card, Gdiplus::RectF(0.5f, 0.5f, width - 1, height - 1), static_cast<float>(layout.radius));
+    add_rounded(card, Gdiplus::RectF(0.5f, 0.5f, width - 1, height - 1), static_cast<float>(layout.radius));
     Gdiplus::SolidBrush background(nocturne_surface::fill_colour(card_alpha));
     g.FillPath(&background, &card);
     Gdiplus::Pen border(nocturne_surface::edge_colour(), 1.f);
@@ -367,7 +428,7 @@ void draw_static_layer(Gdiplus::Bitmap& bitmap, const Layout& layout, const Cont
         const Gdiplus::RectF box(x, (height - layout.cover) / 2.f, static_cast<float>(layout.cover),
             static_cast<float>(layout.cover));
         Gdiplus::GraphicsPath cover_path;
-        add_round_rect(cover_path, box, static_cast<float>(layout.cover_radius));
+        add_rounded(cover_path, box, static_cast<float>(layout.cover_radius));
 
         if (cover) {
             g.SetClip(&cover_path);
@@ -393,8 +454,8 @@ void draw_static_layer(Gdiplus::Bitmap& bitmap, const Layout& layout, const Cont
     if (text_width <= 0)
         return;
 
-    const auto family = create_font_family();
-    const auto style = pick_font_style(*family);
+    const auto family = theme_family();
+    const auto style = regular_style(*family);
     const Gdiplus::Font caption_font(family.get(), layout.font_caption, style, Gdiplus::UnitPixel);
     const Gdiplus::Font tag_font(family.get(), layout.font_tag, style, Gdiplus::UnitPixel);
     const Gdiplus::Font title_font(family.get(), layout.font_title, style, Gdiplus::UnitPixel);
@@ -442,7 +503,7 @@ void draw_static_layer(Gdiplus::Bitmap& bitmap, const Layout& layout, const Cont
         const auto pill_x = x + caption_bounds.Width + layout.gap * 0.6f;
         const auto pill_y = y + (caption_box - pill_height) / 2.f;
         Gdiplus::GraphicsPath pill;
-        add_round_rect(pill,
+        add_rounded(pill,
             Gdiplus::RectF(pill_x, pill_y, tag_bounds.Width + layout.tag_pad_x * 2, pill_height), pill_height / 2.f);
         Gdiplus::Pen pill_border(rgba(56, 255, 255, 255), 1.f);
         g.DrawPath(&pill_border, &pill);
@@ -465,9 +526,24 @@ void draw_static_layer(Gdiplus::Bitmap& bitmap, const Layout& layout, const Cont
         &line_format, &muted);
 }
 
+// 倒數圈每格都要用的 GDI+ 物件（2026-11-30）：原本每格重建字型家族、字型、StringFormat、畫筆，倒數改成每秒 120 格後存起來。
+// 卡片收掉時（destroy_window）一起清掉：不能留到程式結束才由靜態物件解構，那時 GDI+ 可能已經關了
+struct RingCache {
+    std::unique_ptr<Gdiplus::Pen> track;
+    std::unique_ptr<Gdiplus::Pen> arc;
+    float stroke{};
+    std::unique_ptr<Gdiplus::FontFamily> family;
+    Gdiplus::FontStyle style{Gdiplus::FontStyleRegular};
+    std::unique_ptr<Gdiplus::Font> font;
+    float font_size{};
+    std::unique_ptr<Gdiplus::StringFormat> format;
+
+    void reset() { *this = RingCache{}; }
+};
+
 // 動態那一層：倒數圈（每格重畫）。skip_glyph＝滑鼠停在卡片上：圈裡的數字換成「⏭」，告訴人點下去是跳到下一首（2026-11-12）
-void draw_ring(
-    Gdiplus::Bitmap& bitmap, const Layout& layout, const Content& content, double ratio, int number, bool skip_glyph)
+void draw_ring(Gdiplus::Bitmap& bitmap, RingCache& cache, const Layout& layout, const Content& content, double ratio,
+    int number, bool skip_glyph)
 {
     Gdiplus::Graphics g(&bitmap);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -478,18 +554,21 @@ void draw_ring(
     const auto radius = (layout.ring - layout.stroke) / 2.f;
     const Gdiplus::RectF rect(center_x - radius, center_y - radius, radius * 2, radius * 2);
 
-    Gdiplus::Pen track(rgba(255, 61, 61, 61), layout.stroke);
-    g.DrawEllipse(&track, rect);
+    if (!cache.track || cache.stroke != layout.stroke) {
+        cache.track = std::make_unique<Gdiplus::Pen>(rgba(255, 61, 61, 61), layout.stroke);
+        cache.arc = std::make_unique<Gdiplus::Pen>(rgba(255, 229, 38, 43), layout.stroke); // 主題紅 #e5262b
+        cache.arc->SetStartCap(Gdiplus::LineCapRound);
+        cache.arc->SetEndCap(Gdiplus::LineCapRound);
+        cache.stroke = layout.stroke;
+    }
+
+    g.DrawEllipse(cache.track.get(), rect);
 
     // 從 12 點鐘方向順時針畫剩餘的弧，剩餘變少時弧的末端往逆時針退
-    Gdiplus::Pen arc(rgba(255, 229, 38, 43), layout.stroke); // 主題紅 #e5262b
-    arc.SetStartCap(Gdiplus::LineCapRound);
-    arc.SetEndCap(Gdiplus::LineCapRound);
-
     if (ratio >= 0.9995)
-        g.DrawEllipse(&arc, rect);
+        g.DrawEllipse(cache.arc.get(), rect);
     else if (ratio > 0.0005)
-        g.DrawArc(&arc, rect, -90.f, static_cast<float>(360.0 * ratio));
+        g.DrawArc(cache.arc.get(), rect, -90.f, static_cast<float>(360.0 * ratio));
 
     if (skip_glyph) {
         // ⏭：兩個三角形＋一條直線，整組置中，大小跟著圈走（圈內沒開秒數也照樣畫）
@@ -509,14 +588,23 @@ void draw_ring(
     }
 
     if (content.show_number) {
-        const auto family = create_font_family();
-        const Gdiplus::Font font(family.get(), layout.font_number, pick_font_style(*family), Gdiplus::UnitPixel);
-        Gdiplus::StringFormat format;
-        format.SetAlignment(Gdiplus::StringAlignmentCenter);
-        format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        if (!cache.family) {
+            cache.family = theme_family();
+            cache.style = regular_style(*cache.family);
+        }
+        if (!cache.font || cache.font_size != layout.font_number) {
+            cache.font = std::make_unique<Gdiplus::Font>(
+                cache.family.get(), layout.font_number, cache.style, Gdiplus::UnitPixel);
+            cache.font_size = layout.font_number;
+        }
+        if (!cache.format) {
+            cache.format = std::make_unique<Gdiplus::StringFormat>();
+            cache.format->SetAlignment(Gdiplus::StringAlignmentCenter);
+            cache.format->SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        }
         const Gdiplus::SolidBrush brush(rgba(255, 241, 241, 241));
         const auto text = std::to_wstring(std::max(number, 0));
-        g.DrawString(text.c_str(), -1, &font, rect, &format, &brush);
+        g.DrawString(text.c_str(), -1, cache.font.get(), rect, cache.format.get(), &brush);
     }
 }
 
@@ -525,29 +613,16 @@ class Surface {
 public:
     bool ensure(int width, int height)
     {
-        if (m_bitmap && width == m_width && height == m_height)
+        if (m_buffer.valid() && width == m_buffer.width() && height == m_buffer.height())
             return true;
 
         reset();
 
-        BITMAPINFO info{};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-
-        const auto screen_dc = wil::GetDC(nullptr);
-        m_bitmap.reset(CreateDIBSection(screen_dc.get(), &info, DIB_RGB_COLORS, &m_bits, nullptr, 0));
-        if (!m_bitmap)
+        // DIB 與記憶體 DC 用 nocturne_layered.h 那份（2026-12-01 抽共用）
+        if (!m_buffer.ensure(width, height))
             return false;
 
-        m_dc.reset(CreateCompatibleDC(screen_dc.get()));
-        m_old_bitmap = SelectObject(m_dc.get(), m_bitmap.get());
-        m_width = width;
-        m_height = height;
-        m_canvas = std::make_unique<Gdiplus::Bitmap>(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(m_bits));
+        m_canvas = std::make_unique<Gdiplus::Bitmap>(width, height, width * 4, PixelFormat32bppPARGB, m_buffer.bytes());
         m_static_pixels.assign(static_cast<size_t>(width) * height, 0);
         m_static = std::make_unique<Gdiplus::Bitmap>(
             width, height, width * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(m_static_pixels.data()));
@@ -559,23 +634,17 @@ public:
         m_canvas.reset();
         m_static.reset();
         m_static_pixels.clear();
-        if (m_dc && m_old_bitmap)
-            SelectObject(m_dc.get(), m_old_bitmap);
-        m_old_bitmap = nullptr;
-        m_dc.reset();
-        m_bitmap.reset();
-        m_bits = nullptr;
-        m_width = m_height = 0;
+        m_buffer.reset();
     }
 
     // 靜態層畫好之後，每格先把它複製到要送出的畫面上
     void copy_static_to_canvas()
     {
-        if (m_bits && !m_static_pixels.empty())
-            memcpy(m_bits, m_static_pixels.data(), m_static_pixels.size() * sizeof(uint32_t));
+        if (m_buffer.valid() && !m_static_pixels.empty())
+            memcpy(m_buffer.bytes(), m_static_pixels.data(), m_static_pixels.size() * sizeof(uint32_t));
     }
 
-    HDC dc() const { return m_dc.get(); }
+    HDC dc() const { return m_buffer.dc(); }
     Gdiplus::Bitmap& canvas() { return *m_canvas; }
     Gdiplus::Bitmap& static_layer() { return *m_static; }
     bool is_valid() const { return m_canvas && m_static; }
@@ -583,12 +652,7 @@ public:
     ~Surface() { reset(); }
 
 private:
-    wil::unique_hbitmap m_bitmap;
-    wil::unique_hdc m_dc;
-    HGDIOBJ m_old_bitmap{};
-    void* m_bits{};
-    int m_width{};
-    int m_height{};
+    nocturne_layered::Buffer m_buffer;
     std::vector<uint32_t> m_static_pixels;
     std::unique_ptr<Gdiplus::Bitmap> m_canvas;
     std::unique_ptr<Gdiplus::Bitmap> m_static;
@@ -684,6 +748,8 @@ public:
     void start();
     void stop();
     void tick();
+    // FrameClock 送來一格：跑一次 tick，再讓它送下一格
+    void on_frame();
     void invalidate_next() { m_next_valid = false; }
     void on_new_track();
     void on_cover_loaded(uint64_t generation, std::shared_ptr<Gdiplus::Bitmap> cover);
@@ -718,8 +784,10 @@ private:
     // 滑鼠停在卡片上（畫面微亮）；圓角半徑（像素，點擊判斷用，每次畫時更新）
     bool m_hover{};
     int m_corner_radius{};
-    // 掛在 m_timer_wnd 上的雙頻計時器（動畫 16 ms／閒置 150 ms），動畫期間才把系統計時精度調成 1 ms
+    // 閒置時掛在 m_timer_wnd 上的 150 ms 計時器；動畫期間停掉，改由 m_clock 跟著螢幕刷新送訊息給 m_timer_wnd
     nocturne_timing::WindowTimer m_timer;
+    nocturne_segment::FrameClock m_clock;
+    RingCache m_ring_cache;
     double m_alpha{};
     Clock::time_point m_last_tick{Clock::now()};
     // 換曲後到這個時間點之前不顯示
@@ -841,6 +909,13 @@ LRESULT CALLBACK timer_wndproc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         CATCH_LOG()
         return 0;
     }
+    if (msg == nocturne_segment::FrameClock::message() && g_alive) {
+        try {
+            controller().on_frame();
+        }
+        CATCH_LOG()
+        return 0;
+    }
     return DefWindowProc(wnd, msg, wp, lp);
 }
 
@@ -874,6 +949,7 @@ void Controller::start()
 
 void Controller::stop()
 {
+    m_clock.stop();
     m_timer.stop();
     if (m_timer_wnd) {
         DestroyWindow(m_timer_wnd);
@@ -884,9 +960,30 @@ void Controller::stop()
 
 void Controller::set_interval(UINT ms)
 {
-    // 只有顯示動畫的期間才把系統計時精度調成 1 ms：預設 15.6 ms 的精度下，16 ms 的計時器常常要等到 31 ms 才觸發，
-    // 動畫實測只剩 33～41 Hz；閒置時還原，不影響耗電
-    m_timer.set_interval(ms, ms == interval_active_ms);
+    if (!m_timer_wnd)
+        return;
+
+    // 動畫中：停掉 WM_TIMER，改由 FrameClock 每 frame_clock_every() 次螢幕刷新送一格（已經在跑就不動）
+    if (ms == interval_active_ms) {
+        if (!m_clock.active()) {
+            m_timer.stop();
+            m_clock.ensure(m_timer_wnd, frame_clock_every());
+        }
+        return;
+    }
+
+    // 閒置：停掉 FrameClock（最多等它一次螢幕刷新），回到慢速的 WM_TIMER，不調系統計時精度
+    if (m_clock.active()) {
+        m_clock.stop();
+        m_timer.start(m_timer_wnd, timer_id);
+    }
+    m_timer.set_interval(ms, false);
+}
+
+void Controller::on_frame()
+{
+    tick();
+    m_clock.frame_done();
 }
 
 // 換曲了：提示講的下一首已經在播，舊的提示不用淡出，直接收掉；錄影量到原本換曲後舊提示還會殘留 0.2～0.3 秒
@@ -911,6 +1008,7 @@ void Controller::destroy_window()
     m_owner = nullptr;
     m_hover = false;
     m_surface.reset();
+    m_ring_cache.reset();
     m_content_valid = false;
     m_static_dirty = true;
     m_content_key = 0;
@@ -942,6 +1040,10 @@ std::optional<Controller::Want> Controller::evaluate()
         return {};
 
     if (Clock::now() < m_suppress_until)
+        return {};
+
+    // 畫面已經提早換成下一首（2026-12-11）：提示講的那首已經在唱了
+    if (early_switch::active())
         return {};
 
     Want want;
@@ -976,16 +1078,19 @@ std::optional<Controller::Want> Controller::evaluate()
             return {};
         }
 
-        // 暫停中 ASIO+DSD 回報的位置會前後跳（見 menu_items.cpp），改用按下暫停時記下的位置，倒數圈才不會抖
+        // 跟進度條讀同一個位置（2026-11-30）：原本播放中讀 fb2k 回報的位置，ASIO 原生 DSD 定錨的這首比進度條慢約 1 秒，
+        // 按暫停的瞬間改讀定錨的暫停位置，倒數圈往前跳一格、按繼續又跳回來。暫停中用按下暫停時記下的位置，倒數圈才不會抖
         const auto paused = playback->is_paused();
-        auto source_position = playback->playback_get_position();
-        if (paused) {
-            if (const auto paused_position = main_menu::get_paused_position())
-                source_position = *paused_position;
-        }
+        const auto shown = main_menu::get_display_position(paused);
 
-        // 再把暫停→繼續瞬間位置往前跳的小誤差吸收掉，圈與數字才不會在狂按暫停時一直跳
-        const auto current_position = m_smoother.filter(source_position, paused);
+        // 再把暫停→繼續瞬間位置往前跳的小誤差吸收掉，圈與數字才不會在狂按暫停時一直跳；定錨時鐘本身就連續，不用再平滑
+        double current_position{};
+        if (shown.anchored) {
+            m_smoother.reset();
+            current_position = shown.seconds;
+        } else {
+            current_position = m_smoother.filter(shown.seconds, paused);
+        }
 
         // 最後 fade_out_seconds 秒就開始淡出，讓提示剛好在歌曲結束時消失（原本到歌曲結束才開始淡出，換曲後還會殘留）
         // 淡出期間仍回傳內容（fading），倒數圈與數字照常往 0 走；原本這段傳回空，畫面凍結在「剩 5% 的紅弧＋1」就淡掉
@@ -1044,17 +1149,12 @@ void Controller::start_cover_load(const metadb_handle_ptr& track, int size_px)
                 if (!instance->query(album_art_ids::cover_front, data, abort) || !data.is_valid() || data->get_size() == 0)
                     return nullptr;
 
-                wil::com_ptr<IStream> stream;
-                stream.attach(SHCreateMemStream(static_cast<const BYTE*>(data->get_ptr()), gsl::narrow<UINT>(data->get_size())));
+                // GDI+ 讀不了的（WebP）改用 WIC，見 nocturne_cover_decode.h
+                const auto source = nocturne_cover::decode(data->get_ptr(), data->get_size());
+                const auto width = source.width();
+                const auto height = source.height();
 
-                if (!stream)
-                    return nullptr;
-
-                Gdiplus::Bitmap source(stream.get());
-                const auto width = static_cast<int>(source.GetWidth());
-                const auto height = static_cast<int>(source.GetHeight());
-
-                if (source.GetLastStatus() != Gdiplus::Ok || width <= 0 || height <= 0)
+                if (!source || width <= 0 || height <= 0)
                     return nullptr;
 
                 auto scaled = std::make_shared<Gdiplus::Bitmap>(size_px, size_px, PixelFormat32bppPARGB);
@@ -1063,8 +1163,8 @@ void Controller::start_cover_load(const metadb_handle_ptr& track, int size_px)
                 g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
                 // 取中間的正方形
                 const auto side = std::min(width, height);
-                g.DrawImage(&source, Gdiplus::Rect(0, 0, size_px, size_px), (width - side) / 2, (height - side) / 2, side,
-                    side, Gdiplus::UnitPixel);
+                g.DrawImage(source.get(), Gdiplus::Rect(0, 0, size_px, size_px), (width - side) / 2, (height - side) / 2,
+                    side, side, Gdiplus::UnitPixel);
                 return scaled;
             } catch (...) {
                 return nullptr;
@@ -1151,7 +1251,8 @@ void Controller::render_and_present(const Want& want, const Layout& layout, doub
     const auto eased = ease(m_alpha);
     m_surface.copy_static_to_canvas();
     // 數字四捨五入：每個數字各顯示 1 秒，「0」出現在最後半秒（剛好是淡出那段）。原本進位，剩不到 1 秒都顯示「1」，看不到 0
-    draw_ring(m_surface.canvas(), layout, m_content, want.ratio, static_cast<int>(std::lround(want.remaining)), m_hover);
+    draw_ring(m_surface.canvas(), m_ring_cache, layout, m_content, want.ratio,
+        static_cast<int>(std::lround(want.remaining)), m_hover);
 
     m_corner_radius = layout.radius;
     if (m_hover) {
@@ -1159,7 +1260,7 @@ void Controller::render_and_present(const Want& want, const Layout& layout, doub
         Gdiplus::Graphics g(&m_surface.canvas());
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         Gdiplus::GraphicsPath card;
-        add_round_rect(card, Gdiplus::RectF(0.5f, 0.5f, static_cast<float>(layout.width) - 1, static_cast<float>(layout.height) - 1),
+        add_rounded(card, Gdiplus::RectF(0.5f, 0.5f, static_cast<float>(layout.width) - 1, static_cast<float>(layout.height) - 1),
             static_cast<float>(layout.radius));
         Gdiplus::SolidBrush wash(rgba(24, 255, 255, 255));
         g.FillPath(&wash, &card);
@@ -1262,11 +1363,42 @@ void Controller::tick()
         m_last_tick = Clock::now();
 }
 
+// 游標移動、切換清單：馬上重算下一首（不等每秒一次的重算）。清單新增、刪除、重排：清單索引錯位，「上次播到哪」整個清掉
+class CursorCallback : public playlist_callback_impl_base {
+public:
+    CursorCallback()
+        : playlist_callback_impl_base(flag_on_item_focus_change | flag_on_playlist_activate | flag_on_playlist_created
+              | flag_on_playlists_removed | flag_on_playlists_reorder)
+    {
+    }
+
+    void on_item_focus_change(size_t, size_t, size_t) override { invalidate(); }
+    void on_playlist_activate(size_t, size_t) override { invalidate(); }
+    void on_playlist_created(size_t, const char*, size_t) override { forget(); }
+    void on_playlists_removed(const bit_array&, size_t, size_t) override { forget(); }
+    void on_playlists_reorder(const size_t*, size_t) override { forget(); }
+
+private:
+    static void invalidate()
+    {
+        if (g_alive)
+            controller().invalidate_next();
+    }
+    static void forget()
+    {
+        g_last_played.clear();
+        invalidate();
+    }
+};
+
+std::unique_ptr<CursorCallback> g_cursor_callback;
+
 class NextTrackToastInitQuit : public initquit {
 public:
     void on_init() override
     {
         g_alive = true;
+        g_cursor_callback = std::make_unique<CursorCallback>();
         controller().start();
         font_warm_up::start();
     }
@@ -1274,6 +1406,7 @@ public:
     void on_quit() override
     {
         g_alive = false;
+        g_cursor_callback.reset();
         font_warm_up::stop();
         controller().stop();
     }
@@ -1296,6 +1429,26 @@ public:
 
     void on_playback_new_track(metadb_handle_ptr track) override
     {
+        // 記下「這份清單上次播到哪」。換歌回呼當下核心可能還沒更新正在播的位置，排到主執行緒稍後再讀；
+        // 讀不到（正在播的那首不在清單裡）就在播放中那份清單用歌找
+        fb2k::inMainThread([track] {
+            const auto api = playlist_manager::get();
+            size_t playlist{};
+            size_t item{};
+            if (!api->get_playing_item_location(&playlist, &item)) {
+                playlist = api->get_playing_playlist();
+                if (playlist == pfc_infinite)
+                    return;
+                pfc::list_t<metadb_handle_ptr> items;
+                api->playlist_get_all_items(playlist, items);
+                item = items.find_item(track);
+                if (item == pfc_infinite)
+                    return;
+            }
+            g_last_played[playlist] = LastPlayed{item, track};
+            if (g_alive)
+                controller().invalidate_next();
+        });
         if (g_alive)
             controller().on_new_track();
     }
@@ -1319,6 +1472,11 @@ metadb_handle_ptr predict_next_track(const metadb_handle_ptr& now_playing)
 {
     const auto next = resolve_next(now_playing);
     return next ? next->handle : metadb_handle_ptr{};
+}
+
+void on_early_switch()
+{
+    controller().on_new_track();
 }
 
 bool gdiplus_fonts_ready()

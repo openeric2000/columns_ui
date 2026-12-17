@@ -41,6 +41,31 @@ void refresh_layouts();
 // 版面沒有標記、展開頁太矮或封面放不下時傳回空的。不看展開頁樣式（資訊卡也在同一塊），給封面⇄資訊卡的切換動畫用
 std::optional<RECT> cover_rect_in_stage(int stage_width, int stage_height);
 
+// 歌詞模式（封面在左的那幾種）大封面實際看得到的那一塊（2026-12-14）：封面比欄寬時（標記有 column／compact-column、
+// 16:9 視窗的 169 系列）ESLyric 只露出欄裡那一段，傳回封面跟欄左右兩邊的交集；沒比欄寬、沒寫欄寬時就是 cover_rect_in_stage。
+// 只拿邊放東西的（放大鈕、右鍵熱區、方框雙錶）用這個；要畫封面圖的照 cover_rect_in_stage 決定圖的位置和大小，再裁成這一塊
+// （ESLyric 不縮放圖、只切兩邊，裁過的四角是圓角，陰影沿著這一塊畫）
+std::optional<RECT> cover_visible_rect_in_stage(int stage_width, int stage_height);
+
+// 靜態頁面的字（2026-12-14，標記的 solo-title-size／solo-title-top／solo-sub-size／solo-sub-top、
+// bar-title-size／bar-title-top／bar-sub-size／bar-sub-top，都可省略，DIP、可以是負的）：
+// 純封面的歌名、「藝人 · 年份」字級與字框上緣離大封面下緣多遠；播放列左欄的歌名、「藝人 · 專輯 · 年份」字級與字框上緣離那排中線多遠。
+// GDI+ 跟 ESLyric 擺字的方式不同（219 的 main.xml 跟 DLL 寫死的字級、框高完全一樣，字還是差 3～7 px），所以這些值照截圖量，
+// 不是照 main.xml 的 font-size／margin 算。沒寫的照 nocturne_static_page.cpp 原本的值。
+// font_family＝main.xml 裡 <props id="txt" font-family="…"> 的字型（找不到是空的）
+struct TextMetric {
+    std::optional<float> size;
+    std::optional<float> top;
+};
+struct LayoutText {
+    TextMetric solo_title;
+    TextMetric solo_sub;
+    TextMetric bar_title;
+    TextMetric bar_sub;
+    std::wstring font_family;
+};
+LayoutText layout_text();
+
 // 純封面模式的大封面位置（2026-11-12）：照標記的 solo-cover／solo-info 算，水平置中、封面＋gap＋solo-info 垂直置中；沒寫時傳回空的
 std::optional<RECT> solo_cover_rect_in_stage(int stage_width, int stage_height);
 

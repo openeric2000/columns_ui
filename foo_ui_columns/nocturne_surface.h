@@ -43,6 +43,28 @@ inline void add_rounded(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& rect,
     path.CloseFigure();
 }
 
+// 主題字型（Columns UI 的 Common (labels)）的字族；建不起來就用系統無襯線（2026-12-01 抽共用，原本下一首提示、滑鼠提示、
+// 模式卡、VU 表、輸出裝置、音量、分段切換各寫一份）。GDI+ 字型表還沒暖機完（next_track_toast::gdiplus_fonts_ready()）
+// 時要不要建由呼叫端決定：分段切換改用系統無襯線、VU 表先不畫字，其他的照舊直接建
+inline std::unique_ptr<Gdiplus::FontFamily> theme_family()
+{
+    const auto log_font = fonts::get_log_font_with_fallback(fonts::labels_font_id);
+    auto family = std::make_unique<Gdiplus::FontFamily>(log_font.lfFaceName);
+    if (family->GetLastStatus() != Gdiplus::Ok)
+        family.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
+    return family;
+}
+
+// 字族的一般樣式；字型沒有一般樣式時用粗體，再沒有就用斜體
+inline Gdiplus::FontStyle regular_style(const Gdiplus::FontFamily& family)
+{
+    if (family.IsStyleAvailable(Gdiplus::FontStyleRegular))
+        return Gdiplus::FontStyleRegular;
+    if (family.IsStyleAvailable(Gdiplus::FontStyleBold))
+        return Gdiplus::FontStyleBold;
+    return Gdiplus::FontStyleItalic;
+}
+
 // 柔和陰影：往外擴的幾層很淡的圓角框，整體往下偏 shadow 的三分之一。shadow＝陰影往外擴的像素（視窗四周要留這麼多）
 inline void paint_shadow(Gdiplus::Graphics& g, const Gdiplus::RectF& body, float radius, int shadow)
 {

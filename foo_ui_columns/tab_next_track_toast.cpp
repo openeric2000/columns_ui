@@ -16,6 +16,7 @@
 #include "expanded_cover_bg.h"
 #include "menu_items.h"
 #include "now_playing_cover_zoom.h"
+#include "nocturne_update_check.h"
 
 // 建置資訊（版本種類、日期）：build_columns_ui.ps1 每次建置時產生，不進版控。
 // 沒有這個檔（例如直接從原始碼編）時，「關於」只顯示版本號，跟公開版一樣
@@ -91,6 +92,9 @@ protected:
     // 自繪控制項（SS_OWNERDRAW）；畫了就傳回 true
     virtual bool on_draw_item(HWND wnd, const DRAWITEMSTRUCT& item) { return false; }
 
+    // 控制項通知（WM_NOTIFY，例如 SysLink 被點）；處理了就傳回 true（2026-12-12，「關於」的有新版連結用）
+    virtual bool on_notify(HWND wnd, const NMHDR& header) { return false; }
+
     // 填值時控制項會送出變更通知，先擋掉，免得把還沒填完的值寫回設定
     bool m_initialising{};
 
@@ -109,6 +113,8 @@ private:
             break;
         case WM_DRAWITEM:
             return on_draw_item(wnd, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp)) ? TRUE : FALSE;
+        case WM_NOTIFY:
+            return on_notify(wnd, *reinterpret_cast<const NMHDR*>(lp)) ? TRUE : FALSE;
         }
         return 0;
     }
@@ -994,6 +1000,8 @@ private:
 
 // ---- 關於（2026-11-06，使用者要求加回來但「不要寫太厚、主要就寫版本號」）----
 // 只放產品名稱與版本號；版本號在 nocturne_text.h 的 nocturne_version。11/05 做過的「關於」分頁有版本與必要元件檢查，使用者說不要，這次刻意只留版本號
+// 2026-12-12 公開版多兩項（有新版時提醒計畫書 Step 5）：查到比自己新的版本時，版本下面多一行「有新版 vX.Y，前往下載」，
+// 再下面是「啟動時檢查更新」勾選（沒有新版時勾選往上補到那行的位置）。其他版本兩個都藏起來，畫面跟以前一樣
 class TabNocturneAbout : public NocturneTab {
 public:
     TabNocturneAbout() : NocturneTab({IDC_TITLE1}) {}
@@ -1004,7 +1012,11 @@ private:
     UINT dialog_id() const override { return IDD_PREFS_NOCTURNE_ABOUT; }
 
 public:
-    void reset_to_defaults() override {}
+    void reset_to_defaults() override
+    {
+        if (update_check::is_available())
+            update_check::set_check_enabled(true);
+    }
 
 private:
 
@@ -1012,20 +1024,85 @@ private:
     {
         SetDlgItemText(wnd, IDC_TITLE1, nocturne_text::about_tab_title);
         SetDlgItemText(wnd, IDC_ABOUT_NAME, nocturne_text::about_product_name);
-        std::wstring version = std::wstring(nocturne_text::about_version_prefix) + nocturne_text::nocturne_version;
-        // 開發版（219、169）與個人版（主環境）後面加上種類與建置日期；公開版與朋友版只顯示版本號
-#if defined(NOCTURNE_BUILD_DEV) || defined(NOCTURNE_BUILD_PERSONAL)
-#if defined(NOCTURNE_BUILD_DEV)
-        version += nocturne_text::about_edition_dev;
+        // 個人版、朋友版用建置腳本算的內部版號（2.0.N，N 是版號 commit 之後的 commit 數，對得回是哪個 commit）；
+        // 開發版、公開版照舊用 nocturne_version
+#if defined(NOCTURNE_BUILD_VERSION)
+        std::wstring version = std::wstring(nocturne_text::about_version_prefix) + NOCTURNE_BUILD_VERSION;
 #else
-        version += nocturne_text::about_edition_personal;
+        std::wstring version = std::wstring(nocturne_text::about_version_prefix) + nocturne_text::nocturne_version;
 #endif
+        // 版本號後面接建置腳本給的環境字樣與建置日期（開發版 219／開發版 169／筆電版／個人版／朋友版第幾版，
+        // 見 build_columns_ui.ps1 -Install；開發版的日期帶到分鐘）；公開版沒有字樣，只顯示版本號
+#if defined(NOCTURNE_BUILD_LABEL)
+        version += NOCTURNE_BUILD_LABEL;
         version += L" · " NOCTURNE_BUILD_DATE;
 #endif
         SetDlgItemText(wnd, IDC_ABOUT_VERSION, version.c_str());
+
+        const auto link = GetDlgItem(wnd, IDC_ABOUT_UPDATE_LINK);
+        const auto check = GetDlgItem(wnd, IDC_ABOUT_UPDATE_CHECK);
+        if (!update_check::is_available()) {
+            ShowWindow(link, SW_HIDE);
+            ShowWindow(check, SW_HIDE);
+            return;
+        }
+
+        SetDlgItemText(wnd, IDC_ABOUT_UPDATE_CHECK, nocturne_text::about_update_check);
+        CheckDlgButton(wnd, IDC_ABOUT_UPDATE_CHECK, check_state(update_check::is_check_enabled()));
+
+        // 資料直接讀核心設定（上次查到的），打開分頁不連網
+        if (const auto newer = update_check::get_newer_version()) {
+            SetWindowText(link, fmt::format(nocturne_text::about_update_link, newer->version).c_str());
+            use_light_link_colour(wnd, link);
+        } else {
+            RECT link_rect{};
+            GetWindowRect(link, &link_rect);
+            MapWindowPoints(HWND_DESKTOP, wnd, reinterpret_cast<LPPOINT>(&link_rect), 2);
+            ShowWindow(link, SW_HIDE);
+            SetWindowPos(check, nullptr, link_rect.left, link_rect.top, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
 
-    void on_command(HWND, WPARAM) override {}
+    // 連結顏色（2026-12-12）：SysLink 預設用 Windows 的連結藍（約 #0066CC），在深色底上對比不到 3:1、中文細字更暗，
+    // 使用者選改成淺藍 #6CB4FF（對比約 7:1）；淺色模式維持 Windows 預設。
+    // 做法照 tab_setup.cpp 的說明文件連結：連結設 LIS_DEFAULTCOLORS，改吃 WM_CTLCOLORSTATIC 給的字色，
+    // 先讓深色模式掛勾填好底色與筆刷，再把字色換掉。SetWindowText 會重建連結項目，所以要在設文字之後才設
+    static void use_light_link_colour(HWND wnd, HWND link)
+    {
+        LITEM item{};
+        item.mask = LIF_STATE | LIF_ITEMINDEX;
+        item.iLink = 0;
+        item.state = LIS_DEFAULTCOLORS;
+        item.stateMask = LIS_DEFAULTCOLORS;
+        SendMessage(link, LM_SETITEM, 0, reinterpret_cast<LPARAM>(&item));
+
+        uih::subclass_window(wnd, [link](auto wndproc, auto wnd, auto msg, auto wp, auto lp) -> std::optional<LRESULT> {
+            if (msg == WM_CTLCOLORSTATIC && reinterpret_cast<HWND>(lp) == link) {
+                const auto result = CallWindowProc(wndproc, wnd, msg, wp, lp);
+                const auto is_dark = colours::is_dark_mode_active();
+                SetTextColor(reinterpret_cast<HDC>(wp),
+                    is_dark ? RGB(108, 180, 255) : dark::get_colour(dark::ColourID::HyperlinkText, false));
+                return result;
+            }
+            return {};
+        });
+    }
+
+    void on_command(HWND wnd, WPARAM wp) override
+    {
+        if (LOWORD(wp) == IDC_ABOUT_UPDATE_CHECK && HIWORD(wp) == BN_CLICKED)
+            update_check::set_check_enabled(IsDlgButtonChecked(wnd, IDC_ABOUT_UPDATE_CHECK) == BST_CHECKED);
+    }
+
+    // 點「有新版」那行：開 Release 頁（也算點過，☰ 的紅點跟著消失）
+    bool on_notify(HWND wnd, const NMHDR& header) override
+    {
+        if (header.idFrom != IDC_ABOUT_UPDATE_LINK || (header.code != NM_CLICK && header.code != NM_RETURN))
+            return false;
+        update_check::open_release_page(wnd);
+        return true;
+    }
 };
 
 TabNocturnePlayback g_tab_nocturne_playback;
