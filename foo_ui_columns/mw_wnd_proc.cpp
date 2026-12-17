@@ -151,7 +151,7 @@ LRESULT cui::MainWindow::on_message(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!uih::are_keyboard_cues_enabled())
             SendMessage(wnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_INITIALIZE, UISF_HIDEFOCUS), NULL);
 
-        set_title(core_version_info_v2::get()->get_name());
+        reset_title();   // 自編版改（2026-12-17）：開機還沒播放時也照標題腳本（見 reset_title）
         if (cfg_show_systray)
             systray::create_icon();
 
