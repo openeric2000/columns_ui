@@ -47,7 +47,7 @@
 //   瀏覽器直接開本機檔案時網頁不能讀 .jsonl，只能用 <script> 載入 .js，所以每個 .jsonl 旁邊有一份同名 .js，
 //   每一行包成函式呼叫：plays-年.js 是 NS_PLAY({…});、history.js 是 NS_HISTORY({…});。
 //   往 .jsonl 加一行時同時加到 .js；fb2k 啟動時在背景整份重建一次（兩邊沒同步、或舊資料還沒有 .js 時補齊）。
-//   另外兩個小檔：library.js（曲庫總首數、媒體庫根目錄、各資料夾首數，啟動時寫）、now.js（正在播放，換歌、暫停、停止時寫）。
+//   另外兩個小檔：library.js（曲庫總首數、媒體庫根目錄、各資料夾首數，啟動時與媒體庫有增減時寫）、now.js（正在播放，換歌、暫停、停止時寫）。
 //   .js 都是從 .jsonl 或 fb2k 狀態算出來的，刪掉也沒關係，下次啟動會再產生。
 // - 新的播放次數（Step 8）：播放器上看得到的次數改照新門檻算，見下面「新的播放次數」一節與 listening_log.h。
 // - 即時送出（2026-11-29，docs\計畫書\筆電聆聽紀錄即時同步計畫書.md Step 2）只在開發分支（筆電用）：
@@ -2009,7 +2009,7 @@ void save_library_info()
 
 // library-tracks.js：整個曲庫每首歌的歌名、藝人、長度（統計頁的藝人頁要列出「還沒聽過」的歌，使用者 2026-11-23）
 // 一個資料夾一行，資料夾路徑只寫一次：NS_LIBTRACKS({"d":資料夾,"t":[[檔名,子音軌,歌名,藝人,秒數],…]});
-// 主環境 8.8 萬首約 9 MB；統計頁只在打開藝人頁時才讀。啟動時寫一次（媒體庫之後的增減等下次啟動）
+// 主環境 8.8 萬首約 9 MB；統計頁只在打開藝人頁時才讀。啟動時寫一次，媒體庫有增減時再寫（schedule_library_files_rewrite）
 void save_library_tracks()
 {
     auto items = std::make_shared<metadb_handle_list>();
@@ -2078,6 +2078,40 @@ void save_library_tracks()
         });
     }).detach();
 }
+
+// 媒體庫有增減時重寫 library.js、library-tracks.js（2026-12-17 使用者測全新安裝的公開版：第一次開時媒體庫是空的，
+// 開了才設資料夾，紀錄頁「聽過的歌佔曲庫」一直是「3／0 首」，要重開 fb2k 才對）。
+// 加資料夾、重新掃描會連續來很多次通知：最後一次通知後 5 秒內沒有新的才寫（每次寫都要走過整個曲庫，主環境 8.8 萬首）。
+// 啟動時那次（on_library_ready）寫之前的通知不排，不然開機會多寫一次。只看增減：改標籤不影響首數
+uint64_t library_files_generation{};
+bool library_files_ready{};
+
+void schedule_library_files_rewrite()
+{
+    if (!library_files_ready)
+        return;
+    const auto generation = ++library_files_generation;
+    std::thread([generation] {
+        // 一次睡到底會卡住關閉中的 fb2k，分段睡
+        for (int slice = 0; slice < 10 && !core_api::is_shutting_down(); ++slice)
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        fb2k::inMainThread([generation] {
+            if (generation != library_files_generation || core_api::is_shutting_down())
+                return;
+            save_library_info();
+            save_library_tracks();
+        });
+    }).detach();
+}
+
+class LibraryFilesCallback : public library_callback {
+public:
+    void on_items_added(metadb_handle_list_cref) override { schedule_library_files_rewrite(); }
+    void on_items_removed(metadb_handle_list_cref) override { schedule_library_files_rewrite(); }
+    void on_items_modified(metadb_handle_list_cref) override {}
+};
+
+library_callback_factory_t<LibraryFilesCallback> library_files_callback;
 
 #ifndef NOCTURNE_PUBLIC_BUILD
 // ---------- 筆電的聆聽紀錄（2026-11-27） ----------
@@ -2726,6 +2760,7 @@ void on_library_ready()
     save_history();
     save_library_info();
     save_library_tracks();
+    library_files_ready = true;   // 之後媒體庫的增減才重寫（schedule_library_files_rewrite）
     save_baseline_and_load();
     std::thread(rebuild_all_js_mirrors).detach();
 }
