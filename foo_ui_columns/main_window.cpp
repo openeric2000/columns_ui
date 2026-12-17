@@ -24,6 +24,7 @@
 #include "menu_items.h"
 #include "nocturne_timing.h"
 #include "nocturne_default_stub.h"
+#include "nocturne_text.h"
 #include "rebar.h"
 #include "win32.h"
 
@@ -213,6 +214,49 @@ void cui::MainWindow::on_query_capability()
         m_should_handle_multimedia_keys = false;
 }
 
+namespace {
+
+// 自編版新增（2026-12-17，使用者要視窗標題帶版本號）：主視窗標題腳本多一個欄位 %nocturne_version%，
+// 輸出跟設定頁「關於」分頁同一個版本號：公開版、開發版是 nocturne_text.h 的 nocturne_version（例如 2.1），
+// 個人版、朋友版是建置腳本算的內部版號 NOCTURNE_BUILD_VERSION。公開版乾淨設定檔的標題腳本寫
+// 「foobar2000 Nocturne v%nocturne_version%」，發新版只要改 nocturne_version，標題就跟著變
+class NocturneVersionTitleformatHook : public titleformat_hook {
+public:
+    bool process_field(
+        titleformat_text_out* p_out, const char* p_name, size_t p_name_length, bool& p_found_flag) override
+    {
+        p_found_flag = false;
+        if (stricmp_utf8_ex(p_name, p_name_length, "nocturne_version", pfc_infinite) != 0)
+            return false;
+        p_out->write(titleformat_inputtypes::unknown, version_utf8(), pfc_infinite);
+        p_found_flag = true;
+        return true;
+    }
+
+    bool process_function(titleformat_text_out* p_out, const char* p_name, size_t p_name_length,
+        titleformat_hook_function_params* p_params, bool& p_found_flag) override
+    {
+        p_found_flag = false;
+        return false;
+    }
+
+private:
+    static const char* version_utf8()
+    {
+        static const pfc::string8 version{pfc::stringcvt::string_utf8_from_wide(
+#if defined(NOCTURNE_BUILD_VERSION)
+            NOCTURNE_BUILD_VERSION
+#else
+            cui::nocturne_text::nocturne_version
+#endif
+            )
+                .get_ptr()};
+        return version.c_str();
+    }
+};
+
+} // namespace
+
 void cui::MainWindow::update_title()
 {
     metadb_handle_ptr track;
@@ -222,7 +266,9 @@ void cui::MainWindow::update_title()
         pfc::string8 title;
         service_ptr_t<titleformat_object> to_wtitle;
         titleformat_compiler::get()->compile_safe(to_wtitle, main_window::config_main_window_title_script.get());
-        play_api->playback_format_title_ex(track, nullptr, title, to_wtitle, nullptr, play_control::display_level_all);
+        NocturneVersionTitleformatHook version_hook;
+        play_api->playback_format_title_ex(
+            track, &version_hook, title, to_wtitle, nullptr, play_control::display_level_all);
         set_title(title);
         track.release();
     } else {
@@ -233,12 +279,14 @@ void cui::MainWindow::update_title()
 void cui::MainWindow::reset_title()
 {
     // 自編版改（2026-12-17，使用者：「停止時也顯示 foobar2000 Nocturne」）：原版停止時固定顯示「foobar2000」，
-    // 改成沒有歌也跑一次主視窗標題腳本（欄位都是空的，[%artist% - ] 這種包在中括號裡的整段不出現），
-    // 公開版預設腳本「foobar2000 Nocturne」停止時也一樣；算出來是空白才用原本的「foobar2000」
+    // 改成沒有歌也跑一次主視窗標題腳本（歌曲欄位都是空的，[%artist% - ] 這種包在中括號裡的整段不出現；
+    // %nocturne_version% 照樣有值），公開版預設腳本「foobar2000 Nocturne v%nocturne_version%」停止時也一樣；
+    // 算出來是空白才用原本的「foobar2000」
     pfc::string8 title;
     service_ptr_t<titleformat_object> to_wtitle;
     titleformat_compiler::get()->compile_safe(to_wtitle, main_window::config_main_window_title_script.get());
-    to_wtitle->run(nullptr, title, nullptr);
+    NocturneVersionTitleformatHook version_hook;
+    to_wtitle->run(&version_hook, title, nullptr);
     const std::string_view text{title.c_str()};
     const auto first = text.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos) {
