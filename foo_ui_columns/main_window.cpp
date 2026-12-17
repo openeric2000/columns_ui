@@ -301,14 +301,14 @@ void cui::MainWindow::set_title(const char* ptr)
 {
 #if defined(NOCTURNE_BUILD_DEV) && defined(NOCTURNE_BUILD_LABEL)
     // 自編版新增（2026-12-11）：219、169 多開時分得出是哪個，標題後面加環境名（工作列、Alt+Tab 也看得到）。
-    // 看「關於」頁的字樣（開發版 219／開發版 169）決定；筆電版、個人版、朋友版、公開版不加
-    static const char* const env_suffix = [] {
+    // 看「關於」頁的字樣（開發版 219／開發版 169）決定；筆電版、個人版、朋友版、公開版不加。
+    // 2026-12-17 使用者選「Nocturne v2.1 開發版 219」：後綴改成整段「關於」頁字樣（NOCTURNE_BUILD_LABEL，開頭帶空白），
+    // 不寫死兩個環境名，每顆 DLL 才只有自己那個環境的字樣（掃字串的規則）
+    static const pfc::string8 env_suffix = [] {
         const std::wstring_view label{NOCTURNE_BUILD_LABEL};
-        if (label.find(L"219") != std::wstring_view::npos)
-            return " 219";
-        if (label.find(L"169") != std::wstring_view::npos)
-            return " 169";
-        return "";
+        if (label.find(L"219") == std::wstring_view::npos && label.find(L"169") == std::wstring_view::npos)
+            return pfc::string8{};
+        return pfc::string8{pfc::stringcvt::string_utf8_from_wide(NOCTURNE_BUILD_LABEL).get_ptr()};
     }();
     pfc::string8 title{ptr};
     title << env_suffix;
