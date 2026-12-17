@@ -541,6 +541,7 @@
     <ClInclude Include="nocturne_list_plays.h" />
     <ClInclude Include="nocturne_list_rows.h" />
     <ClInclude Include="nocturne_header_thumb.h" />
+    <ClInclude Include="nocturne_cover_decode.h" />
     <ClInclude Include="thin_scrollbar.h" />
     <ClInclude Include="expanded_cover_bg.h" />
     <ClInclude Include="nocturne_text.h" />

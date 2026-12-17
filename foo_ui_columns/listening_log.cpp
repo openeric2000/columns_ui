@@ -16,6 +16,7 @@
 #include "listening_log.h"
 #include "dark_mode_dialog.h"
 #include "ng_playlist/ng_playlist.h"
+#include "nocturne_cover_decode.h"
 #include "nocturne_text.h"
 
 #pragma comment(lib, "shlwapi.lib")
@@ -492,15 +493,11 @@ std::string make_thumb(const metadb_handle_ptr& track)
         if (!ensure_gdiplus())
             return fallback;
 
-        wil::com_ptr<IStream> stream;
-        stream.attach(SHCreateMemStream(static_cast<const BYTE*>(data->get_ptr()), gsl::narrow<UINT>(data->get_size())));
-        if (!stream)
-            return fallback;
-
-        Gdiplus::Bitmap source(stream.get());
-        const auto width = static_cast<int>(source.GetWidth());
-        const auto height = static_cast<int>(source.GetHeight());
-        if (source.GetLastStatus() != Gdiplus::Ok || width <= 0 || height <= 0)
+        // GDI+ 讀不了的（WebP）改用 WIC，見 nocturne_cover_decode.h（2026-12-17：WebP 封面的歌在紀錄頁一直沒有縮圖）
+        const auto source = nocturne_cover::decode(data->get_ptr(), data->get_size());
+        const auto width = source.width();
+        const auto height = source.height();
+        if (!source || width <= 0 || height <= 0)
             return fallback;
 
         CLSID jpeg{};
@@ -508,11 +505,11 @@ std::string make_thumb(const metadb_handle_ptr& track)
             return fallback;
 
         // 已經有小的（大縮圖這版之前播過的歌）只補大的；大的失敗不影響回傳，網頁會退回小的
-        if (!has_small && !save_square_jpeg(source, jpeg, thumb_size, small_path))
+        if (!has_small && !save_square_jpeg(*source.get(), jpeg, thumb_size, small_path))
             return {};
         // 原圖不到 600 就照原尺寸存，不硬放大
         if (!has_large)
-            save_square_jpeg(source, jpeg, std::min(thumb_large_size, std::min(width, height)), large_path);
+            save_square_jpeg(*source.get(), jpeg, std::min(thumb_large_size, std::min(width, height)), large_path);
         return key;
     } catch (const std::exception&) {
         return {};

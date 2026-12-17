@@ -1232,6 +1232,9 @@
     <ClInclude Include="nocturne_header_thumb.h">
       <Filter>Utilities</Filter>
     </ClInclude>
+    <ClInclude Include="nocturne_cover_decode.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="thin_scrollbar.h">
       <Filter>Utilities</Filter>
     </ClInclude>

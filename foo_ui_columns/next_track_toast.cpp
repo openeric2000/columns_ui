@@ -8,6 +8,7 @@
 #include "next_track_toast.h"
 #include "font_utils.h"
 #include "menu_items.h"
+#include "nocturne_cover_decode.h"
 #include "nocturne_segment.h"
 #include "nocturne_surface.h"
 #include "nocturne_text.h"
@@ -1148,17 +1149,12 @@ void Controller::start_cover_load(const metadb_handle_ptr& track, int size_px)
                 if (!instance->query(album_art_ids::cover_front, data, abort) || !data.is_valid() || data->get_size() == 0)
                     return nullptr;
 
-                wil::com_ptr<IStream> stream;
-                stream.attach(SHCreateMemStream(static_cast<const BYTE*>(data->get_ptr()), gsl::narrow<UINT>(data->get_size())));
+                // GDI+ 讀不了的（WebP）改用 WIC，見 nocturne_cover_decode.h
+                const auto source = nocturne_cover::decode(data->get_ptr(), data->get_size());
+                const auto width = source.width();
+                const auto height = source.height();
 
-                if (!stream)
-                    return nullptr;
-
-                Gdiplus::Bitmap source(stream.get());
-                const auto width = static_cast<int>(source.GetWidth());
-                const auto height = static_cast<int>(source.GetHeight());
-
-                if (source.GetLastStatus() != Gdiplus::Ok || width <= 0 || height <= 0)
+                if (!source || width <= 0 || height <= 0)
                     return nullptr;
 
                 auto scaled = std::make_shared<Gdiplus::Bitmap>(size_px, size_px, PixelFormat32bppPARGB);
@@ -1167,8 +1163,8 @@ void Controller::start_cover_load(const metadb_handle_ptr& track, int size_px)
                 g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
                 // 取中間的正方形
                 const auto side = std::min(width, height);
-                g.DrawImage(&source, Gdiplus::Rect(0, 0, size_px, size_px), (width - side) / 2, (height - side) / 2, side,
-                    side, Gdiplus::UnitPixel);
+                g.DrawImage(source.get(), Gdiplus::Rect(0, 0, size_px, size_px), (width - side) / 2, (height - side) / 2,
+                    side, side, Gdiplus::UnitPixel);
                 return scaled;
             } catch (...) {
                 return nullptr;
